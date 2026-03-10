@@ -1,0 +1,9 @@
+name: immersa_yaml
+channels:
+    - conda-forge
+    - defaults
+dependencies:
+    - scipy=1.15.2
+    - numpy=2.2.5
+    - napari=0.6.0
+    - connected-components-3d=3.25.0
