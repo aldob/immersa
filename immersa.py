@@ -820,7 +820,7 @@ if __name__ == "__main__":
 
     viewer.window.add_dock_widget(scroll_area, area='right', name="Analysis Tools")
 
-    layer1 = viewer.open("Q:/if/immersa/ko_n1_4h_6.tiff") # loading test image 
+    # layer1 = viewer.open("Q:/if/immersa/ko_n1_4h_6.tiff") # loading test image 
 
     # Run
     napari.run()
