@@ -100,7 +100,10 @@ else:  # run as a script by immersa.py, which put this folder on the import path
 # and name_user (the step's "name"); Size is [min, max]. Files of format 1 (before data steps) are read as they are.
 # Files marked "napari_scipy_pipeline" (saved before the Immersa name) are read too; files are saved marked as above.
 # Reading a file checks it is a pipeline file (read_pipeline); whether its steps can run is a separate check
-# (pipeline_problems), so that the pipeline window can still load and fix a file whose steps can't.
+# (pipeline_problems), so that the pipeline window can still load and fix a file whose steps can't. The steps are read
+# with the image steps first and the data steps after them, each in the file's order (as the pipeline window shows
+# and saves them): a file saved before the window had its two halves may have them mixed, which changes no result or
+# table (the data steps' tables are made after every image step anyway), but lets each data step use any result.
 #
 # FLOW (separate helpers, not one chain; "=>" is what each returns)
 #   write_pipeline(path, steps)        => pipeline file
@@ -191,8 +194,9 @@ def write_pipeline(path, steps):  # saves the steps as a pipeline file (JSON)
 
 def read_pipeline(path, step_types):  # pipeline file -> (steps, notes); PipelineError if it isn't one
     """
-    notes: one message per setting missing from the file (given its default) or not known (ignored), e.g. in a file
-    saved by another version. Whether the steps can run is not checked here (see pipeline_problems).
+    The steps: the image steps first, then the data steps, each in the file's order. notes: one message per setting
+    missing from the file (given its default) or not known (ignored), e.g. in a file saved by another version.
+    Whether the steps can run is not checked here (see pipeline_problems).
     Raises PipelineError if the file can't be read as JSON, isn't a pipeline file or is from a newer version, or if a
     step's function isn't known, an image step's name is missing or used by an earlier step, or a setting has the wrong
     type.
@@ -238,7 +242,7 @@ def read_pipeline(path, step_types):  # pipeline file -> (steps, notes); Pipelin
         notes += [f"{what}: {key} isn't a setting of {step_type.title.capitalize()}, so it is ignored"
                   for key in given if key not in settings]
         steps.append(Step(step_type, name, settings))
-    return steps, notes
+    return [s for s in steps if s.type.result_name] + [s for s in steps if not s.type.result_name], notes
 
 def _checked_setting(step_type, key, value, default, where):  # a setting's value from a file, checked
     """
@@ -325,12 +329,17 @@ def unique_name(name, taken):  # name if not taken, else the first of name [1], 
 ########################################################################################################################
 # The window that makes a pipeline: two columns laid out like the main window's dock. The left column is split into
 # two halves by a separator, each with a header per function: Image analysis (the analysis panels) above, Data analysis
-# (group 5) below. The right holds the pipeline's steps, each a numbered header over its settings widgets: an image
-# step's are its panel's, without the button (Image fixed to each image); a data step's are its function's. A click on
-# a header selects it (highlighted in napari's theme colour for the current layer) or, if it was selected, deselects
+# (group 5) below. The right holds the pipeline's steps in the same two halves (Image analysis steps, a separator,
+# then Data analysis steps), which scroll together; each step is a numbered header over its settings widgets: an image
+# step's are its panel's, without the button (Image fixed to each image); a data step's are its function's. Steps are
+# numbered in pipeline order, the image steps first. The arrow left of a step's header collapses or expands its
+# settings, as the main window's headers do: a step added is expanded, the steps of a file loaded start collapsed. A
+# click on a header selects it (highlighted in napari's theme colour for the current layer) or, if it was selected,
+# deselects
 # it; at most one per column.
-#   Add (bottom right of the left column) puts the selected function in as a new step: above the selected step, or at
-#     the bottom if no step is selected. An image step's settings start from the main window panel's, and its name is
+#   Add (bottom right of the left column) puts the selected function in as a new step, in its own half: above the
+#     selected step if that is in the same half, else at the bottom of the half. An image step's settings start from
+#     the main window panel's, and its name is
 #     the panel's result name made unique; a data step's settings start from its function's defaults. Each input
 #     starts as the result named as the main window's choice of objects (image steps) if a step above has that name,
 #     else that of the nearest image step above that it takes and the step's other inputs don't use.
@@ -348,16 +357,18 @@ def unique_name(name, taken):  # name if not taken, else the first of name [1], 
 # FLOW (in call order)
 #   Create pipeline click   -> PipelineWindow(step types, panel width, on_pipeline)   (first click only)
 #                                |- _function_list                each half's headers
+#                                |- _half                         each half of the steps: its title, a hint while empty
 #   function header click   -> _select_function(header)       => that header selected, the others not; Add enabled
 #   Add click               -> _add()
 #     1. image step: _panel_settings(step type)               => the main window panel's settings now
 #        data step:  setting_defaults(step type)              => its function's defaults
 #     2. image step: unique_name(result name, the steps' names) => name
-#     3. _insert(position, step type, name, settings)         => _PipelineStep, in the window and in the list
+#     3. _insert(position, step type, name, settings)         => _PipelineStep (expanded), in its half and the list
 #     4. _default_refs(step, steps above, wanted names)       => the step's refs
 #     5. _refresh()                                           => numbers, headers, input choices, greying and flags
 #          |- step_problems                                      what stops each step running
 #   step header click       -> _select_step(step)             => that step selected, the others not; Remove enabled
+#   step arrow click        -> _PipelineStep.set_expanded()   => its settings shown or hidden, the arrow to match
 #   Remove click            -> _remove()                      => the selected step deleted; _refresh()
 #   Name box left / Enter   -> _rename(step)                  => the step's name, made unique; _refresh()
 #   input chosen            -> _input_chosen(step, input, name) => the input's ref; _refresh()
@@ -370,7 +381,7 @@ def unique_name(name, taken):  # name if not taken, else the first of name [1], 
 #     5. on_pipeline(path, steps)                             => Batch analyse's pipeline
 #   Load click              -> _load()
 #     1. read_pipeline(path)                                  => steps, notes (PipelineError: message, nothing changed)
-#     2. set_steps(steps)                                     => the window's steps, inputs found by name
+#     2. set_steps(steps)                                     => the window's steps (collapsed), inputs found by name
 #     3. _set_path(path)                                      => file name in the window's title
 #     4. only if no pipeline_problems: on_pipeline(path, steps)
 #   window closed           -> hidden, kept as it is
@@ -425,20 +436,33 @@ def _panel_settings(step_type):  # the main window panel's settings now, by para
         settings[key] = int(value or 0) if key == CHANNEL else value
     return settings
 
-class _PipelineStep:  # one step in the pipeline window: a divider, its header button and its settings widgets
-    def __init__(self, step_type, name, settings, highlight, n_channels):  # settings: as Step's, inputs left out
+class _PipelineStep:  # one step in the pipeline window: a divider, its arrow and header button, its settings widgets
+    def __init__(self, step_type, name, settings, highlight, n_channels,  # settings: as Step's, inputs left out
+                 expanded=True):  # expanded: its settings shown (a step added) or not (a step of a file loaded)
         self.type, self.name = step_type, name  # name: None for a data step
         self.refs = dict.fromkeys(step_type.inputs)  # input -> the _PipelineStep whose result it uses; None if none
         self.frame = QWidget()
         layout = QVBoxLayout(self.frame)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)  # as between the main window's panels
-        self.divider = _divider()  # hidden on the first step
+        self.divider = _divider()  # hidden on the first step of its half
+        # the arrow collapses and expands the settings; the header itself selects the step
+        self.arrow = QPushButton()
+        self.arrow.setFixedWidth(28)
+        self.arrow.setStyleSheet("font-weight: bold; padding: 5px;")
+        self.arrow.setToolTip("show or hide this step's settings")
+        self.arrow.clicked.connect(lambda: self.set_expanded(not self.settings.native.isVisible()))
         self.header = _header("", highlight)
+        header_row = QHBoxLayout()
+        header_row.setSpacing(4)
+        header_row.addWidget(self.arrow)
+        header_row.addWidget(self.header, 1)
         # the panel's own function (or the data function) and widget options, without a button: never called
         self.settings = magicgui(_function(step_type), call_button=False, **step_type.options)
-        for widget in (self.divider, self.header, self.settings.native):
-            layout.addWidget(widget)
+        layout.addWidget(self.divider)
+        layout.addLayout(header_row)
+        layout.addWidget(self.settings.native)
+        self.set_expanded(expanded)
         # each input's tooltip while it isn't flagged
         self.input_tips = {key: self.settings[key].tooltip or "the result of a step above to work on"
                            for key in step_type.inputs}
@@ -453,6 +477,11 @@ class _PipelineStep:  # one step in the pipeline window: a divider, its header b
         if step_type.result_name:
             self.settings[NAME].value = name
             self.settings[NAME].tooltip = "the name of this step's result, by which the steps below choose it"
+
+    def set_expanded(self, expanded):  # shows (or hides) the settings; the arrow as the main window's: ▼ or ▶
+        # the arrow is text, so it takes the theme's text colour (an icon can be drawn black on the dark theme)
+        self.arrow.setText("▼" if expanded else "▶")
+        self.settings.native.setVisible(expanded)
 
     def step(self):  # -> Step with the settings as the widgets show them now
         settings = {}
@@ -480,31 +509,36 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
         halves = QWidget()
         halves_layout = QVBoxLayout(halves)
         halves_layout.setContentsMargins(0, 0, 0, 0)
-        note = ("Always saved: <result>_properties.csv for each result, Foci_per_<objects>.csv with its Summary "
-                "for each result that foci are found in, and <result>_combined.csv (all of a result's per-object "
-                "tables side by side) for each result with two or more.")
-        for title, types, footnote in (("Image analysis", [t for t in step_types if t.result_name], None),
-                                       ("Data analysis", [t for t in step_types if not t.result_name], note)):
+        for title, types in (("Image analysis", [t for t in step_types if t.result_name]),
+                             ("Data analysis", [t for t in step_types if not t.result_name])):
             if halves_layout.count():
                 halves_layout.addWidget(_divider(2))  # the separator
             label = QLabel(title)
             label.setStyleSheet("font-weight: bold;")
             halves_layout.addWidget(label)
-            halves_layout.addWidget(_scroll_area(self._function_list(types, footnote)), 1)  # 1: equal heights
+            halves_layout.addWidget(_scroll_area(self._function_list(types)), 1)  # 1: equal heights
         self._add_button = QPushButton("Add")
         self._add_button.setEnabled(False)
-        self._add_button.setToolTip("add the selected function: above the selected step, or at the bottom")
+        self._add_button.setToolTip("add the selected function to its half: above the selected step if it is in that "
+                                    "half, else at the bottom of the half")
         self._add_button.clicked.connect(self._add)
         left = self._column(None, halves, [None, self._add_button])
 
-        # right column: the steps (a hint while there are none), then Remove at the bottom left, Load and Save right
+        # right column: the image steps and the data steps, two halves with a separator between them that scroll
+        # together (one scroll area), each with a hint while it has no step; then Remove at the bottom left, Load and
+        # Save at the bottom right
         steps = QWidget()
-        self._steps_layout = QVBoxLayout(steps)  # the hint, then the steps' frames, then a stretch
-        self._steps_layout.setSpacing(10)
-        self._hint = QLabel("Select a function on the left, then press Add.")
-        self._hint.setWordWrap(True)
-        self._steps_layout.addWidget(self._hint)
-        self._steps_layout.addStretch()  # keeps the steps at the top
+        steps_layout = QVBoxLayout(steps)
+        steps_layout.setSpacing(10)
+        self._halves = {}  # True (image steps) / False (data steps) -> (the half's layout: hint, then steps; hint)
+        for image, title, hint in ((True, "Image analysis", "Select an image analysis function on the left, then "
+                                                            "press Add."),
+                                   (False, "Data analysis", "Optional: select a data analysis function on the left, "
+                                                            "then press Add.")):
+            if not image:
+                steps_layout.addWidget(_divider(2))  # the separator
+            steps_layout.addWidget(self._half(image, title, hint))
+        steps_layout.addStretch()  # keeps the steps at the top
         self._steps_area = _scroll_area(steps)
         self._remove_button = QPushButton("Remove")
         self._remove_button.setEnabled(False)
@@ -525,7 +559,25 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
         QVBoxLayout(self).addWidget(splitter)
         self.resize(left_width + right_width + 40, 760)
 
-    def _function_list(self, step_types, footnote):  # a header per function, with dividers, then a note (if any)
+    def _half(self, image, title, hint):  # one half of the steps (image or data) -> its widget: title, hint, steps
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+        label = QLabel(title)
+        label.setStyleSheet("font-weight: bold;")
+        hint_label = QLabel(hint)
+        hint_label.setWordWrap(True)
+        hint_label.setStyleSheet("color: #808080;")
+        layout.addWidget(label)
+        steps = QVBoxLayout()
+        steps.setSpacing(10)
+        steps.addWidget(hint_label)
+        layout.addLayout(steps)
+        self._halves[image] = (steps, hint_label)
+        return widget
+
+    def _function_list(self, step_types):  # a header per function, with dividers
         widget = QWidget()
         layout = QVBoxLayout(widget)
         layout.setSpacing(10)
@@ -537,12 +589,6 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
             header.clicked.connect(partial(self._select_function, header))
             layout.addWidget(header)
             self._function_headers.append((header, step_type))
-        if footnote:
-            text = QLabel(footnote)
-            text.setTextFormat(Qt.TextFormat.PlainText)  # not read as HTML: <result> is shown, not taken as a tag
-            text.setWordWrap(True)
-            text.setStyleSheet("color: #808080;")
-            layout.addWidget(text)
         layout.addStretch()  # keeps the headers at the top
         return widget
 
@@ -580,14 +626,20 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
                 other.header.setChecked(False)
         self._remove_button.setEnabled(step.header.isChecked())
 
-    def _add(self):  # Add clicked: the selected function as a new step, above the selected step or at the bottom
+    def _add(self):  # Add clicked: the selected function as a new step in its half (above the selected step if there)
         step_type = self._selected_function()
         if step_type is None:
             return
         settings = _panel_settings(step_type) if step_type.result_name else setting_defaults(step_type)
         wanted = {key: settings.pop(key, None) for key in step_type.inputs}  # main window's objects layer, if any
         selected = self._selected_step()
-        index = self._steps.index(selected) if selected else len(self._steps)
+        half = [step for step in self._steps if bool(step.type.result_name) == bool(step_type.result_name)]
+        if selected in half:
+            index = self._steps.index(selected)
+        elif half:
+            index = self._steps.index(half[-1]) + 1  # the bottom of its half
+        else:  # an empty half: image steps before every data step, data steps after every image step
+            index = 0 if step_type.result_name else len(self._steps)
         name = None
         if step_type.result_name:
             name = unique_name(step_type.result_name, {step.name for step in self._steps if step.name})
@@ -607,10 +659,14 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
             step.refs[key] = named or (unused or candidates or [None])[-1]
             used.append(step.refs[key])
 
-    def _insert(self, index, step_type, name, settings):  # a new _PipelineStep at index in the list and the window
+    def _insert(self, index, step_type, name, settings,  # a new _PipelineStep at index in the list and its half
+                expanded=True):  # expanded: its settings shown
+        """
+        index keeps the list's order: every image step before every data step (the callers see to it).
+        """
         n_channels = max([CHANNEL_CHOICES] + [len(t.panel[CHANNEL].choices) for t in self._step_types
                                               if t.result_name and CHANNEL in t.panel.asdict()])
-        step = _PipelineStep(step_type, name, settings, self._highlight, n_channels)
+        step = _PipelineStep(step_type, name, settings, self._highlight, n_channels, expanded)
         step.header.clicked.connect(partial(self._select_step, step))
         for widget in step.settings:
             if widget.name in step_type.inputs:
@@ -619,8 +675,10 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
                 widget.native.editingFinished.connect(partial(self._rename, step))
             else:  # e.g. a tick box that changes whether the step can run
                 widget.changed.connect(self._setting_changed)
+        image = bool(step_type.result_name)
+        place = sum(bool(other.type.result_name) == image for other in self._steps[:index])  # its place in its half
         self._steps.insert(index, step)
-        self._steps_layout.insertWidget(index + 1, step.frame)  # + 1: after the hint
+        self._halves[image][0].insertWidget(place + 1, step.frame)  # + 1: after the half's hint
         return step
 
     def _remove(self):  # Remove clicked: the selected step goes; inputs that used its result are left not chosen
@@ -662,7 +720,8 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
         try:
             layers = {}  # the results above the step refreshed: name -> _Layer
             for i, step in enumerate(self._steps):
-                step.divider.setVisible(i > 0)
+                first_of_half = i == 0 or bool(self._steps[i - 1].type.result_name) != bool(step.type.result_name)
+                step.divider.setVisible(not first_of_half)
                 above = [other for other in self._steps[:i] if other.type.result_name]
                 for key in step.type.inputs:
                     choices = [other for other in above if key not in step.type.needs_parent or other.type.parent]
@@ -693,20 +752,22 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
                 step.header.setText(f"{i + 1}. {step.type.title}   →   {target}")
                 step.header.setStyleSheet(_header_style(self._highlight, bool(problems)))
                 step.header.setToolTip("\n".join(problems))
-            self._hint.setVisible(not self._steps)
+            for image, (_, hint) in self._halves.items():
+                hint.setVisible(not any(bool(step.type.result_name) == image for step in self._steps))
         finally:
             self._refreshing = False
 
-    def set_steps(self, steps):  # replaces the window's steps with these; inputs found by name among the steps above
+    def set_steps(self, steps):  # replaces the window's steps with these (collapsed); inputs found by name above
         for step in self._steps:
             step.frame.setParent(None)
             step.frame.deleteLater()
         self._steps = []
         self._remove_button.setEnabled(False)
+        steps = [s for s in steps if s.type.result_name] + [s for s in steps if not s.type.result_name]
         for step in steps:
             settings = dict(step.settings)
             wanted = {key: settings.pop(key, None) for key in step.type.inputs}
-            new = self._insert(len(self._steps), step.type, step.name, settings)
+            new = self._insert(len(self._steps), step.type, step.name, settings, expanded=False)
             for key, name in wanted.items():
                 new.refs[key] = next((other for other in self._steps[:-1]
                                       if other.type.result_name and other.name == name), None)
@@ -1295,6 +1356,8 @@ def _analyse_image(path, steps, tables, layers, reader, state):  # pipeline run 
         measures = _ImageMeasures(image, results, layers)
         chunks = {}
         for table in tables:
+            if table.combined_into and not table.summary:  # not saved: the combined table measures its columns
+                continue
             if state.stop.is_set():
                 raise _Stopped()
             chunks[table.key] = table.measure(measures)
@@ -1574,11 +1637,14 @@ class BatchRun(QWidget):  # the progress window, which also runs the pipeline on
 #                      Foci A's parent, the number of foci of A, how many share a voxel with a focus of B, and that as
 #                      a %; and the same for B with A (B's foci counted in A's parent's objects)
 # A result with two or more per-object tables (its properties, Foci_per_<it>, and its Channel intensity, Morphology and
-# Colocalisation tables) also gets:
-#   <result>_combined.csv         objects: those tables' columns side by side, a row per object, to compare them; for a
-#                                 result with a parent, first the parent object each object is in (its Object in the
-#                                 parent's tables). A column measuring what an earlier one did is left out (e.g. Foci_
-#                                 per_<result>'s size, also in <result>_properties)
+# Colocalisation tables) gets them as one table instead:
+#   <result>_combined.csv         objects: those tables' columns side by side, a row per object; for a result with a
+#                                 parent, first the parent object each object is in (its Object in the parent's
+#                                 tables). A column measuring what an earlier one did is left out (e.g. Foci_per_
+#                                 <result>'s size, also in <result>_properties)
+# and those tables aren't saved themselves (combined_into: their combined table), as every value of theirs is in it;
+# their Summary files (per-sample means, not in the combined table) still are. A result with one per-object table
+# keeps it (e.g. <result>_properties.csv for a result nothing else measures).
 # Table kinds: "wide" has a column per sample (grouped by data type first, if it has several) and a row per object;
 # "objects" has a row per object, with its file name, sample and label; "thresholds" a row per sample; "histogram" a
 # row per number of foci. Means skip empty values. Names are made safe for file names, and unique (case ignored).
@@ -1590,7 +1656,8 @@ class BatchRun(QWidget):  # the progress window, which also runs the pipeline on
 #     |- _default_tables(results)         each result's properties; Foci_per_<objects> for each parent
 #     |- for each data step: its type's tables(step, results) => its _Tables
 #          _channel_intensity_tables, _morphology_tables, _foci_counts_tables, _colocalisation_tables
-#     |- _combined_tables(tables, results) <result>_combined for each result with two or more per-object tables
+#     |- _combined_tables(tables, results) <result>_combined for each result with two or more per-object tables;
+#                                         those tables marked as combined into it (not saved; their Summary is)
 #     |- _file_name                       each table's name with characters files can't have replaced
 #   check(settings) of each data step type => problems with its settings
 #                                         called by step_problems
@@ -1613,6 +1680,8 @@ class _Table:  # one output table: a .csv file (and, for some, its Summary file)
     rows: str = None    # per-object tables (wide and objects): the result whose objects are its rows
     combine: tuple = () # per-object tables: what each column gives <rows>_combined, as (column in measure's values,
                         # its name there, what it measures: tables measuring the same thing give one column)
+    combined_into: object = None  # per-object tables: the _Table <rows>_combined holding all their columns (then
+                                  # this one's own file isn't saved; its Summary, if any, is)
 
 PROPERTY_TYPES = ["Sum intensity", "Size", "Intensity per pixel"]  # <result>_properties.csv's data types
 INTENSITY_STATS = ("Sum", "Median", "Mean")  # Channel intensity's tick boxes
@@ -1668,7 +1737,8 @@ def _combined_tables(tables, layers):  # <result>_combined for each result with 
     """
     Its columns: the parent object (results with a parent), then each per-object table's columns in turn, leaving out
     those that measure what an earlier one did (e.g. Foci_per_<result>'s size, also in <result>_properties). A name
-    used by an earlier column that measures something else gets [1], [2], ... added.
+    used by an earlier column that measures something else gets [1], [2], ... added. Each source table's
+    combined_into is set to the combined table.
     """
     combined = []
     for name in layers:
@@ -1689,8 +1759,11 @@ def _combined_tables(tables, layers):  # <result>_combined for each result with 
                     taken.append((column, title))
             if taken:
                 picks.append((table.measure, taken))
-        combined.append(_Table(f"{name}_combined", "objects", columns,
-                               partial(_measure_combined, name, parent, columns[0] if parent else None, picks)))
+        table = _Table(f"{name}_combined", "objects", columns,
+                       partial(_measure_combined, name, parent, columns[0] if parent else None, picks))
+        for source in sources:  # every value of theirs is in it: they aren't saved themselves
+            source.combined_into = table
+        combined.append(table)
     return combined
 
 def _file_name(text):  # text made safe as a file name: characters Windows doesn't allow become _
@@ -2339,6 +2412,7 @@ def _ferets(corners):  # (largest, smallest) calliper width of a convex polygon 
 #                                             setting missing from the pipeline file is there with the default used)
 #   run_log_<pipeline>_<date>_<time>.txt      the progress window's lines, written as they appear
 #   <table>_<pipeline>_<date>_<time>.csv      each table (Summary_<table>_..., for a Summary)
+# A table combined into another (combined_into, group 5) isn't written at all, only its Summary at the end.
 # The tables are written as the images are analysed, to files whose names end in _incomplete (after the run's
 # suffix: <table>_<pipeline>_<date>_<time>_incomplete.csv), so a crash or a quit loses at most the last images: the
 # per-object tables ("objects") have each image's rows added as it ends; the wide tables are rewritten in full (their
@@ -2367,7 +2441,8 @@ def _ferets(corners):  # (largest, smallest) calliper width of a convex polygon 
 #        _write_csv(wide table's _incomplete file, _wide) for each wide table
 #   every image ended      -> _Output.finish(complete)
 #     1. for each table, _files(table)  => its files' header and rows:
-#          wide: _wide; objects: _object_rows, and _summary; thresholds: _thresholds; histogram: _histogram
+#          wide: _wide; objects: _object_rows, and _summary; thresholds: _thresholds; histogram: _histogram;
+#          combined into another: only its _summary (if any)
 #        _write_csv(each file), named _incomplete if the run was stopped
 #     2. only if complete: the _incomplete files of the tables written removed
 #   => .csv tables and messages for the progress window (tables saved, files that couldn't be written)
@@ -2408,7 +2483,7 @@ class _Output:  # a run's tables and run log, in its output folder (methods run 
     def start(self):  # writes each objects table's _incomplete file with its header row -> messages
         messages = []
         for table in self._tables:
-            if table.kind == "objects":
+            if table.kind == "objects" and not table.combined_into:
                 path = self._path(table.key, INCOMPLETE)
                 messages += self._attempt(path, partial(_write_csv, path, self._object_header(table), []))
         return messages
@@ -2424,13 +2499,13 @@ class _Output:  # a run's tables and run log, in its output folder (methods run 
         self._chunks[path] = chunks
         messages = []
         for table in self._tables:
-            if table.kind == "objects":
+            if table.kind == "objects" and not table.combined_into:
                 incomplete = self._path(table.key, INCOMPLETE)
                 rows = self._object_rows(table, [path])
                 messages += self._attempt(incomplete, partial(_append_csv, incomplete, rows))
         if self._wide_written is None or time.monotonic() - self._wide_written >= WIDE_REWRITE_SECONDS:
             for table in self._tables:
-                if table.kind == "wide":
+                if table.kind == "wide" and not table.combined_into:
                     incomplete = self._path(table.key, INCOMPLETE)
                     messages += self._attempt(incomplete, partial(_write_csv, incomplete, *self._wide(table)))
             self._wide_written = time.monotonic()
@@ -2480,13 +2555,15 @@ class _Output:  # a run's tables and run log, in its output folder (methods run 
     def _values(self, table, paths, column):  # one column of a table, the images' values one after another
         return np.concatenate([np.asarray(self._chunks[path][table.key][column]) for path in paths])
 
-    def _files(self, table):  # [(file name, (header, rows))] of a finished table
+    def _files(self, table):  # [(file name, (header, rows))] of a finished table (only its Summary if combined)
+        summary = [("Summary_" + table.key, self._summary(table))] if table.summary else []
+        if table.combined_into:  # its values are in its combined table: only its Summary (if any) is saved
+            return summary
         if table.kind == "wide":
             return [(table.key, self._wide(table))]
         if table.kind == "objects":
             analysed = [path for path in self._images if path in self._chunks]
-            files = [(table.key, (self._object_header(table), self._object_rows(table, analysed)))]
-            return files + ([("Summary_" + table.key, self._summary(table))] if table.summary else [])
+            return [(table.key, (self._object_header(table), self._object_rows(table, analysed)))] + summary
         if table.kind == "thresholds":
             return [(table.key, self._thresholds(table))]
         return [(table.key, self._histogram(table))]

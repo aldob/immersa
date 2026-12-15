@@ -324,7 +324,8 @@ def test_data_steps_in_window(app):  # data steps: their inputs, flags, saving a
     st = pw._steps
     from qtpy.QtWidgets import QLabel
     labels = [label.text() for label in pw.findChildren(QLabel)]
-    assert "Image analysis" in labels and "Data analysis" in labels
+    assert labels.count("Image analysis") == 2 and labels.count("Data analysis") == 2  # in both columns
+    assert not any("Always saved" in label for label in labels)  # no note on the default tables
     functions = {t.key: h for h, t in pw._function_headers}
     assert all(k in functions for k in ("channel_intensity", "morphology", "foci_counts", "colocalisation"))
     for header in list(functions.values()) + [s.header for s in st]:
@@ -332,6 +333,11 @@ def test_data_steps_in_window(app):  # data steps: their inputs, flags, saving a
     functions["channel_intensity"].click(); pw._add_button.click(); wait(0.2)
     ci = pw._steps[-1]
     assert ci.refs["Layer"] is st[2] and ci.settings["Layer"].value == "Padded"  # nearest result above
+    assert not ci.settings.native.isHidden() and ci.arrow.text() == "▼"  # a step added: expanded
+    ci.arrow.click(); wait(0.05)
+    assert ci.settings.native.isHidden() and ci.arrow.text() == "▶" and not ci.header.isChecked()  # not selected
+    ci.arrow.click(); wait(0.05)
+    assert not ci.settings.native.isHidden()
     assert not ci.settings["bgnorm"].enabled and ci.settings["bgnorm"].value is False  # Padded has no parent
     assert ci.header.text() == "4. CHANNEL INTENSITY   →   Padded"
     ci.settings["Layer"].value = "Foci"; wait(0.1)
@@ -354,10 +360,11 @@ def test_data_steps_in_window(app):  # data steps: their inputs, flags, saving a
     assert flag in fc.header.styleSheet()
     fc.settings["Thresholds"].value = "1, 5, 10"; wait(0.1)
     assert flag not in fc.header.styleSheet()
-    # a second foci result, then colocalisation
+    # a second foci result: in the image half, at its bottom (above the data steps); then colocalisation
     functions["find_foci"].click(); pw._add_button.click(); wait(0.2)
-    f2 = pw._steps[-1]
-    assert f2.name == "Foci [1]" and f2.refs["Objects"] is st[2]
+    f2 = pw._steps[3]
+    assert f2.name == "Foci [1]" and f2.refs["Objects"] is st[2] and pw._steps[4] is ci
+    assert ci.header.text().startswith("5. CHANNEL INTENSITY")  # numbered after every image step
     f2.settings["Objects"].value = "Nuclei"; f2.settings["Threshold"].value = 400; f2.settings["Split"].value = 0
     f2.settings["Channel"].value = 1; f2.settings["Size"].value = (20, 0); wait(0.1)
     functions["colocalisation"].click(); pw._add_button.click(); wait(0.2)
@@ -367,14 +374,17 @@ def test_data_steps_in_window(app):  # data steps: their inputs, flags, saving a
     assert flag in co.header.styleSheet()  # the same result twice
     co.settings["Foci_B"].value = "Foci"; wait(0.1)
     assert flag not in co.header.styleSheet()
-    # a data step at the top has no results above it to use
+    # a data step added with an image step selected: at the bottom of the data half; with a data step selected: above it
     st[0].header.click(); functions["morphology"].click(); pw._add_button.click(); wait(0.2)
-    top = pw._steps[0]
-    assert top.type.key == "morphology" and top.refs["Layer"] is None and flag in top.header.styleSheet()
-    assert list(top.settings["Layer"].choices) == []
-    top.header.click(); wait(0.05)
-    pw._remove_button.click(); wait(0.2)
-    assert pw._steps[0] is st[0]
+    bottom = pw._steps[-1]
+    assert bottom.type.key == "morphology" and bottom.refs["Layer"] is f2 and flag not in bottom.header.styleSheet()
+    assert list(bottom.settings["Layer"].choices) == ["Nuclei", "Foci", "Padded", "Foci [1]"]  # every result
+    bottom.header.click(); pw._remove_button.click(); wait(0.2)
+    ci.header.click(); pw._add_button.click(); wait(0.2)  # Morphology is still the function selected
+    above = pw._steps[pw._steps.index(ci) - 1]
+    assert above.type.key == "morphology" and pw._steps[3] is f2
+    above.header.click(); pw._remove_button.click(); wait(0.2)
+    assert pw._steps[0] is st[0] and pw._steps[4] is ci
     pw.resize(900, 900); wait(0.3)
     shot(pw, "06_pipeline_data_steps")
     dsaved = os.path.join(app.work, "data_pipeline.json")
@@ -383,9 +393,9 @@ def test_data_steps_in_window(app):  # data steps: their inputs, flags, saving a
     assert os.path.exists(dsaved), Messages.log
     dd = json.load(open(dsaved))
     keys = [step["function"] for step in dd["steps"]]
-    assert keys == ["find_nuclei", "find_foci", "pad_objects", "channel_intensity", "morphology", "foci_counts",
-                    "find_foci", "colocalisation"]
-    assert "name" not in dd["steps"][3] and dd["steps"][3]["settings"]["Layer"] == "Foci"
+    assert keys == ["find_nuclei", "find_foci", "pad_objects", "find_foci", "channel_intensity", "morphology",
+                    "foci_counts", "colocalisation"]  # the image steps first
+    assert "name" not in dd["steps"][4] and dd["steps"][4]["settings"]["Layer"] == "Foci"
     assert dd["steps"][7]["settings"] == {"Foci_A": "Foci [1]", "Foci_B": "Foci"} and dd["immersa_pipeline"] == 2
     assert app.batch._pipeline_path == dsaved and "(8 steps)" in app.batch._pipeline_label.text()
     # removing Foci flags the data steps that used it
@@ -397,8 +407,9 @@ def test_data_steps_in_window(app):  # data steps: their inputs, flags, saving a
     Dialogs.open_path = dsaved; Messages.log.clear()
     pw._load(); wait(0.3)
     assert [s.type.key for s in pw._steps] == keys and not Messages.log
-    assert pw._steps[3].refs["Layer"] is pw._steps[1] and pw._steps[3].settings["bgnorm"].value is True
-    assert pw._steps[7].refs["Foci_A"] is pw._steps[6]
+    assert pw._steps[4].refs["Layer"] is pw._steps[1] and pw._steps[4].settings["bgnorm"].value is True
+    assert all(s.settings.native.isHidden() and s.arrow.text() == "▶" for s in pw._steps)  # loaded: collapsed
+    assert pw._steps[7].refs["Foci_A"] is pw._steps[3]  # Foci [1], at the bottom of the image half
     Dialogs.open_path = app.state["saved"]
     pw._load(); wait(0.2)
     app.state["dsaved"] = dsaved
@@ -472,9 +483,9 @@ def test_image_only_run(app):  # a run of the image steps on 2 threads: its file
     assert re.fullmatch(r"_test_pipeline_\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d( \[\d+\])?", suffix)
     assert all(n.endswith(suffix + ".csv") or n in (suffix[1:] + ".json", "run_log" + suffix + ".txt")
                for n in os.listdir(out) if suffix[1:] in n)
-    assert run_files(run) == ["Foci_per_Nuclei.csv", "Foci_properties.csv", "Nuclei_combined.csv",
-                              "Nuclei_properties.csv", "Padded_properties.csv", "Summary_Foci_per_Nuclei.csv",
-                              "run_log.txt", "test_pipeline.json"]
+    # Nuclei's properties and Foci_per_Nuclei are in Nuclei_combined, so not saved themselves (the Summary is)
+    assert run_files(run) == ["Foci_properties.csv", "Nuclei_combined.csv", "Padded_properties.csv",
+                              "Summary_Foci_per_Nuclei.csv", "run_log.txt", "test_pipeline.json"]
     as_run, _ = pipeline.read_pipeline(run_path(run, "test_pipeline.json"), batch._step_types)
     source, _ = pipeline.read_pipeline(app.state["saved"], batch._step_types)
     assert [(s.type.key, s.name, s.settings) for s in as_run] == [(s.type.key, s.name, s.settings) for s in source]
@@ -485,28 +496,25 @@ def test_image_only_run(app):  # a run of the image steps on 2 threads: its file
         os.remove(os.path.join(folder, s[1:] + ".json"))
     log_file = open(run_path(run, "run_log.txt")).read()
     assert "img_00.tif" in log_file and f"Finished: {N_IMAGES} of {N_IMAGES}" in log_file and "tables saved" in log_file
-    # the tables
-    properties = read_csv(run_path(run, "Nuclei_properties.csv"))
-    assert properties[0] == ["Sum intensity img", "Size img", "Intensity per pixel img"]
-    assert [int(v) for v in column(properties, 1)] == expected_sizes  # in image order
-    assert np.allclose([float(v) for v in column(properties, 0)], expected_sums)
-    per = read_csv(run_path(run, "Foci_per_Nuclei.csv"))
-    assert per[0] == ["File name", "Sample", "Object", "Nuclei size", "Nuclei sum intensity", "Foci count",
-                      "Foci mean size", "Foci mean sum intensity"]
-    rows0 = [r for r in per[1:] if r[0] == "img_00.tif"]
-    assert [int(r[5]) for r in rows0] == expected_counts0 and all(r[1] == "img" for r in rows0)
-    files = list(dict.fromkeys(r[0] for r in per[1:]))
-    assert files == sorted(files)
+    # the tables: Nuclei_combined holds its properties and foci per nucleus
     combined = read_csv(run_path(run, "Nuclei_combined.csv"))
     assert combined[0] == ["File name", "Sample", "Object", "Nuclei size", "Nuclei sum intensity",
                            "Nuclei intensity per pixel", "Foci count", "Foci mean size", "Foci mean sum intensity"]
-    assert [int(r[3]) for r in combined[1:]] == expected_sizes and [r[:5] + r[6:] for r in combined[1:]] == per[1:]
+    assert [int(r[3]) for r in combined[1:]] == expected_sizes  # in image order
+    assert np.allclose([float(r[4]) for r in combined[1:]], expected_sums)
     assert np.allclose([float(r[5]) for r in combined[1:]], np.array(expected_sums) / np.array(expected_sizes),
                        rtol=1e-4)
-    summary = read_csv(run_path(run, "Summary_Foci_per_Nuclei.csv"))
-    counts = [int(r[5]) for r in per[1:]]
-    sizes = [float(r[6]) for r in per[1:] if r[6] != ""]  # objects with no foci left out of the mean size
-    assert summary[1][:3] == ["img", str(N_IMAGES), str(len(per) - 1)]
+    rows0 = [r for r in combined[1:] if r[0] == "img_00.tif"]
+    assert [int(r[6]) for r in rows0] == expected_counts0 and all(r[1] == "img" for r in rows0)
+    files = list(dict.fromkeys(r[0] for r in combined[1:]))
+    assert files == sorted(files)
+    properties = read_csv(run_path(run, "Padded_properties.csv"))  # Padded's only per-object table: kept
+    assert properties[0] == ["Sum intensity img", "Size img", "Intensity per pixel img"]
+    summary = read_csv(run_path(run, "Summary_Foci_per_Nuclei.csv"))  # still saved: per-sample means
+    counts = [int(r[6]) for r in combined[1:]]
+    sizes = [float(r[7]) for r in combined[1:] if r[7] != ""]  # objects with no foci left out of the mean size
+    assert summary[0][:6] == ["Sample", "n images", "n objects", "Nuclei size", "Nuclei sum intensity", "Foci count"]
+    assert summary[1][:3] == ["img", str(N_IMAGES), str(len(combined) - 1)]
     assert abs(float(summary[1][5]) - np.mean(counts)) < 1e-3 and abs(float(summary[1][6]) - np.mean(sizes)) < 1e-3
     app.state["image_run"] = True
 
@@ -527,7 +535,7 @@ def test_images_that_fail(app):  # a channel the images haven't: each image fail
     assert run._n_failed == N_IMAGES and "FAILED: the image has 2 channels, so no channel 3" in log
     shot(run, "10_progress_failed")
     run.close()
-    assert "Nuclei_properties.csv" in run_files(run) and "FAILED" in open(run_path(run, "run_log.txt")).read()
+    assert "Nuclei_combined.csv" in run_files(run) and "FAILED" in open(run_path(run, "run_log.txt")).read()
 
 
 def test_stop_and_close(app):  # Stop, and closing the window mid-run: both keep the _incomplete tables
@@ -545,8 +553,9 @@ def test_stop_and_close(app):  # Stop, and closing the window mid-run: both keep
     assert len(run._durations) < N_IMAGES and "Stopped:" in run._log.toPlainText() and batch._run_button.isEnabled()
     shot(run, "11_progress_stopped")
     files = run_files(run)
-    assert "Nuclei_properties_incomplete.csv" in files and "Summary_Foci_per_Nuclei_incomplete.csv" in files
-    assert "Nuclei_combined_incomplete.csv" in files and "Nuclei_properties.csv" not in files
+    assert "Padded_properties_incomplete.csv" in files and "Summary_Foci_per_Nuclei_incomplete.csv" in files
+    assert "Nuclei_combined_incomplete.csv" in files and "Nuclei_combined.csv" not in files
+    assert not any(name.startswith(("Nuclei_properties", "Foci_per_Nuclei")) for name in files)  # combined: none
     # closing the window while running: stops, and closes once the images being analysed are done
     batch._run_button.click()
     run = batch._run_window
@@ -555,7 +564,7 @@ def test_stop_and_close(app):  # Stop, and closing the window mid-run: both keep
     assert run.isVisible() and run._close_when_done
     assert wait(60, lambda: not run.isVisible())
     assert batch._run_button.isEnabled()
-    assert "Foci_per_Nuclei_incomplete.csv" in run_files(run)
+    assert "Nuclei_combined_incomplete.csv" in run_files(run)
 
 
 def test_data_pipeline_run(app):  # a run with every data step on 4 threads: every table against direct calculation
@@ -572,13 +581,12 @@ def test_data_pipeline_run(app):  # a run with every data step on 4 threads: eve
     assert wait(600, lambda: not run._running and not run._saving)
     assert run._n_failed == 0 and len(run._durations) == len(SAMPLES)
     shot(run, "12_progress_data_done")
+    # Nuclei's per-object tables (properties, foci per nucleus, morphology, colocalisation) are all in Nuclei_combined,
+    # and Foci's (properties, channel intensities) in Foci_combined: not saved themselves; their Summaries are
     assert run_files(run) == sorted([
-        "Nuclei_properties.csv", "Foci_properties.csv", "Padded_properties.csv", "Foci [1]_properties.csv",
-        "Foci_per_Nuclei.csv", "Summary_Foci_per_Nuclei.csv", "sum_channel1_per_Foci_bgnorm.csv",
-        "median_channel1_per_Foci_bgnorm.csv", "mean_channel1_per_Foci_bgnorm.csv", "Nuclei_morphology.csv",
-        "Foci_thresholds_per_Nuclei.csv", "Foci_histogram_per_Nuclei.csv", "Nuclei_combined.csv", "Foci_combined.csv",
-        "Colocalisation_Foci [1]_with_Foci_per_Nuclei.csv", "Summary_Colocalisation_Foci [1]_with_Foci_per_Nuclei.csv",
-        "run_log.txt", "data_pipeline.json"])  # every table, and no _incomplete left
+        "Nuclei_combined.csv", "Foci_combined.csv", "Padded_properties.csv", "Foci [1]_properties.csv",
+        "Summary_Foci_per_Nuclei.csv", "Summary_Colocalisation_Foci [1]_with_Foci_per_Nuclei.csv",
+        "Foci_thresholds_per_Nuclei.csv", "Foci_histogram_per_Nuclei.csv", "run_log.txt", "data_pipeline.json"])
     # the same analysis called directly
     paths = pipeline.list_images(folder)
     names = [os.path.basename(p) for p in paths]
@@ -590,23 +598,22 @@ def test_data_pipeline_run(app):  # a run with every data step on 4 threads: eve
         nuclei = app.module.nucleate(image[0], **NUCLEI)
         direct[os.path.basename(path)] = (image, nuclei, app.module.findfoci_combined(image[1], nuclei, **FOCI),
                                           app.module.findfoci_combined(image[1], nuclei, **FOCI_1))
-    properties = read_csv(run_path(run, "Nuclei_properties.csv"))
-    assert properties[0] == ["Sum intensity ctrl", "Sum intensity drug A", "Size ctrl", "Size drug A",
-                             "Intensity per pixel ctrl", "Intensity per pixel drug A"]  # by type, then sample
-    assert [int(v) for v in column(properties, 2)] == np.concatenate(
-        [object_sizes(direct[n][1]) for n in names[:half]]).tolist()
-    assert [int(v) for v in column(properties, 3)] == np.concatenate(
-        [object_sizes(direct[n][1]) for n in names[half:]]).tolist()
-    per = read_csv(run_path(run, "Foci_per_Nuclei.csv"))
-    assert per[0][5:] == ["Foci count", "Foci mean size", "Foci mean sum intensity", "Foci [1] count",
-                          "Foci [1] mean size", "Foci [1] mean sum intensity"]
+    combined = read_csv(run_path(run, "Nuclei_combined.csv"))
+    morphology_columns = ["Area", "Perimeter", "Equivalent diameter", "Z slices", "Circularity", "Solidity",
+                          "Extent", "Max length", "Min width", "Major axis", "Minor axis", "Aspect ratio"]
+    assert combined[0] == (["File name", "Sample", "Object", "Nuclei size", "Nuclei sum intensity",
+                            "Nuclei intensity per pixel", "Foci count", "Foci mean size", "Foci mean sum intensity",
+                            "Foci [1] count", "Foci [1] mean size", "Foci [1] mean sum intensity"] + morphology_columns
+                           + ["Foci [1] overlapping Foci", "% Foci [1] overlapping Foci", "Foci overlapping Foci [1]",
+                              "% Foci overlapping Foci [1]"])  # each measurement once
+    assert [int(r[3]) for r in combined[1:]] == np.concatenate([object_sizes(direct[n][1]) for n in names]).tolist()
     counts = {}
     for n in names:
         image, nuclei, foci, foci_1 = direct[n]
-        rows = [r for r in per[1:] if r[0] == n]
+        rows = [r for r in combined[1:] if r[0] == n]
         counts[n] = foci_counts(foci, nuclei)
-        assert [int(r[5]) for r in rows] == counts[n].tolist()
-        assert [int(r[8]) for r in rows] == foci_counts(foci_1, nuclei).tolist()
+        assert [int(r[6]) for r in rows] == counts[n].tolist()
+        assert [int(r[9]) for r in rows] == foci_counts(foci_1, nuclei).tolist()
         assert all(r[1] == ("ctrl" if n.startswith("ctrl") else "drug A") for r in rows)
     ctrl = np.concatenate([counts[n] for n in names[:half]])
     drug = np.concatenate([counts[n] for n in names[half:]])
@@ -623,53 +630,35 @@ def test_data_pipeline_run(app):  # a run with every data step on 4 threads: eve
     assert [int(r[1]) for r in histogram[1:]] == np.bincount(ctrl, minlength=top + 1).tolist()
     assert [int(r[2]) for r in histogram[1:]] == np.bincount(drug, minlength=top + 1).tolist()
     image, nuclei, foci, foci_1 = direct[names[0]]
-    morphology = read_csv(run_path(run, "Nuclei_morphology.csv"))
-    assert morphology[0][:4] == ["File name", "Sample", "Object", "Area"] and len(morphology[0]) == 3 + 12
     areas = [int((nuclei == k).any(axis=0).sum()) for k in range(1, int(nuclei.max()) + 1) if (nuclei == k).any()]
-    assert [int(r[3]) for r in morphology[1:] if r[0] == names[0]] == areas
-    mean = read_csv(run_path(run, "mean_channel1_per_Foci_bgnorm.csv"))
-    want = []  # background normalised mean of the first image's first 5 foci
-    for f in range(1, 6):
-        owners = nuclei[foci == f]
-        values, n = np.unique(owners[owners > 0], return_counts=True)
-        k = values[np.argmax(n)]
-        want.append(image[1][foci == f].mean() - np.median(image[1][(nuclei == k) & (foci == 0)]))
-    assert mean[0] == ["ctrl", "drug A"] and np.allclose([float(r[0]) for r in mean[1:6]], want, atol=1e-3)
-    coloc = read_csv(run_path(run, "Colocalisation_Foci [1]_with_Foci_per_Nuclei.csv"))
-    assert coloc[0] == ["File name", "Sample", "Object", "Foci [1] count", "Foci [1] overlapping Foci",
-                        "% Foci [1] overlapping Foci", "Foci count", "Foci overlapping Foci [1]",
-                        "% Foci overlapping Foci [1]"]
+    assert [int(r[12]) for r in combined[1:] if r[0] == names[0]] == areas  # Area
     overlapping = [f for f in range(1, int(foci_1.max()) + 1) if (foci[foci_1 == f] > 0).any()]
-    assert sum(int(r[4]) for r in coloc[1:] if r[0] == names[0]) == len(overlapping)
+    assert sum(int(r[24]) for r in combined[1:] if r[0] == names[0]) == len(overlapping)
+    summary = read_csv(run_path(run, "Summary_Foci_per_Nuclei.csv"))
+    assert [r[0] for r in summary[1:]] == ["ctrl", "drug A"]
+    assert abs(float(summary[1][5]) - np.mean(ctrl)) < 1e-3  # Foci count: each sample's mean
     coloc_summary = read_csv(run_path(run, "Summary_Colocalisation_Foci [1]_with_Foci_per_Nuclei.csv"))
     assert coloc_summary[0][:3] == ["Sample", "n images", "n objects"]
     assert [r[0] for r in coloc_summary[1:]] == ["ctrl", "drug A"]
-    # the combined tables hold the same values as the tables they join, row for row
-    combined = read_csv(run_path(run, "Nuclei_combined.csv"))
-    assert combined[0] == (per[0][:5] + ["Nuclei intensity per pixel"] + per[0][5:] + morphology[0][3:]
-                           + coloc[0][4:6] + coloc[0][7:])  # each measurement once
-    assert len(combined) == len(per) == len(morphology) == len(coloc)
-    for r, a, m, c in zip(combined[1:], per[1:], morphology[1:], coloc[1:]):
-        assert r[:5] + r[6:12] == a and r[12:24] == m[3:] and r[24:26] == c[4:6] and r[26:28] == c[7:9]
-        assert r[9] == c[3] and r[6] == c[6]  # the colocalisation counts left out equal Foci_per's
-    assert [r[5] for r in combined[1:]] == column(properties, 4) + column(properties, 5)
     foci_combined = read_csv(run_path(run, "Foci_combined.csv"))
     assert foci_combined[0] == ["File name", "Sample", "Object", "Nuclei object", "Foci size", "Foci sum intensity",
                                 "Foci intensity per pixel", "Sum channel1 bgnorm", "Median channel1 bgnorm",
                                 "Mean channel1 bgnorm"]
-    owners = []
+    want, owners = [], []  # background normalised mean of the first image's first 5 foci; each focus's nucleus
     for f in range(1, int(foci.max()) + 1):
         if (foci == f).any():
             o = nuclei[foci == f]
             o = o[o > 0]
             values, n = np.unique(o, return_counts=True)
             owners.append(str(int(values[np.argmax(n)])) if len(o) else "")
+            if len(want) < 5:
+                k = values[np.argmax(n)]
+                want.append(image[1][foci == f].mean() - np.median(image[1][(nuclei == k) & (foci == 0)]))
     first = [r for r in foci_combined[1:] if r[0] == names[0]]
     assert [r[3] for r in first] == owners
     assert np.allclose([float(r[9]) for r in first[:5]], want, atol=1e-3)
-    assert [r[9] for r in foci_combined[1:]] == column(mean, 0) + column(mean, 1)
     log = open(run_path(run, "run_log.txt")).read()
-    assert f"Finished: {len(SAMPLES)} of {len(SAMPLES)}" in log and "16 tables saved" in log
+    assert f"Finished: {len(SAMPLES)} of {len(SAMPLES)}" in log and "8 tables saved" in log
 
 
 # ------------------------------------------------------------------------------------------------ 2D and 5D images
@@ -1031,12 +1020,13 @@ def test_batch_on_compiled(app, harmony_archive):  # the pipeline run on the com
     assert [row[:2] for row in summary[1:]] == [["ctrl_24h_Plate A", "1"], ["ctrl_Plate A", "2"],  # natural order
                                                 ["drug_1uM_Plate A", "2"], ["r02c03_Plate A", "3"],
                                                 ["r03c01_Time_t1", "1"], ["r03c01_Time_t2", "1"]]
-    per = read_csv(run_path(run, "Foci_per_Nuclei.csv"))
+    per = read_csv(run_path(run, "Nuclei_combined.csv"))
+    assert per[0][6] == "Foci count"
     image = tifffile.imread(os.path.join(app.state["compiled"], "r03c01_Time_1.tiff"))[1]  # its second timepoint
     nuclei = app.module.nucleate(image[0], **NUCLEI)
     foci = app.module.findfoci_combined(image[1], nuclei, **FOCI)
     rows = [row for row in per[1:] if row[0] == "r03c01_Time_1.tiff [t2]"]
-    assert [int(row[5]) for row in rows] == foci_counts(foci, nuclei).tolist() and rows[0][1] == "r03c01_Time_t2"
+    assert [int(row[6]) for row in rows] == foci_counts(foci, nuclei).tolist() and rows[0][1] == "r03c01_Time_t2"
 
 
 def test_slow_archive_read(app, harmony_archive, monkeypatch):  # a slow read: progress shown; result taken by the timer

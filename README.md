@@ -45,7 +45,8 @@ Hover over a setting to see what it does.
 
 ## Batch analyse
 
-1. **Create pipeline**: add steps, then **Save**.
+1. **Create pipeline**: add steps, then **Save**. Image and data analysis steps are kept in two halves of the
+   pipeline; the arrow on a step's header shows or hides its settings (steps loaded from a file start hidden).
 2. **Load pipeline** and **Select images** (a folder of `.tif` files).
 3. Set **Threads** (images analysed at once) and click **Run!**
 
@@ -133,7 +134,9 @@ Each run saves into `<image folder>/<pipeline name>/`:
 - the pipeline as run (`.json`)
 - the run log (`.txt`)
 
-Every run also saves each result's properties, and foci per nucleus with a summary per sample. The sample is the
+Every run also saves each result's properties, and foci per nucleus with a summary per sample. When a result has
+two or more per-object tables (e.g. its properties, foci per object, morphology), they are saved as one
+`<result>_combined.csv` instead of separately; their per-sample `Summary_` tables are still saved. The sample is the
 file name without its last number (`ctrl_1.tif` and `ctrl_2.tif` are sample `ctrl`); each timepoint of a time
 series is an image and a sample of its own (`ctrl_1.tif [t2]` is sample `ctrl_t2`). Tables end in `_incomplete`
 until the run finishes.
