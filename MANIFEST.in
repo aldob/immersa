@@ -1,0 +1,3 @@
+# Files for the source package (sdist) besides the code: the tests, with their shared set-up (conftest.py)
+graft tests
+global-exclude __pycache__ *.py[cod]
