@@ -1,20 +1,29 @@
 # immersa.py
 # Immersa: finds nuclei and DNA damage foci in 3D confocal stacks in napari. Images are (z, y, x), or (channel, z, y, x)
-# with up to 4 channels, typically 10 x 2160 x 2160. Started by the immersa command, python immersa.py or napari
-# immersa.py (main, group 13; the immersa command itself is in __main__.py).
-#   Find nuclei:   large blobs above a threshold in one channel                      -> 'Nuclei' labels layer
-#   Find foci:     small blobs above a threshold inside the nuclei (or any labels)   -> 'Foci' labels layer
-#                  (with Out of bounds ticked, a focus may carry on past its object's edge)
-#   Pad objects:   nuclei or foci grown by n pixels in y and x, or just the ring     -> 'Padded' labels layer
-#   Batch analyse: a pipeline of the panels above, run on every image in a folder    -> .csv tables of the results
-#                  (made in a pipeline window and saved as a file, with data analysis steps that add tables: see
-#                  immersa_pipeline_tools.py, imported below)
+# with up to 4 channels, typically 10 x 2160 x 2160; 2D images are analysed as one z slice, and time series one
+# timepoint at a time (a .tif's axes are read from its metadata: see immersa_pipeline_tools.py's tif_layout). Started by
+# the immersa command, python immersa.py or napari immersa.py (main, group 13; the immersa command itself is in
+# __main__.py).
+#   Find nuclei:     large blobs above a threshold in one channel                    -> 'Nuclei' labels layer
+#   Find foci:       small blobs above a threshold inside the nuclei (or any labels) -> 'Foci' labels layer
+#                    (with Out of bounds ticked, a focus may carry on past its object's edge)
+#   Pad objects:     nuclei or foci grown by n pixels in y and x, or just the ring   -> 'Padded' labels layer
+#   Batch analyse:   a pipeline of the panels above, run on every image in a folder  -> .csv tables of the results
+#                    (made in a pipeline window and saved as a file, with data analysis steps that add tables: see
+#                    immersa_pipeline_tools.py, imported below), or (Harmony archive ticked) on every field of a
+#                    Harmony 5.x archive, read straight from its planes
+#   Harmony compile: a Harmony 5.x archive's planes as one OME-TIFF per field        -> .tiff files in hs, then
+#                    (both Harmony options name plates and wells and leave wells out    Batch analyse's image folder
+#                    with the same layout window: see immersa_harmony_tools.py, imported below)
 #
 # OVERALL FLOW
-#   image layer                   --[Find nuclei panel]----> nucleate          --> 'Nuclei' labels layer
-#   image + labels layer          --[Find foci panel]------> findfoci_combined --> 'Foci' labels layer
-#   result labels layer           --[Pad objects panel]----> pad_objects       --> 'Padded' labels layer
-#   pipeline file + image folder  --[Batch analyse panel]--> pipeline.BatchRun --> .csv tables in the image folder
+#   image layer                   --[Find nuclei panel]------> nucleate           --> 'Nuclei' labels layer
+#   image + labels layer          --[Find foci panel]--------> findfoci_combined  --> 'Foci' labels layer
+#   result labels layer           --[Pad objects panel]------> pad_objects        --> 'Padded' labels layer
+#   pipeline file + image folder  --[Batch analyse panel]----> pipeline.BatchRun  --> .csv tables in the image folder
+#   (or a Harmony archive)                                                           (or in the archive folder)
+#   Harmony archive               --[Harmony compile panel]--> harmony.CompileRun --> .tiff files in hs, then Batch
+#                                                                                      analyse's image folder
 #
 # CONTENTS
 #    1. SHARED HELPERS           numba helpers used by both Find nuclei and Find foci
@@ -29,11 +38,14 @@
 #   10. FAST LABEL CONTOURS      faster drop-in for napari's contour drawing
 #   11. WIDGETS                  the three analysis panels, their dropdowns and headers
 #   12. BATCH ANALYSE            the analysis panels as pipeline steps, for immersa_pipeline_tools.py
-#   13. RUN                      main(): starts napari with the panels, opening any images given
+#   13. RUN                      main(): starts napari with the panels (Batch analyse and Harmony compile from
+#                                their own files), opening any images given
 #
 # Conventions:
 #   - functions starting with _ are internal steps; @njit functions are compiled by numba
 #   - label masks are uint16, or uint32 when there are 65535 or more objects
+#   - the analysis works on 3D (z, y, x) arrays; nucleate, findfoci_combined and pad_objects also take 2D (y, x) ones,
+#     analysed as one z slice, and give back a 2D mask
 #   - "raster order" is flat index order (z, then y, then x); "runs" are stretches of voxels along x
 #   - each analysis runs on one thread. Batch analyse runs several images at once, one per thread, so every @njit
 #     function is nogil (it lets the other threads run while it works)
@@ -63,9 +75,11 @@ from uuid import uuid4
 
 if __package__:  # installed: part of the immersa package
     from . import immersa_pipeline_tools as pipeline  # Batch analyse panel, pipeline window, batch run, its tables
-else:  # run as a script: the file next to it (napari doesn't put this file's folder on the import path)
+    from . import immersa_harmony_tools as harmony  # Harmony compile panel: Harmony archives -> OME-TIFF files
+else:  # run as a script: the files next to it (napari doesn't put this file's folder on the import path)
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import immersa_pipeline_tools as pipeline
+    import immersa_harmony_tools as harmony
 
 
 ########################################################################################################################
@@ -196,10 +210,18 @@ def _smaller(value, age, a, b):  # heap order: value, then age
 # Labels layers not made by the analysis (drawn, or opened from a file) have no 'type': Pad objects doesn't list them,
 # and get_objects checks and converts them before Find foci uses them.
 # Batch analyse neither lists nor makes layers: it reads each image from its file (group 12).
+# An image layer's axes (image_axes) are those of the .tif it was opened from, from the file's OME or ImageJ metadata,
+# if the layer's data has the shape tifffile reads; else by its number of dimensions: 2D (y, x), 3D (z, y, x), 4D
+# (channel, z, y, x), 5D (timepoint, channel, z, y, x). So a 2D image with channels, which napari shows as a stack with
+# one slider, is still analysed by channel. The analysis panels work on one channel of one timepoint: the timepoint the
+# viewer shows.
 #
 # FLOW (separate functions, called from the WIDGETS group; "=>" is what each returns)
-#   get_volume(image layer, channel)                 => 3D (z, y, x) array of that channel
-#   get_objects(labels layer, image layer, channel)  => 3D uint16 / uint32 labels matching the channel, warning or None
+#   image_axes(image layer)                          => its axes, e.g. 'CZYX' (pipeline.axes_for, once per layer)
+#   get_volume(image layer, channel)                 => (z, y, x) array of that channel at the timepoint shown ((y, x)
+#                                                       for a 2D image)
+#     |- image_axes, _shown_timepoint, _take           the axes; the viewer's timepoint; that channel and timepoint
+#   get_objects(labels layer, image layer, channel)  => uint16 / uint32 labels matching the channel, warning or None
 #     1. get_volume                                     the channel, to check the labels' size against
 #     2. size and type checked, labels converted       (ValueError if they can't be used)
 #     3. scale and position compared with the image    => warning
@@ -239,13 +261,41 @@ def layer_id(layer):  # id that survives renaming: layer.unique_id (napari 0.5+)
         return layer.unique_id
     return layer.metadata.setdefault('id', uuid4())
 
-def get_volume(layer, channel):  # the 3D (z, y, x) stack of one channel of an image layer
-    return layer.data[channel] if layer.data.ndim == 4 else layer.data
+_layer_axes = {}  # (layer_id, data shape) -> the axes image_axes found: each layer's file is read once
 
-def get_objects(objects_layer, image_layer, channel):  # labels layer -> checked 3D uint16/uint32 labels for Find foci
+def image_axes(layer):  # an image layer's axes, letters of 'TCZYX' in its data's order (e.g. 'CYX')
+    """
+    Those of the .tif the layer was opened from, if its data has the shape tifffile reads, else by its number of
+    dimensions (pipeline.axes_for). Raises ValueError for data that isn't 2D to 5D.
+    """
+    key = (layer_id(layer), tuple(layer.data.shape))
+    if key not in _layer_axes:
+        _layer_axes[key] = pipeline.axes_for(getattr(layer.source, 'path', None), layer.data.shape)
+    return _layer_axes[key]
+
+def _shown_timepoint(layer, axes):  # the timepoint the viewer shows for an image layer (0 if it has no T axis)
+    if 'T' not in axes:
+        return 0
+    i = axes.index('T')
+    position = layer.world_to_data(viewer.dims.point)  # the viewer's position, in the layer's data coordinates
+    return int(np.clip(round(float(position[i])), 0, layer.data.shape[i] - 1))
+
+def _take(data, axes, channel, timepoint):  # one channel of one timepoint: the Z, Y and X axes left
+    return data[tuple(timepoint if a == 'T' else channel if a == 'C' else slice(None) for a in axes)]
+
+def get_volume(layer, channel):  # one channel of an image layer: (z, y, x), or (y, x) for a 2D image
+    """
+    channel: its place on the C axis (ignored if the image has none). A time series gives the timepoint the viewer
+    shows. Raises ValueError for an image that isn't 2D to 5D.
+    """
+    axes = image_axes(layer)
+    return _take(layer.data, axes, channel, _shown_timepoint(layer, axes))
+
+def get_objects(objects_layer, image_layer, channel):  # labels layer -> checked uint16/uint32 labels for Find foci
     """
     Returns (labels the same shape as the channel, uint16 or uint32 for 65535+ objects; warning message or None).
-    Converts: multiscale -> full resolution; 4D -> the selected channel; other integer types -> uint16 / uint32 (so
+    Converts: multiscale -> full resolution; labels the image's own shape (e.g. one set per channel) -> those of the
+    selected channel (and the timepoint shown); other integer types -> uint16 / uint32 (so
     numba needn't compile new versions); if any label is above 1,000,000, all are renumbered 1, 2, 3, ... in the same
     order (some arrays are as long as the largest label).
     Raises ValueError, with a message for the user, if the size doesn't match or the labels aren't whole numbers >= 0.
@@ -256,11 +306,12 @@ def get_objects(objects_layer, image_layer, channel):  # labels layer -> checked
     if getattr(objects_layer, 'multiscale', False):
         data = data[0]
     size = lambda shape: ' x '.join(map(str, shape))
-    if data.ndim == 4:
-        if image_layer.data.ndim != 4 or tuple(data.shape) != tuple(image_layer.data.shape):
-            raise ValueError(f"'{objects_layer.name}' ({size(data.shape)}) is not the same size as '{image_layer.name}' "
-                             f"({size(image_layer.data.shape)}). Choose objects made for this image.")
-        data = data[channel]  # only the selected channel's labels
+    if data.ndim > len(volume_shape) and tuple(data.shape) == tuple(image_layer.data.shape):
+        axes = image_axes(image_layer)  # only the selected channel's (and timepoint's) labels
+        data = _take(data, axes, channel, _shown_timepoint(image_layer, axes))
+    elif data.ndim > len(volume_shape) and data.ndim == image_layer.data.ndim:
+        raise ValueError(f"'{objects_layer.name}' ({size(data.shape)}) is not the same size as '{image_layer.name}' "
+                         f"({size(image_layer.data.shape)}). Choose objects made for this image.")
     elif tuple(data.shape) != volume_shape:
         raise ValueError(f"'{objects_layer.name}' ({size(data.shape)}) is not the same size as channel {channel} of "
                          f"'{image_layer.name}' ({size(volume_shape)}). Choose objects made for this image.")
@@ -327,8 +378,9 @@ def get_objects(objects_layer, image_layer, channel):  # labels layer -> checked
 def nucleate(dflist, threshold=200, min_size=3000, max_size=0, remove_edges=False, split=0,  # image -> nuclei mask
              step=None):
     """
-    Finds the nuclei in a 3D image. Returns a label mask (uint16, or uint32 for 65535+ nuclei) with the nuclei numbered
-    1, 2, ... in raster order of their first voxel (as cc3d numbers them).
+    Finds the nuclei in a 3D image (a 2D image is taken as one z slice, and its mask given back 2D). Returns a label
+    mask (uint16, or uint32 for 65535+ nuclei) with the nuclei numbered 1, 2, ... in raster order of their first voxel
+    (as cc3d numbers them).
         threshold     voxels above it can be nucleus
         min_size      smallest nucleus in voxels (also the smallest piece that counts as a seed when splitting);
                       0: no limit
@@ -339,6 +391,8 @@ def nucleate(dflist, threshold=200, min_size=3000, max_size=0, remove_edges=Fals
                       min_size voxels (1, every voxel, when min_size < 2 * pi * z_len: 63 for 10 slices)
     Max size and edges are tested after splitting, so touching nuclei are tested one by one.
     """
+    if np.ndim(dflist) == 2:  # 2D: a stack of one z slice
+        return nucleate(np.asarray(dflist)[np.newaxis], threshold, min_size, max_size, remove_edges, split, step)[0]
     dflist = np.ascontiguousarray(dflist)
     z_len, y_len, x_len = dflist.shape
     min_size = max(1, int(min_size))  # 0 (no limit) is the same as 1: every blob has a voxel
@@ -713,11 +767,15 @@ def findfoci_combined(dflist, nuclei, threshold=200, min_size=50, max_size=0,  #
     With out_of_bounds, foci carry on outside the objects (see _add_out_of_bounds), and the sizes are of whole foci.
     min_size and max_size are in voxels, 0 for no limit. split: 0 no splitting (step 3 is skipped), 1-100 how deep a
     dip between two peaks must be for a focus to be split there (see splitfoci3d); 100 splits at every dip.
-    Returns the foci label mask (uint16, or uint32 for 65535+ foci).
+    Returns the foci label mask (uint16, or uint32 for 65535+ foci). A 2D image and objects are taken as one z slice,
+    and the mask given back 2D.
     """
     if np.shape(nuclei) != np.shape(dflist):  # the numba functions read both images voxel by voxel
         raise ValueError(f"the objects ({' x '.join(map(str, np.shape(nuclei)))}) and the image channel "
                          f"({' x '.join(map(str, np.shape(dflist)))}) are not the same size")
+    if np.ndim(dflist) == 2:  # 2D: a stack of one z slice
+        return findfoci_combined(np.asarray(dflist)[np.newaxis], np.asarray(nuclei)[np.newaxis], threshold, min_size,
+                                 max_size, bgnorm, out_of_bounds, split)[0]
     dflist, nuclei = np.ascontiguousarray(dflist), np.ascontiguousarray(nuclei)
     min_size = max(1, int(min_size))  # 0 (no limit) is the same as 1: every focus has a voxel
 
@@ -1743,7 +1801,10 @@ def pad_objects(labels, n, included):  # labels -> each object padded by n pixel
     """
     Returns a new label mask in which each background voxel within n pixels of an object in the same z slice (straight-
     line distance in y and x) gets the label of the nearest object. With included False the objects' own voxels are 0.
+    2D labels are taken as one z slice, and the mask given back 2D.
     """
+    if labels.ndim == 2:  # 2D: a stack of one z slice
+        return pad_objects(labels[np.newaxis], n, included)[0]
     out = np.zeros(labels.shape, labels.dtype)  # numpy's zeros: memory is only set up where padding is written
     _pad_planes(labels, int(n), included, out)
     return out
@@ -2076,7 +2137,8 @@ def _reflect(i, n):  # index i mirrored into 0..n-1, as scipy.ndimage's 'reflect
 # for no limit, large numbers as 1e6), defined first because the panels' decorators use it. Each panel's widget
 # options (its @magicgui arguments other than the button) are kept in a dict, FIND_NUCLEI_OPTIONS and so on, so that
 # the pipeline window can make the same widgets without the button (group 12). Each panel sits under a header button
-# (made in RUN) that shows or hides it; the fourth panel, Batch analyse, is made by immersa_pipeline_tools.py.
+# (made in RUN) that shows or hides it; the fourth and fifth panels, Batch analyse and Harmony compile, are made by
+# immersa_pipeline_tools.py and immersa_harmony_tools.py.
 # PANEL_WIDTH and SIZE_BOX_WIDTH below set the widths.
 #
 # FLOW (in call order)
@@ -2097,6 +2159,7 @@ def _reflect(i, n):  # index i mirrored into 0..n-1, as scipy.ndimage's 'reflect
 #     2. layer_id, PadInfo                                           => settings record
 #     3. _add_result(mask, name, settings record)                    => 'Padded' labels layer
 #   Image dropdown changed        -> image_changed(panel, image name) => Channel choices, Threshold and size limits
+#                                      |- image_axes                     the image's channels and voxels
 #   layer added, removed, renamed -> update_dropdowns()               => Image and Objects choices of all panels
 #   panel header clicked          -> _show_panel(header, panel, title, shown) => panel shown or hidden, arrow to match
 
@@ -2289,11 +2352,17 @@ def _add_result(mask, name_user, default_name, labeltype, parent, c, analysis): 
 def image_changed(widget, image_name):  # sets a panel's Channel choices and limits for the chosen image
     if not image_name:
         return
-    data = viewer.layers[image_name].data
-    widget.Channel.choices = list(range(data.shape[0])) if data.ndim == 4 else [0]  # one choice unless 4D
-    widget.Channel.enabled = data.ndim == 4
+    layer = viewer.layers[image_name]
+    data = layer.data
+    try:
+        axes = image_axes(layer)
+    except ValueError:  # not 2D to 5D: the analysis says so when clicked
+        axes = pipeline.POSITIONAL_AXES[3]
+    sizes = dict(zip(axes, data.shape))
+    widget.Channel.choices = list(range(sizes.get('C', 1)))  # one choice unless the image has channels
+    widget.Channel.enabled = 'C' in axes
     widget.Threshold.max = np.iinfo(data.dtype).max if np.issubdtype(data.dtype, np.integer) else int(data.max())
-    widget.Size.max = int(np.prod(data.shape[-3:]))  # number of voxels
+    widget.Size.max = int(np.prod([sizes.get(a, 1) for a in 'ZYX']))  # number of voxels
 
 def update_dropdowns(event=None):  # refreshes the Image and Objects dropdowns from viewer.layers
     images = [l.name for l in viewer.layers if isinstance(l, napari.layers.Image)]
@@ -2399,20 +2468,24 @@ STEP_TYPES = (  # the image steps a pipeline can have, in the order the pipeline
 #    3. napari.Viewer()                                opens napari
 #    4. tiny labels layer added, removed               loads napari's labels code now rather than on the first click
 #    5. pipeline.BatchPanel(STEP_TYPES, PANEL_WIDTH)   the Batch analyse panel
-#    6. panels laid out                                the three analysis panels, then Batch analyse, in a scroll
-#                                                      area, each under a header button that shows or hides it
-#                                                      (_show_panel; hidden at start), with dividers between them
-#    7. events connected                               Image dropdowns -> image_changed; layers added / removed /
+#    6. harmony.CompilePanel(on_compiled)              the Harmony compile panel. on_compiled is batch_panel.
+#                                                      set_image_folder: a compile that writes every file makes its
+#                                                      output folder Batch analyse's image folder
+#    7. panels laid out                                the three analysis panels, then Batch analyse and Harmony
+#                                                      compile, in a scroll area, each under a header button that
+#                                                      shows or hides it (_show_panel; hidden at start), with
+#                                                      dividers between them
+#    8. events connected                               Image dropdowns -> image_changed; layers added / removed /
 #                                                      renamed -> update_dropdowns
-#    8. scroll area docked on the right                PANEL_WIDTH wide to start
-#    9. the images given opened                        each one's 'inserted' event fills the dropdowns
-#   10. napari.run()
+#    9. scroll area docked on the right                PANEL_WIDTH wide to start
+#   10. the images given opened                        each one's 'inserted' event fills the dropdowns
+#   11. napari.run()
 
 def main(images=()):  # starts Immersa: napari with the panels docked, the image files given opened
     """
-    viewer and batch_panel are module globals: the panels' functions use viewer (e.g. viewer.layers).
+    viewer, batch_panel and harmony_panel are module globals: the panels' functions use viewer (e.g. viewer.layers).
     """
-    global viewer, batch_panel
+    global viewer, batch_panel, harmony_panel
     from qtpy.QtWidgets import QWidget, QVBoxLayout, QFrame, QScrollArea, QPushButton
     from qtpy.QtCore import Qt
 
@@ -2431,6 +2504,8 @@ def main(images=()):  # starts Immersa: napari with the panels docked, the image
 
     # Batch analyse: .native is its Qt widget, as for the magicgui panels, so it is laid out the same way below
     batch_panel = pipeline.BatchPanel(STEP_TYPES, PANEL_WIDTH)
+    # Harmony compile: its output folder becomes Batch analyse's image folder once every file is written
+    harmony_panel = harmony.CompilePanel(batch_panel.set_image_folder)
 
     # the panels, one under the other with a divider between them, in a scroll area docked on the right. Each has a
     # header button with its name: clicking it shows or hides the panel (_show_panel). All start hidden
@@ -2438,7 +2513,8 @@ def main(images=()):  # starts Immersa: napari with the panels docked, the image
     layout = QVBoxLayout(container)
     layout.setSpacing(10)
     for title, widget in (("FIND NUCLEI", find_nuclei_widget), ("FIND FOCI", find_foci_widget),
-                          ("PAD OBJECTS", pad_objects_widget), ("BATCH ANALYSE", batch_panel)):
+                          ("PAD OBJECTS", pad_objects_widget), ("BATCH ANALYSE", batch_panel),
+                          ("HARMONY COMPILE", harmony_panel)):
         if layout.count():
             # a 1 pixel mid-grey line, seen in light and dark themes (napari's theme hides a plain QFrame line)
             line = QFrame()

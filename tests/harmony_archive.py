@@ -1,0 +1,102 @@
+# A synthetic Harmony 5.x archive for the tests, laid out as Harmony exports one:
+#   <archive>/hs/<GUID>/<GUID without its last section>.kw.txt
+#   <archive>/hs/<GUID>/images/Index.xml
+#   <archive>/hs/<GUID>/images/[<well folder>/]r01c01f01p01-ch1sk1fk1fl1.tiff, ...
+#   <archive>/hs/<GUID>/flatfieldcorrection/flatfield.xml
+# Each field's planes are a make_image (conftest.py) stack: ChannelID 1 its nuclei channel, ChannelID 2 its foci.
+#   make_harmony_archive(root)   writes the archive and returns what it holds (PLATES, and the stacks written)
+import json
+import os
+
+import numpy as np
+
+from conftest import make_image
+
+SHAPE = (6, 512, 512)  # z, y, x of each field: smaller than a real 2160 x 2160 field, for speed
+N_NUCLEI = 6
+PIXEL_M = 2.99e-7  # pixel size in metres, as Harmony writes it
+Z_STEP_M = 1e-6  # plane spacing in metres
+CHANNELS = {1: "HOECHST 33342", 2: "Alexa 488"}  # ChannelID -> name
+NAMESPACE = "http://www.perkinelmer.com/PEHH/HarmonyV5"
+# one measurement each: GUID, PLATENAME, {well: number of fields}, timepoints, whether planes are in well folders, and
+# the index's PlateRows x PlateColumns and MeasurementStartTime (None: not in the index)
+PLATES = [
+    ("3f2a8c1e-0d4b-4c7a-9e21-6b5d8f0a1c11", "Plate A", {"r01c01": 2, "r01c02": 2, "r02c01": 1, "r02c02": 1}, 1, False,
+     (8, 12), "2026-12-01T10:00:00"),
+    ("8b7e6d5c-4a3b-4291-8f0e-1d2c3b4a5f22", "Plate B", {"r02c03": 3}, 1, True, (16, 24), "2026-12-02T11:30:00"),
+    ("c4d3e2f1-a0b9-4c8d-8e7f-6a5b4c3d2e33", "Time", {"r03c01": 1}, 2, False, None, None),
+]
+MISSING_PLANE = ("Plate B", "r02c03", 2, 3, 2)  # (plate, well, field, plane, channel) deleted after writing
+FLATFIELD = ("{Background: {Character: NonFlat, Mean: 100.0, NormalizationMean: 1.0, Profile: {Coefficients: "
+             "[[1.0], [0.05, -0.04], [-0.1, 0.02, -0.08]], Dims: [512, 512], Origin: [255.5, 255.5], Scale: "
+             "[0.001953125, 0.001953125], Type: Polynomial}}, Channel: CHANNEL_ID, ChannelName: CHANNEL_NAME, "
+             "Foreground: {Character: Flat, Profile: {Type: Identity}}, Version: Acapella:2013}")  # a profile's text
+
+
+def field_stack(plate_index, well_index, field, timepoint):  # (2, z, y, x) uint16 planes of a field (same each call)
+    return make_image(1000 * plate_index + 100 * well_index + 10 * field + timepoint, SHAPE, N_NUCLEI)
+
+
+def make_harmony_archive(root):  # writes root/archive -> (archive folder, {(GUID, well, field, t): stack})
+    import tifffile
+    archive = os.path.join(root, "archive")
+    stacks = {}
+    for p, (guid, name, wells, n_times, in_folders, size, measured) in enumerate(PLATES):
+        measurement = os.path.join(archive, "hs", guid)
+        images_dir = os.path.join(measurement, "images")
+        os.makedirs(images_dir)
+        entries, maps = [], []
+        for c, channel in CHANNELS.items():
+            maps.append(f'<Entry ChannelID="{c}"><ChannelName>{channel}</ChannelName>'
+                        f'<ImageResolutionX Unit="m">{PIXEL_M}</ImageResolutionX>'
+                        f'<ImageResolutionY Unit="m">{PIXEL_M}</ImageResolutionY></Entry>')
+        n_files = 0
+        for w, (well, n_fields) in enumerate(wells.items()):
+            row, col = int(well[1:3]), int(well[4:6])
+            folder = os.path.join(images_dir, f"{row:02d}{col:02d}") if in_folders else images_dir
+            os.makedirs(folder, exist_ok=True)
+            for f in range(1, n_fields + 1):
+                for t in range(1, n_times + 1):
+                    stack = field_stack(p, w, f, t)
+                    stacks[(guid, well, f, t)] = stack
+                    for c in CHANNELS:
+                        for z in range(1, SHAPE[0] + 1):
+                            file = f"r{row:02d}c{col:02d}f{f:02d}p{z:02d}-ch{c}sk{t}fk1fl1.tiff"
+                            tifffile.imwrite(os.path.join(folder, file), stack[c - 1, z - 1])
+                            n_files += 1
+                            url = f"{row:02d}{col:02d}/{file}" if in_folders else file
+                            offset = 60.0 * (t - 1) + 0.5 * (c - 1) + 0.1 * (z - 1)
+                            entries.append(
+                                f"<Image Version=\"1\"><id>{row:02d}{col:02d}K{t}F{f}P{z}R{c}</id><State>Ok</State>"
+                                f"<URL>{url}</URL><Row>{row}</Row><Col>{col}</Col><FieldID>{f}</FieldID>"
+                                f"<PlaneID>{z}</PlaneID><TimepointID>{t}</TimepointID><ChannelID>{c}</ChannelID>"
+                                f"<PositionZ Unit=\"m\">{(z - 1) * Z_STEP_M - 3e-6:.9f}</PositionZ>"
+                                f"<MeasurementTimeOffset Unit=\"s\">{offset:.2f}</MeasurementTimeOffset></Image>")
+        plate_xml = ((f"<PlateRows>{size[0]}</PlateRows><PlateColumns>{size[1]}</PlateColumns>" if size else "")
+                     + (f"<MeasurementStartTime>{measured}</MeasurementStartTime>" if measured else ""))
+        wells_xml = "".join(f"<Well><id>{w}</id><Image id=\"x\"/></Well>" for w in wells)  # <Image> with no URL
+        index = (f'<?xml version="1.0" encoding="utf-8"?><EvaluationInputData xmlns="{NAMESPACE}" Version="2">'
+                 f'<Plates><Plate><PlateID>{name}</PlateID><Name>{name}</Name>{plate_xml}</Plate></Plates>'
+                 f'<Wells>{wells_xml}</Wells>'
+                 f'<Maps><Map>{"".join(maps)}</Map></Maps><Images>{"".join(entries)}</Images></EvaluationInputData>')
+        with open(os.path.join(images_dir, "Index.xml"), "w", encoding="utf-8") as file:
+            file.write(index)
+        keywords = {"OBJECTTYPE": "MEASUREMENT", "PLATENAME": name, "MEASWELLS": len(wells),
+                    "FIELDS": max(wells.values()), "PLANES": SHAPE[0], "TIMEPOINTS": n_times,
+                    "CHANNEL": list(CHANNELS.values()), "__NROFIMAGEFILES": n_files}
+        kw_name = "-".join(guid.split("-")[:-1]) + ".kw.txt"
+        with open(os.path.join(measurement, kw_name), "w", encoding="utf-8") as file:
+            file.write("Version 1.0\n" + json.dumps(keywords) + "\nTimestamp: 2026-12-01\nChecksum: 0\n")
+        os.makedirs(os.path.join(measurement, "flatfieldcorrection"))
+        profiles = "".join(f'<Entry ChannelID="{c}"><FlatfieldProfile>'
+                           f'{FLATFIELD.replace("CHANNEL_ID", str(c)).replace("CHANNEL_NAME", n)}'
+                           f'</FlatfieldProfile></Entry>' for c, n in reversed(CHANNELS.items()))  # not in ID order
+        with open(os.path.join(measurement, "flatfieldcorrection", "flatfield.xml"), "w", encoding="utf-8") as file:
+            file.write(f'<?xml version="1.0"?><FlatfieldCorrection xmlns="{NAMESPACE}"><Map>{profiles}</Map>'
+                       f'</FlatfieldCorrection>')
+    plate, well, f, z, c = MISSING_PLANE
+    guid = next(g for g, n, *_ in PLATES if n == plate)
+    row, col = int(well[1:3]), int(well[4:6])
+    os.remove(os.path.join(archive, "hs", guid, "images", f"{row:02d}{col:02d}",
+                           f"r{row:02d}c{col:02d}f{f:02d}p{z:02d}-ch{c}sk1fk1fl1.tiff"))
+    return archive, stacks

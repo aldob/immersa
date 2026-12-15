@@ -1,9 +1,11 @@
 # immersa_pipeline_tools.py
 # Batch analyse for immersa.py, which imports this file. A pipeline of image analysis steps (the analysis
 # panels) and data analysis steps is made in a window, saved as a JSON file, and run on every .tif / .tiff image in a
-# folder, several images at once. The results are measured into .csv tables, saved in a folder named after the
-# pipeline in the image folder, every file's name ending in _<pipeline>_<date>_<time>, with the pipeline as run.
-#   Batch analyse panel: pipeline and image folder choice, Run!, Threads      -> in the main window's dock
+# folder, or (Harmony archive ticked) on every field of a Harmony 5.x archive, read straight from its planes by
+# immersa_harmony_tools.py; several images at once. The results are measured into .csv tables, saved in a folder named
+# after the pipeline in the image folder (or archive folder), every file's name ending in _<pipeline>_<date>_<time>,
+# with the pipeline as run.
+#   Batch analyse panel: pipeline, image folder / archive, Run!, Threads       -> in the main window's dock
 #   Pipeline window:     functions (left) added as steps of a pipeline (right) -> pipeline .json file
 #   Progress window:     images complete / total, time taken and left, bar     -> .csv tables and run log
 #
@@ -11,12 +13,14 @@
 #   Create pipeline click  --> PipelineWindow --[Save / Load]--> pipeline .json file --> BatchPanel's pipeline
 #   Load pipeline click    --> read_pipeline  -----------------------------------------> BatchPanel's pipeline
 #   Select images click    --> list_images    -----------------------------------------> BatchPanel's image folder
+#     (Harmony archive ticked) --> harmony.HarmonySource ------------------------------> BatchPanel's image folder
+#   Harmony compile ended  --> set_image_folder (called by immersa.py) ----------------> BatchPanel's image folder
 #   Run! click             --> BatchRun --[worker threads]--> _analyse_image for each image --> _Output --> .csv tables
 #
 # CONTENTS
 #    1. PIPELINE FILES           steps, step types, reading and writing pipeline files
 #    2. PIPELINE WINDOW          the two-column window that makes and edits a pipeline
-#    3. BATCH ANALYSE PANEL      the panel in the main window's dock
+#    3. BATCH ANALYSE PANEL      the panel in the main window's dock, with its Harmony archive options
 #    4. BATCH RUN                reading the images, running the steps in threads, the progress window
 #    5. DATA ANALYSIS            the tables every pipeline makes, the data analysis steps, the combined tables
 #    6. MEASUREMENTS             measuring one image's results for the tables
@@ -32,8 +36,14 @@
 #     the channel of the result it pads
 #   - a "sample" is an image's file name without its extension and image number: the number is a whole number at the
 #     end after a last _, - or space (ctrl_10.tif, ctrl-10.tif and ctrl 10.tif are sample 'ctrl'); a name without one
-#     is a sample of its own
+#     is a sample of its own. Each timepoint of a time series is an image of its own, '<file> [t<k>]', and a sample of
+#     its own: '<sample>_t<k>' (ctrl_10.tif [t2] is sample 'ctrl_t2'). A Harmony archive's field is named <well
+#     name>_<plate name>_<n>.tiff, as a compiled file of it would be, so its well is its sample
+#   - an image's "path" is its file's path; for a field of a Harmony archive, <archive folder>/<field's name>, a name
+#     only (no file is there), read by HarmonySource.read
 #   - functions starting with _ are internal; immersa.py only uses StepType and BatchPanel
+#   - Harmony archives are read by immersa_harmony_tools.py (imported below), which imports neither this file nor
+#     immersa.py
 #   - this file never imports immersa.py, which imports it: run as a script (python or napari immersa.py), that file
 #     is __main__, and importing it would load a second copy with separately compiled numba functions
 #   - widgets are only touched in the main (Qt) thread; the worker threads only analyse and measure, and the writer
@@ -56,15 +66,21 @@ from datetime import datetime
 from functools import partial
 
 import numpy as np
+import tifffile  # reads a .tif's axes, and one timepoint of a time series
 from numba import njit  # compiles the measuring loops (no parallel functions: each call runs on one thread)
 from magicgui import magicgui
 from napari.utils.notifications import show_error, show_warning
 from qtpy.QtCore import Qt, QTimer
 from qtpy.QtGui import QFontDatabase
-from qtpy.QtWidgets import (QApplication, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QMessageBox,
-                            QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSpinBox, QSplitter, QVBoxLayout,
-                            QWidget)
+from qtpy.QtWidgets import (QApplication, QCheckBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
+                            QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSpinBox, QSplitter,
+                            QVBoxLayout, QWidget)
 from superqt import QElidingLabel  # a label that shortens its text with '...' to fit (superqt comes with napari)
+
+if __package__:  # installed: part of the immersa package
+    from . import immersa_harmony_tools as harmony  # Harmony archives: each field as an image, read from its planes
+else:  # run as a script by immersa.py, which put this folder on the import path
+    import immersa_harmony_tools as harmony
 
 
 ########################################################################################################################
@@ -750,11 +766,25 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
 ###                                                                                                                  ###
 ########################################################################################################################
 # The panel in the main window's dock: Create pipeline (the pipeline window) and Load pipeline, with the chosen
-# pipeline file written underneath; Select images, with the chosen folder and its number of images underneath; then
-# Run! and Threads. Run! is enabled once a pipeline that can run and a folder with .tif / .tiff images are both chosen,
-# and not while a run is going on. Threads is how many images are analysed at once, each on one thread, up to the
-# computer's number of logical CPUs; it starts at half of them. More threads need more memory: each holds one image and
-# its results while it works, about 1 GB for 4 channels of 10 x 2160 x 2160 (measured: 0.87 GB for 2 channels).
+# pipeline file written underneath; Select images and the Harmony archive tick box, with the chosen folder and its
+# number of images underneath; then Run! and Threads. Run! is enabled once a pipeline that can run and a folder with
+# images are both chosen, and not while a run is going on (or an archive is read). Threads is how many images are
+# analysed at once, each on one thread, up to the computer's number of logical CPUs; it starts at half of them. More
+# threads need more memory: each holds one image and its results while it works, about 1 GB for 4 channels of 10 x 2160
+# x 2160 (measured: 0.87 GB for 2 channels).
+# Harmony archive unticked, the folder's images are its .tif / .tiff files; a folder with none that looks like an
+# archive says to tick Harmony archive. Ticked, Select images chooses a Harmony 5.x archive (the archive folder, its
+# hs folder or a measurement folder), and its images are its fields, read from their planes. It is ticked by hand, not
+# guessed from the folder, as a folder of compiled files may sit next to (or in) an archive. Everything about the
+# archive is immersa_harmony_tools.py's ArchiveChoice: reading it in the background (the label says 'Reading ...',
+# and napari keeps responding), keeping the archive chosen before when a folder can't be used, its layout, and the
+# layout and summary windows; this panel only holds the widgets, kept up to date by _show_harmony each time the
+# ArchiveChoice sends changed. The archive options (Create layout and Load layout, with the layout file underneath)
+# are greyed out unless Harmony archive is ticked. An archive's planes are always flatfield corrected with its
+# profiles; with no layout, Run! first asks (a popup) whether to go on with every well, with Harmony's names. Ticking
+# or unticking reads the chosen folder again in the new way. The tables of a run on an archive are saved in the
+# archive folder (next to hs), as for a folder of images; the archive's settings and warnings are written at the start
+# of the run log, and each image's planes not found (read blank) on its line.
 # The panel takes the image step types from immersa.py and adds the data step types (group 5) to them.
 #
 # FLOW (in call order)
@@ -764,42 +794,70 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
 #     2. set_pipeline(path, steps)                              => the file written under the buttons, Run! updated
 #   pipeline window Save / Load  -> set_pipeline(path, steps)
 #   Select images click          -> _select_images()
-#     1. list_images(folder)                                    => the folder's images
-#     2. the folder and its number of images written under the button, Run! updated
+#     ticked:   harmony.ArchiveChoice.choose(folder)            => read in the background; changed when read
+#     unticked: _show_folder(folder)                            => list_images(folder): the folder and its number of
+#                                                                  images (or, if it looks like an archive, a hint)
+#                                                                  written under the button, Run! updated
+#   Harmony compile ended        -> set_image_folder(hs folder)  => Harmony archive unticked (the compiled .tif files
+#                                                                  are the images); _show_folder(folder)
+#   ArchiveChoice changed        -> _show_harmony()             => ticked: the archive (or reading_text) and its
+#                                                                  images, the layout, the buttons, Run! updated
+#   Harmony archive ticked / unticked -> _harmony_toggled(ticked) => archive options greyed out or not; the chosen
+#                                                                  folder read again (choose, or _show_folder)
+#   Create layout click          -> ArchiveChoice.create_layout()
+#   Load layout click            -> ArchiveChoice.load_layout()
 #   Run! click                   -> _run()
-#     1. read_pipeline, pipeline_problems, list_images           again: the files may have changed since
-#     2. make_output_folder(image folder, pipeline, steps)      => the run's output folder and file name suffix, the
-#                                                                  pipeline saved there (an error: message, no run)
-#     3. BatchRun(steps, images, threads, ..., folder, suffix).start() => progress window; Run! disabled
+#     1. read_pipeline, pipeline_problems                        again: the file may have changed since
+#     2. ticked:   ArchiveChoice.confirm_layout('analysed')      (no layout: a popup; Cancel: no run)
+#                  harmony.HarmonySource(folder chosen, layout)  => images, read (ArchiveError / LayoutError: message,
+#                                                                  no run)
+#        unticked: list_images(folder)                          => images, again
+#     3. make_output_folder(image or archive folder, pipeline, steps) => the run's output folder and file name suffix,
+#                                                                  the pipeline saved there (an error: message, no run)
+#     4. BatchRun(steps, images, threads, ..., folder, suffix, read, notes).start() => progress window; Run! disabled
+#          (read: HarmonySource.read, notes: its settings and warnings; unticked: none)
 #   run ended                    -> _run_finished()             => Run! enabled again
+
+def _image_count(images):  # '7 images', or '12 images from 4 files' when time series give one per timepoint
+    n_files = len({image_file(path)[0] for path in images})
+    text = f"{len(images)} image{'s' if len(images) != 1 else ''}"
+    return text if n_files == len(images) else f"{text} from {n_files} file{'s' if n_files != 1 else ''}"
 
 class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for the magicgui panels
     def __init__(self, step_types, panel_width):  # step_types: the image step types; panel_width: the dock's width
         self._step_types = tuple(step_types) + DATA_STEP_TYPES
         self._panel_width = panel_width
         self._pipeline_path = None  # the chosen pipeline file (None until one is chosen)
-        self._image_folder = None  # the chosen folder, if it has images
+        self._chosen_folder = None  # the folder last chosen with Select images, whether or not it has images
+        self._image_folder = None  # the chosen folder, if it has images (ticked: the archive's, once read and usable)
         self._window = None  # the pipeline window, made on the first Create pipeline click
         self._run_window = None  # the progress window of the last run
         self._running = False
 
         self.native = QWidget()
+        self._archive = harmony.ArchiveChoice(self.native, "Batch analyse", True)  # ticked: the archive and layout
+        self._archive.changed.connect(self._show_harmony)
         grid = QGridLayout(self.native)
         create, load = QPushButton("Create pipeline"), QPushButton("Load pipeline")
-        select = QPushButton("Select images")
+        self._select_button = QPushButton("Select images")
         create.setToolTip("open the pipeline window, to make or change a pipeline and save it")
         load.setToolTip("choose a saved pipeline (.json) to run")
-        select.setToolTip("choose the folder of images to run the pipeline on: each .tif / .tiff file directly in it")
         create.clicked.connect(self._create)
         load.clicked.connect(self._load)
-        select.clicked.connect(self._select_images)
+        self._select_button.clicked.connect(self._select_images)
+        self._harmony_box = QCheckBox("Harmony archive")
+        self._harmony_box.setToolTip("tick to analyse a Harmony 5.x archive directly: each field of each well is an "
+                                     "image, read from the archive's planes, and each well a sample. Untick for a "
+                                     "folder of .tif / .tiff images")
+        self._harmony_box.toggled.connect(self._harmony_toggled)
         self._pipeline_label = QElidingLabel("No pipeline chosen")
         self._images_label = QElidingLabel("No image folder chosen")
         self._run_button = QPushButton("Run!")
         self._run_button.setEnabled(False)
-        self._run_button.setToolTip("run the pipeline on every image of the folder (needs both chosen). The tables are "
-                                    "saved in a folder named after the pipeline in the image folder, their names "
-                                    "ending in _<pipeline>_<date>_<time>, with the pipeline as run")
+        self._run_button.setToolTip("run the pipeline on every image of the folder or archive (needs both chosen). The "
+                                    "tables are saved in a folder named after the pipeline in the image folder (or "
+                                    "archive folder), their names ending in _<pipeline>_<date>_<time>, with the "
+                                    "pipeline as run")
         self._run_button.clicked.connect(self._run)
         total = (os.process_cpu_count() if hasattr(os, "process_cpu_count") else os.cpu_count()) or 1
         self._threads = QSpinBox()
@@ -815,10 +873,29 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
         grid.addWidget(create, 0, 0)
         grid.addWidget(load, 0, 1)
         grid.addWidget(self._pipeline_label, 1, 0, 1, 2)
-        grid.addWidget(select, 2, 0, 1, 2)
-        grid.addWidget(self._images_label, 3, 0, 1, 2)
-        grid.addWidget(self._run_button, 4, 0, 1, 2)
-        grid.addLayout(threads_row, 5, 0, 1, 2)
+        grid.addWidget(self._select_button, 2, 0, 1, 2)
+        grid.addWidget(self._harmony_box, 3, 0, 1, 2)
+        grid.addWidget(self._harmony_options(), 4, 0, 1, 2)
+        grid.addWidget(self._images_label, 5, 0, 1, 2)
+        grid.addWidget(self._run_button, 6, 0, 1, 2)
+        grid.addLayout(threads_row, 7, 0, 1, 2)
+        self._harmony_toggled(False)
+
+    def _harmony_options(self):  # the archive options (greyed out unless Harmony archive is ticked) -> their widget
+        self._options = QWidget()
+        grid = QGridLayout(self._options)
+        grid.setContentsMargins(0, 0, 0, 0)
+        self._create_layout, self._load_layout = QPushButton("Create layout"), QPushButton("Load layout")
+        self._create_layout.setToolTip("open the layout window, to name the archive's plates and wells and leave "
+                                       "wells out, and save it as a layout file")
+        self._load_layout.setToolTip("choose a saved layout (.csv) for the archive")
+        self._create_layout.clicked.connect(self._archive.create_layout)
+        self._load_layout.clicked.connect(self._archive.load_layout)
+        self._layout_label = QElidingLabel()
+        grid.addWidget(self._create_layout, 0, 0)
+        grid.addWidget(self._load_layout, 0, 1)
+        grid.addWidget(self._layout_label, 1, 0, 1, 2)
+        return self._options
 
     def _create(self):  # Create pipeline clicked: shows the pipeline window (as it was left, if made before)
         if self._window is None:
@@ -854,23 +931,83 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
         self._pipeline_label.setToolTip(path)
         self._update_run_button()
 
-    def _select_images(self):  # Select images clicked: a folder with images becomes the image folder
-        folder = QFileDialog.getExistingDirectory(self.native.window(), "Select image folder", _start_folder("images"))
+
+    def _select_images(self):  # Select images clicked: the folder (or archive) chosen is read for its images
+        harmony_on = self._harmony_box.isChecked()
+        title = "Select Harmony archive" if harmony_on else "Select image folder"
+        folder = QFileDialog.getExistingDirectory(self.native.window(), title, _start_folder("images"))
         if not folder:  # cancelled
             return
         _folders["images"] = folder
-        self._show_images(folder, list_images(folder))
-
-    def _show_images(self, folder, images):  # writes the folder and its number of images under Select images
-        name = os.path.basename(os.path.normpath(folder)) or folder  # a drive's root has no base name
-        if images:
-            self._image_folder = folder
-            self._images_label.setText(f"{name} ({len(images)} image{'s' if len(images) != 1 else ''})")
+        self._chosen_folder = folder
+        if harmony_on:
+            self._archive.choose(folder)  # read in the background: _show_harmony follows
         else:
-            self._image_folder = None
+            self._show_folder(folder)
+
+    def set_image_folder(self, folder):  # a folder of .tif images becomes the image folder (a Harmony compile's)
+        _folders["images"] = folder
+        self._chosen_folder = folder
+        if self._harmony_box.isChecked():
+            self._harmony_box.setChecked(False)  # its _harmony_toggled reads the folder as .tif images
+        else:
+            self._show_folder(folder)
+
+    def _show_folder(self, folder):  # Harmony archive unticked: the folder's .tif images, written under the button
+        images = list_images(folder) if os.path.isdir(folder) else []
+        name = os.path.basename(os.path.normpath(folder)) or folder  # a drive's root has no base name
+        self._image_folder = folder if images else None
+        if images:
+            self._images_label.setText(f"{name} ({_image_count(images)})")
+        elif harmony.looks_like_archive(folder):
+            self._images_label.setText(f"{name}: a Harmony archive? Tick Harmony archive")
+        else:
             self._images_label.setText(f"{name}: no .tif / .tiff images")
         self._images_label.setToolTip(folder)
         self._update_run_button()
+
+    def _show_harmony(self):  # Harmony archive ticked: the archive (or 'Reading ...'), its images and the layout
+        archive = self._archive
+        self._layout_label.setText(archive.layout_text())
+        self._layout_label.setToolTip(archive.layout_path or "")
+        ready = bool(archive.folder) and not archive.reading
+        self._create_layout.setEnabled(ready)
+        self._load_layout.setEnabled(ready)
+        if not self._harmony_box.isChecked():
+            return
+        self._image_folder = None
+        if archive.reading:
+            self._images_label.setText(archive.reading_text())  # updated every 250 ms while reading
+            self._images_label.setToolTip(f"{archive.reading}: the layout buttons and Run! are available once it is "
+                                          f"read")
+        elif archive.folder:
+            _, wells, images, _ = archive.totals()
+            if images:
+                self._image_folder = archive.folder
+                self._images_label.setText(f"{archive.name()} ({images} image{'s' if images != 1 else ''}: "
+                                           f"{wells} well{'s' if wells != 1 else ''})")
+            else:
+                self._images_label.setText(f"{archive.name()}: every well is excluded by the layout")
+            self._images_label.setToolTip(archive.folder)
+        else:
+            folder = archive.refused or self._chosen_folder or ""
+            name = os.path.basename(os.path.normpath(folder)) or folder
+            self._images_label.setText(f"{name}: not a usable Harmony archive" if folder else "No archive chosen")
+            self._images_label.setToolTip(folder)
+        self._update_run_button()
+
+    def _harmony_toggled(self, ticked):  # Harmony archive (un)ticked: options greyed out or not, folder read again
+        self._options.setEnabled(ticked)
+        self._select_button.setToolTip(
+            "choose a Harmony 5.x archive: the archive folder (which holds 'hs'), its hs folder or a measurement "
+            "folder" if ticked else
+            "choose the folder of images to run the pipeline on: each .tif / .tiff file directly in it")
+        if not self._chosen_folder:
+            self._show_harmony()
+        elif ticked:
+            self._archive.choose(self._chosen_folder)  # quick if read before: the archive is kept while unchanged
+        else:
+            self._show_folder(self._chosen_folder)
 
     def _update_run_button(self):  # Run! enabled only with a pipeline and an image folder chosen, and no run going on
         self._run_button.setEnabled(bool(self._pipeline_path and self._image_folder) and not self._running)
@@ -885,22 +1022,38 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
         if problems:
             show_error(f"Batch analyse: '{os.path.basename(self._pipeline_path)}' can't run: " + "; ".join(problems))
             return
-        images = list_images(self._image_folder) if os.path.isdir(self._image_folder) else []
-        self._show_images(self._image_folder, images)
-        if not images:
-            show_error("Batch analyse: the image folder has no .tif / .tiff images now")
-            return
+        source = None
+        if self._harmony_box.isChecked():
+            if not self._archive.confirm_layout("analysed"):
+                return
+            try:
+                source = harmony.HarmonySource(self._archive.source, self._archive.layout_path)
+            except (harmony.ArchiveError, harmony.LayoutError) as error:
+                show_error(f"Batch analyse: {error}")
+                return
+            images, out_base = source.images, source.folder  # the archive folder, not hs
+            if not images:
+                show_error("Batch analyse: every well is excluded by the layout")
+                return
+        else:
+            out_base = self._image_folder
+            images = list_images(out_base) if os.path.isdir(out_base) else []
+            self._show_folder(out_base)
+            if not images:
+                show_error("Batch analyse: the image folder has no .tif / .tiff images now")
+                return
         try:
-            folder, suffix = make_output_folder(self._image_folder, self._pipeline_path, steps)
+            out_folder, suffix = make_output_folder(out_base, self._pipeline_path, steps)
         except OSError as error:
-            show_error(f"Batch analyse: the output folder couldn't be made in '{self._image_folder}': {error}")
+            show_error(f"Batch analyse: the output folder couldn't be made in '{out_base}': {error}")
             return
         title = f"{os.path.basename(self._pipeline_path)} on {self._images_label.text()}"
         self._running = True
         self._run_button.setText("Running...")
         self._update_run_button()
-        self._run_window = BatchRun(steps, images, self._threads.value(), title, folder, suffix, self._run_finished,
-                                    parent=self.native.window())
+        self._run_window = BatchRun(steps, images, self._threads.value(), title, out_folder, suffix,
+                                    self._run_finished, read=source.read if source is not None else None,
+                                    notes=source.notes if source is not None else (), parent=self.native.window())
         self._run_window.show()
         self._run_window.start()
 
@@ -932,17 +1085,34 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
 # (complete, or still _incomplete if the run was stopped) before Run! is enabled again.
 # Files are read as napari's viewer.open reads them: with the reader set for the file type in napari's settings, else
 # with napari's own reader (where viewer.open would ask which to use), else with the only one that can read it.
+# Each image is arranged as (channel, z, y, x) by its axes: the .tif's own, from its OME or ImageJ metadata, where the
+# data read has the shape tifffile gives (tif_layout); else by its number of dimensions: 2D (y, x), 3D (z, y, x), 4D
+# (channel, z, y, x), 5D (timepoint, channel, z, y, x). Missing axes get length 1, so a 2D image is analysed as one z
+# slice. A plain .tif with no axes metadata can't tell channels from z slices, so a 3D one is taken as (z, y, x). A
+# time series is listed as one image per timepoint, '<file> [t<k>]' (k = 1, 2, ...), each read on its own with
+# tifffile: memory-mapped where the file allows it (uncompressed, as Harmony compile writes), so only that timepoint
+# is read, else the whole file is read and the timepoint taken. A run
+# on a Harmony archive is given read (HarmonySource.read) instead, which reads each field from its planes and notes
+# any planes not found (read blank; logged on the image's line, and counted in the summary), and notes (the archive's
+# settings and warnings), logged at the start of the run.
 #
 # FLOW (in call order)
-#   Select images / Run! -> list_images(folder)            => .tif / .tiff files directly in it, in natural order
+#   Select images / Run! -> list_images(folder)            => the images of the .tif / .tiff files directly in it, in
+#                                                             natural order: one per file, or per timepoint
 #                             |- _natural_key                 img2 before img10
-#   Run!                 -> BatchRun(steps, images, threads, title, folder, suffix, on_finished).start()
+#                             |- timepoints(file)             its number of timepoints
+#                                  |- tif_layout              the .tif's axes and shape (its metadata's, else by dims)
+#   Run!                 -> BatchRun(steps, images, threads, title, folder, suffix, on_finished, read, notes).start()
 #     0. result_layers(steps), plan_tables(steps)          => the results' channels and parents; the tables (group 5)
 #        _Output(folder, tables, images).start()           => objects tables' _incomplete files (writer thread)
-#     1. reader_for(image), once per file type             => napari reader plugin, or None (tifffile)
+#        notes logged                                         (a Harmony archive's settings and warnings)
+#     1. no read given: reader_for(image), once per file type => napari reader plugin, or None (tifffile)
 #     2. for each image, queued on the thread pool:
-#        _analyse_image(image, steps, tables, ...)         => number of objects in each result, seconds, measurements
-#          |- read_image(image, reader)                       the image array: (channel, z, y, x) or (z, y, x)
+#        _analyse_image(image, steps, tables, ...)         => number of objects in each result, seconds, measurements,
+#                                                             the reader's notes
+#          |- read_image(image, reader), or read(image)       the image array: (channel, z, y, x)
+#               |- image_file                                 its file, and its timepoint for one of a time series
+#               |- tif_layout / axes_for, as_tczyx            its axes; arranged as (timepoint, channel, z, y, x)
 #          |- for each image step: its type's run(image array, results, settings) => its result, added to results
 #          |- _ImageMeasures(image, results, layers)          the measurements, each worked out once (group 6)
 #          |- for each table: its measure(measurements)    => the table's columns for this image
@@ -956,15 +1126,69 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
 #                                                             current step
 
 IMAGE_EXTENSIONS = (".tif", ".tiff")
+POSITIONAL_AXES = {2: "YX", 3: "ZYX", 4: "CZYX", 5: "TCZYX"}  # an image's axes when its file doesn't give them
+TIMEPOINT = re.compile(r"(.*) \[t(\d+)\]")  # one timepoint of a time series: '<file path> [t<k>]', k = 1, 2, ...
 
-def list_images(folder):  # the .tif / .tiff files directly in a folder (not its subfolders), in natural order
+def list_images(folder):  # the images of the .tif / .tiff files directly in a folder, in natural order
+    """
+    One image per file, or for a time series one per timepoint: '<file path> [t1]', '<file path> [t2]', ... (see
+    timepoints). Subfolders are not looked in.
+    """
     names = [name for name in os.listdir(folder)
              if name.lower().endswith(IMAGE_EXTENSIONS) and not name.startswith(".")  # '._x.tif': macOS's, not images
              and os.path.isfile(os.path.join(folder, name))]
-    return [os.path.join(folder, name) for name in sorted(names, key=_natural_key)]
+    images = []
+    for name in sorted(names, key=_natural_key):
+        path = os.path.join(folder, name)
+        n = timepoints(path)
+        images += [path] if n == 1 else [f"{path} [t{k}]" for k in range(1, n + 1)]
+    return images
 
 def _natural_key(name):  # sort key that orders numbers by value: 'img2' before 'img10'
     return [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", name.lower())]
+
+def image_file(path):  # an image's path -> (its file, timepoint 0, 1, ... for one of a time series, else None)
+    match = TIMEPOINT.fullmatch(path)
+    return (match.group(1), int(match.group(2)) - 1) if match else (path, None)
+
+def tif_layout(path):  # a .tif's (axes, shape) as tifffile reads it (length 1 axes dropped); None if unreadable
+    """
+    The axes are letters of 'TCZYX' in the data's order, from the file's OME or ImageJ metadata (e.g. 'CYX' for a 2D
+    image with channels). A file whose metadata gives no such axes (a plain .tif, or other letters) takes them from its
+    number of dimensions (POSITIONAL_AXES); None if that isn't 2-5, or the file can't be read as a .tif.
+    """
+    try:
+        with tifffile.TiffFile(path) as tif:
+            series = tif.series[0]
+            axes, shape = series.axes, tuple(series.shape)
+    except Exception:  # not a .tif tifffile can read: the image's reader decides (and reports any error)
+        return None
+    if not (axes.endswith("YX") and set(axes) <= set("TCZYX") and len(set(axes)) == len(axes)):
+        axes = POSITIONAL_AXES.get(len(shape))
+    return (axes, shape) if axes else None
+
+def axes_for(path, shape):  # axes of an image file's data of this shape: the .tif's own if the shape is theirs
+    """
+    Else by the number of dimensions (POSITIONAL_AXES). Raises ValueError for data that isn't 2D to 5D. Used by Batch
+    analyse and by immersa.py's panels for image layers.
+    """
+    layout = tif_layout(path) if path and str(path).lower().endswith(IMAGE_EXTENSIONS) else None
+    if layout and tuple(shape) == layout[1]:
+        return layout[0]
+    if len(shape) not in POSITIONAL_AXES:
+        raise ValueError(f"the image is {len(shape)}D, not 2D to 5D")
+    return POSITIONAL_AXES[len(shape)]
+
+def timepoints(path):  # a .tif's number of timepoints (1 if it has no T axis, or can't be read as a .tif)
+    layout = tif_layout(path)
+    return layout[1][layout[0].index("T")] if layout and "T" in layout[0] else 1
+
+def as_tczyx(data, axes):  # array with these axes -> (timepoint, channel, z, y, x) view, missing axes of length 1
+    data = np.transpose(data, [axes.index(axis) for axis in "TCZYX" if axis in axes])
+    for i, axis in enumerate("TCZYX"):
+        if axis not in axes:
+            data = np.expand_dims(data, i)
+    return data
 
 def reader_for(path):  # napari reader plugin for a file, as viewer.open picks it; None if napari's aren't found
     try:
@@ -980,15 +1204,42 @@ def reader_for(path):  # napari reader plugin for a file, as viewer.open picks i
         return "napari"
     return next(iter(readers), None)
 
-def read_image(path, reader):  # image file -> its array as napari opens it: (channel, z, y, x) or (z, y, x)
+def read_image(path, reader):  # image (a file, or one timepoint of one) -> its (channel, z, y, x) array
     """
     reader: the napari reader plugin (from reader_for), or None to read the file with tifffile. A multiscale image
     gives its full resolution. A reader that gives one layer per channel (several image layers, or one with a
-    channel_axis) has them stacked as (channel, z, y, x), in the order napari would list them.
-    Raises ValueError if the file holds no image, or its images aren't all the same size.
+    channel_axis) has them stacked as channels, in the order napari would list them. The axes are the file's (see
+    axes_for); missing ones get length 1, so a 2D (y, x) image gives (1, 1, y, x).
+    One timepoint of a time series ('<file> [t<k>]') is read with tifffile alone: memory-mapped where the file allows
+    it, so the other timepoints aren't read; else the whole file is read and the timepoint taken.
+    Raises ValueError if the file holds no image, its images aren't all the same size, it isn't 2D to 5D, or (read
+    whole) it holds more than one timepoint.
+    """
+    file, t = image_file(path)
+    if t is not None:
+        axes, shape = tif_layout(file)  # listed as a time series, so tifffile could read it
+        try:
+            data = tifffile.memmap(file)  # uncompressed and in one piece: only the pages taken below are read
+        except Exception:  # compressed, tiled, ...: read whole
+            data = tifffile.imread(file)
+        if tuple(data.shape) != shape:
+            raise ValueError("the file has changed since the folder was listed")
+        data = np.take(data, t, axis=axes.index("T"))  # a copy of this timepoint only
+        axes = axes.replace("T", "")
+    else:
+        data = _read_file(file, reader)
+        axes = axes_for(file, data.shape)
+    image = as_tczyx(data, axes)
+    if image.shape[0] != 1:
+        raise ValueError(f"the image has {image.shape[0]} timepoints: only a .tif's timepoints can be analysed one "
+                         f"by one")
+    return np.ascontiguousarray(image[0])
+
+def _read_file(path, reader):  # image file -> its array as napari opens it (axes not yet known)
+    """
+    reader: as read_image's. Raises ValueError if the file holds no image, or its images aren't all the same size.
     """
     if reader is None:
-        import tifffile
         return np.ascontiguousarray(tifffile.imread(path))
     from napari.plugins.io import read_data_with_plugins
     layer_data, _ = read_data_with_plugins([path], plugin=reader)
@@ -1020,9 +1271,11 @@ class _RunState:  # what the main thread and the workers share during a run
 
 def _analyse_image(path, steps, tables, layers, reader, state):  # pipeline run on one image (worker thread)
     """
-    Returns ({result name: number of objects}, seconds taken, {table key: the table's columns for this image}). The
-    number of objects is a result's highest label (the steps number their objects 1, 2, ...). The results themselves
-    are dropped when it returns.
+    reader: the napari reader plugin or None, for read_image; or a function, reader(path) -> the image array, or
+    (array, notes) (a Harmony archive's HarmonySource.read: notes on planes not found).
+    Returns ({result name: number of objects}, seconds taken, {table key: the table's columns for this image}, notes:
+    the reader's, [] if none). The number of objects is a result's highest label (the steps number their objects 1, 2,
+    ...). The results themselves are dropped when it returns.
     Raises _Stopped if Stop is pressed before the measuring is done; any error of a step or measurement is raised as
     it is.
     """
@@ -1030,7 +1283,8 @@ def _analyse_image(path, steps, tables, layers, reader, state):  # pipeline run 
     with state.lock:
         state.started[path] = t0
     try:
-        image = read_image(path, reader)
+        image = reader(path) if callable(reader) else read_image(path, reader)
+        image, notes = image if isinstance(image, tuple) else (image, [])
         results = {}
         for step in steps:
             if not step.type.result_name:  # data steps are measured below, with the default tables
@@ -1045,7 +1299,7 @@ def _analyse_image(path, steps, tables, layers, reader, state):  # pipeline run 
                 raise _Stopped()
             chunks[table.key] = table.measure(measures)
         counts = {name: int(mask.max(initial=0)) for name, mask in results.items()}
-        return counts, time.perf_counter() - t0, chunks
+        return counts, time.perf_counter() - t0, chunks, notes
     finally:
         with state.lock:
             del state.started[path]
@@ -1057,10 +1311,15 @@ def _clock(seconds):  # 83 -> '1:23', 3723 -> '1:02:03'
 
 class BatchRun(QWidget):  # the progress window, which also runs the pipeline on the images and saves the tables
     def __init__(self, steps, images, threads, title, folder, suffix, on_finished,  # suffix: ends each file's name
-                 parent=None):  # on_finished(): called once the tables are saved
+                 read=None, notes=(), parent=None):  # on_finished(): called once the tables are saved
+        """
+        read: read(path) -> image array, used for every image instead of napari's readers (a Harmony archive's
+        HarmonySource.read); None: the files are read as napari would. notes: lines logged after the run's first.
+        """
         super().__init__(parent, Qt.WindowType.Window)  # its own window; parented so it takes napari's theme
         self.setWindowTitle(f"Batch analyse: {title}")
         self._steps, self._images, self._on_finished = steps, images, on_finished
+        self._read, self._notes = read, notes
         self._threads = max(1, min(threads, len(images)))  # no more threads than images
         self._layers = result_layers(steps)
         self._tables = plan_tables(steps)
@@ -1072,6 +1331,7 @@ class BatchRun(QWidget):  # the progress window, which also runs the pipeline on
         self._finished = queue.Queue()  # (image path, future) of each image whose worker has ended, or was cancelled
         self._durations = []  # seconds taken by each image analysed so far
         self._n_ended = self._n_failed = 0  # ended: analysed, failed, stopped or never started
+        self._n_noted = 0  # analysed images whose reader noted something (e.g. planes not found, read blank)
         self._errors_printed = set()  # messages of the errors whose traceback is printed (once each)
         self._running = self._saving = self._close_when_done = False  # saving: images ended, tables being finished
         self._executor, self._t0, self._t_end = None, 0.0, None
@@ -1112,15 +1372,19 @@ class BatchRun(QWidget):  # the progress window, which also runs the pipeline on
         self._running = True
         self._log_line(f"{len(self._images)} images, {self._threads} at a time. Tables: {self._output.folder}, names "
                        f"ending in {self._output.suffix}")
+        for note in self._notes:
+            self._log_line(note)
         self._save(self._output.start)
         readers = {}  # file extension -> reader, found here in the main thread (napari's plugins are set up in it)
         self._executor = ThreadPoolExecutor(self._threads, thread_name_prefix="batch")
         for path in self._images:
-            extension = os.path.splitext(path)[1].lower()
-            if extension not in readers:
-                readers[extension] = reader_for(path)
-            future = self._executor.submit(_analyse_image, path, self._steps, self._tables, self._layers,
-                                           readers[extension], self._state)
+            file = image_file(path)[0]
+            extension = os.path.splitext(file)[1].lower()
+            if self._read is None and extension not in readers:
+                readers[extension] = reader_for(file)
+            reader = self._read if self._read is not None else readers[extension]
+            future = self._executor.submit(_analyse_image, path, self._steps, self._tables, self._layers, reader,
+                                           self._state)
             # called in the worker thread (or here, if cancelled): only queues it, for _tick in the main thread
             future.add_done_callback(partial(lambda path, future: self._finished.put((path, future)), path))
         self._tick()
@@ -1147,10 +1411,12 @@ class BatchRun(QWidget):  # the progress window, which also runs the pipeline on
                 continue
             error = future.exception()
             if error is None:
-                counts, seconds, chunks = future.result()
+                counts, seconds, chunks, notes = future.result()
                 self._durations.append(seconds)
+                self._n_noted += bool(notes)
                 self._log_line(f"{name}   {seconds:.1f} s   " +
-                               ", ".join(f"{key} {count}" for key, count in counts.items()))
+                               ", ".join(f"{key} {count}" for key, count in counts.items()) +
+                               "".join(f"   {note}" for note in notes))
                 self._save(self._output.add, path, chunks)
             elif isinstance(error, _Stopped):
                 self._log_line(f"{name}   stopped")
@@ -1238,8 +1504,9 @@ class BatchRun(QWidget):  # the progress window, which also runs the pipeline on
         self._show_progress()  # times shown as final
         stopped = self._state.stop.is_set()
         failed = f", {self._n_failed} failed" if self._n_failed else ""
+        noted = f", {self._n_noted} with planes not found (read blank: see above)" if self._n_noted else ""
         self._log_line(f"{'Stopped' if stopped else 'Finished'}: {len(self._durations)} of {len(self._images)} images "
-                       f"analysed{failed}, in {_clock(self._t_end - self._t0)}.")
+                       f"analysed{noted}{failed}, in {_clock(self._t_end - self._t0)}.")
         for message in messages:
             self._log_line(message)
         self._writer.shutdown(wait=False)  # after the log lines above are written
@@ -1331,7 +1598,7 @@ class BatchRun(QWidget):  # the progress window, which also runs the pipeline on
 #   _measure_...(names, settings, measurements) => one table's columns for one image (group 6 does the measuring)
 #                                         called by _analyse_image, through each _Table's measure
 #     _measure_combined                   its source tables' columns, from their own measure functions
-#   sample_name(path)                  => sample name, image number (None if it has none)
+#   sample_name(path)                  => sample name (with _t<k> for a timepoint), image number (None if none)
 #                                         called by _Output
 
 @dataclass
@@ -1630,16 +1897,18 @@ def _measure_combined(name, parent, parent_column, picks, measures):  # <result>
             chunk[title] = values[column]
     return chunk
 
-def sample_name(path):  # image file -> (sample name, image number; None if it has none)
-    name = os.path.basename(path)
+def sample_name(path):  # image -> (sample name, image number; None if it has none)
+    file, t = image_file(path)
+    name = os.path.basename(file)
     for extension in (".ome.tiff", ".ome.tif", ".tiff", ".tif"):
         if name.lower().endswith(extension):
             name = name[:-len(extension)]
             break
+    time = "" if t is None else f"_t{t + 1}"  # one timepoint of a time series: a sample of its own
     match = re.fullmatch(r"(.*)[_\- ](\d+)", name)  # greedy: the last _, - or space before the number
     if match and match.group(1).rstrip("_- "):
-        return match.group(1).rstrip("_- "), int(match.group(2))
-    return name, None
+        return match.group(1).rstrip("_- ") + time, int(match.group(2))
+    return name + time, None
 
 
 ########################################################################################################################
@@ -2062,9 +2331,10 @@ def _ferets(corners):  # (largest, smallest) calliper width of a convex polygon 
 ###   7. RESULT TABLES                                                                                               ###
 ###                                                                                                                  ###
 ########################################################################################################################
-# Each run saves into a folder in the image folder named after the pipeline file (made by its first run; later runs
-# add to it). Every file a run saves has a name ending in '_<pipeline>_<date>_<time>' (the time Run! was clicked, to
-# the second, with [1], [2], ... added if already used), so each file says which run made it:
+# Each run saves into a folder in the image folder (for a Harmony archive, the archive folder) named after the pipeline
+# file (made by its first run; later runs add to it). Every file a run saves has a name ending in
+# '_<pipeline>_<date>_<time>' (the time Run! was clicked, to the second, with [1], [2], ... added if already used), so
+# each file says which run made it:
 #   <pipeline>_<date>_<time>.json             the steps run, with their settings (written from them, not copied: any
 #                                             setting missing from the pipeline file is there with the default used)
 #   run_log_<pipeline>_<date>_<time>.txt      the progress window's lines, written as they appear

@@ -16,6 +16,7 @@ import numpy as np
 import pytest
 
 from conftest import N_IMAGES, SAMPLES
+from harmony_archive import PLATES
 
 pytestmark = pytest.mark.gui
 tifffile = pytest.importorskip("tifffile")
@@ -28,6 +29,14 @@ FOCI_1 = dict(threshold=400, min_size=20, max_size=0, bgnorm=True, out_of_bounds
 
 class Messages:  # stands in for QMessageBox: records the message instead of waiting for a click
     log = []
+    answer = None  # what question answers (None: Yes)
+    from qtpy.QtWidgets import QMessageBox as _real
+    StandardButton = _real.StandardButton
+
+    @staticmethod
+    def question(parent, title, text, *args):  # a question, recorded; answered with Messages.answer (else Yes)
+        Messages.log.append(("question", title, text))
+        return Messages.answer or Messages.StandardButton.Yes
 
     @staticmethod
     def warning(parent, title, text):  # a warning, recorded
@@ -135,6 +144,8 @@ def app(image_folders, tmp_path_factory):  # Immersa started on the first test i
     patch = pytest.MonkeyPatch()
     patch.setattr(pipeline, "QMessageBox", Messages)
     patch.setattr(pipeline, "QFileDialog", Dialogs)
+    patch.setattr(pipeline.harmony, "QFileDialog", Dialogs)  # the layout window's Load and Save
+    patch.setattr(pipeline.harmony, "QMessageBox", Messages)  # the no-layout question (also immersa.harmony)
     patch.setattr(napari, "run", lambda *args, **kwargs: None)  # main() returns; wait() runs Qt's events instead
     first_image = os.path.join(image_folders["imgs"], "img_00.tif")
     immersa.main([first_image])
@@ -143,8 +154,8 @@ def app(image_folders, tmp_path_factory):  # Immersa started on the first test i
     notification_manager.notification_ready.connect(lambda n: errors.append((str(n.severity), n.message)))
     wait(1)
     yield SimpleNamespace(module=immersa, pipeline=pipeline, viewer=immersa.viewer, batch=immersa.batch_panel,
-                          errors=errors, work=str(tmp_path_factory.mktemp("pipelines")), folders=image_folders,
-                          state={})
+                          compile=immersa.harmony_panel, errors=errors, work=str(tmp_path_factory.mktemp("pipelines")),
+                          folders=image_folders, state={})
     immersa.viewer.close()
     patch.undo()
 
@@ -164,8 +175,9 @@ def test_start_up(app):  # opened with the image given; main window settings for
     fp.Pixels.value = 4
     from qtpy.QtWidgets import QPushButton
     headers = [w for w in app.batch.native.parentWidget().findChildren(QPushButton) if w.isCheckable()]
-    assert len(headers) == 4
-    headers[-1].click()  # Batch analyse opened
+    assert len(headers) == 5
+    headers[-2].click()  # Batch analyse opened
+    headers[-1].click()  # Harmony compile opened
     app.viewer.window._qt_window.resize(1400, 900)
     wait(0.5)
     shot(app.viewer.window._qt_window, "01_main_window")
@@ -658,3 +670,392 @@ def test_data_pipeline_run(app):  # a run with every data step on 4 threads: eve
     assert [r[9] for r in foci_combined[1:]] == column(mean, 0) + column(mean, 1)
     log = open(run_path(run, "run_log.txt")).read()
     assert f"Finished: {len(SAMPLES)} of {len(SAMPLES)}" in log and "16 tables saved" in log
+
+
+# ------------------------------------------------------------------------------------------------ 2D and 5D images
+def test_main_window_2d_and_5d(app, tmp_path):  # the panels on a time series and 2D images, by their files' axes
+    need(app, "started")
+    from conftest import make_image
+    stack = make_image(7, (6, 512, 512), 6)  # (2, z, y, x)
+    later = make_image(8, (6, 512, 512), 6)
+    series = np.stack([stack, later])  # (t, c, z, y, x)
+    paths = {"series": tmp_path / "series.ome.tif", "flat": tmp_path / "flat.ome.tif", "yx": tmp_path / "yx.tif"}
+    tifffile.imwrite(paths["series"], series, ome=True, photometric="minisblack", metadata={"axes": "TCZYX"})
+    tifffile.imwrite(paths["flat"], stack[:, 3], ome=True, photometric="minisblack", metadata={"axes": "CYX"})
+    tifffile.imwrite(paths["yx"], stack[0, 3])
+    fn, module, viewer = app.module.find_nuclei_widget, app.module, app.viewer
+    settings = dict(threshold=200, min_size=500, max_size=1000000, remove_edges=False, split=0)
+
+    def find_nuclei(layer, channel):  # Find nuclei clicked on a layer's channel -> the result layer's data
+        fn.Image.value = layer.name
+        fn.Channel.value = channel
+        fn.Threshold.value, fn.Size.value = settings["threshold"], (settings["min_size"], settings["max_size"])
+        fn.remove_edges.value, fn.Split.value = settings["remove_edges"], settings["split"]
+        count = len(viewer.layers)
+        fn()
+        assert len(viewer.layers) == count + 1
+        return np.asarray(viewer.layers[-1].data)
+
+    def open_image(path):  # opens a file, and chooses it in Find nuclei's Image (which sets its Channel choices)
+        layer = viewer.open(str(path))[0]
+        fn.Image.value = layer.name
+        wait(0.2)
+        return layer
+
+    series_layer = open_image(paths["series"])
+    assert module.image_axes(series_layer) == "TCZYX" and list(fn.Channel.choices) == [0, 1]
+    viewer.dims.set_current_step(0, 1)  # the second timepoint shown
+    nuclei = find_nuclei(series_layer, 0)
+    assert np.array_equal(nuclei, module.nucleate(later[0], **settings))  # that timepoint's channel 0, 3D
+    flat_layer = open_image(paths["flat"])
+    assert module.image_axes(flat_layer) == "CYX" and list(fn.Channel.choices) == [0, 1] and fn.Channel.enabled
+    nuclei = find_nuclei(flat_layer, 1)
+    assert nuclei.shape == (512, 512) and np.array_equal(nuclei, module.nucleate(stack[1, 3], **settings))
+    yx_layer = open_image(paths["yx"])
+    assert module.image_axes(yx_layer) == "YX" and list(fn.Channel.choices) == [0] and not fn.Channel.enabled
+    nuclei = find_nuclei(yx_layer, 0)
+    assert np.array_equal(nuclei, module.nucleate(stack[0, 3], **settings))
+    # Find foci and Pad objects on the 2D results
+    ff = app.module.find_foci_widget
+    ff.Image.value, ff.Objects.value, ff.Channel.value = yx_layer.name, viewer.layers[-1].name, 0
+    ff()
+    assert np.asarray(viewer.layers[-1].data).shape == (512, 512)
+    fp = app.module.pad_objects_widget
+    fp.Objects.value = viewer.layers[-1].name
+    fp()
+    assert np.asarray(viewer.layers[-1].data).shape == (512, 512)
+    for layer in list(viewer.layers)[1:]:  # as the tests before found it: the first image only
+        viewer.layers.remove(layer)
+
+
+def grid_mouse(grid, action, row=None, column=None, where="well", modifiers=None):  # a mouse event on a plate grid
+    from qtpy.QtCore import QEvent, QPointF, Qt
+    from qtpy.QtGui import QMouseEvent
+    from qtpy.QtWidgets import QApplication
+    x0, y0, cell = grid._geometry()
+    point = {"well": lambda: QPointF(x0 + (column - 0.5) * cell, y0 + (row - 0.5) * cell),
+             "column": lambda: QPointF(x0 + (column - 0.5) * cell, y0 / 2),
+             "row": lambda: QPointF(x0 / 2, y0 + (row - 0.5) * cell),
+             "all": lambda: QPointF(x0 / 2, y0 / 2)}[where]()
+    kind = {"press": QEvent.Type.MouseButtonPress, "move": QEvent.Type.MouseMove,
+            "release": QEvent.Type.MouseButtonRelease}[action]
+    button = Qt.MouseButton.NoButton if action == "move" else Qt.MouseButton.LeftButton
+    buttons = Qt.MouseButton.NoButton if action == "release" else Qt.MouseButton.LeftButton
+    event = QMouseEvent(kind, point, grid.mapToGlobal(point), button, buttons,
+                        modifiers or Qt.KeyboardModifier.NoModifier)
+    QApplication.sendEvent(grid, event)
+
+
+def grid_click(grid, row=None, column=None, where="well", modifiers=None):  # a click (press and release) on a grid
+    grid_mouse(grid, "press", row, column, where, modifiers)
+    grid_mouse(grid, "release", row, column, where, modifiers)
+
+
+def type_into(box, text):  # types text into a line edit (replacing what is there) and presses Enter
+    from qtpy.QtCore import Qt
+    from qtpy.QtTest import QTest
+    box.selectAll()
+    QTest.keyClicks(box, text)
+    QTest.keyClick(box, Qt.Key.Key_Return)
+
+
+def edit_layout(window, counts):  # the layout the tests make in the layout window, by mouse and keyboard
+    """
+    Plate A: column 1 'ctrl', column 2 'drug', row B part 2 '24h' (so B1 is 'ctrl_24h'), B2 excluded. Plate B renamed
+    'Plate A'. Checks the selection on the way: a drag, Ctrl-click to add and to take away, a row, the corner.
+    counts: the window's counts expected, as numbers of plates, wells and images used. Returns the window's Layout.
+    """
+    from qtpy.QtCore import Qt
+    grid, parts = window._grid, window._parts
+    assert window._title.text() == "Plate A: 4 wells imaged" and not parts[0].isEnabled()
+    grid_click(grid, column=1, where="column")
+    assert grid.selection == {"r01c01", "r02c01"} and parts[0].isEnabled()
+    type_into(parts[0], "ctrl")
+    grid_click(grid, column=2, where="column")
+    type_into(parts[0], "drug")
+    grid_click(grid, row=2, where="row")
+    assert parts[0].text() == "" and parts[0].placeholderText() == "various"  # ctrl and drug
+    type_into(parts[1], "24h")
+    grid_mouse(grid, "press", 1, 1)  # a drag from A1 to B2: the four imaged wells
+    grid_mouse(grid, "move", 2, 2)
+    grid_mouse(grid, "release", 2, 2)
+    assert grid.selection == {"r01c01", "r01c02", "r02c01", "r02c02"}
+    grid_click(grid, 1, 1)
+    grid_click(grid, 2, 2, modifiers=Qt.KeyboardModifier.ControlModifier)  # Ctrl-click adds
+    assert grid.selection == {"r01c01", "r02c02"}
+    grid_click(grid, 1, 1, modifiers=Qt.KeyboardModifier.ControlModifier)  # and takes away
+    grid_click(grid, 5, 5, modifiers=Qt.KeyboardModifier.ControlModifier)  # a well not imaged: nothing
+    assert grid.selection == {"r02c02"} and window._exclude_button.text() == "Exclude"
+    window._exclude_button.click()
+    assert window._exclude_button.text() == "Include"
+    grid_click(grid, where="all")
+    assert grid.selection == {"r01c01", "r01c02", "r02c01", "r02c02"}
+    assert window._counts.text() == "Used: {} plates, {} wells, {} images (1 well excluded)".format(*counts)
+    header_t = next(header for header, plate in window._plate_headers if plate.name == "Time")
+    header_t.click()  # no well selected: Exclude all, for the whole plate; its name then red
+    assert window._exclude_button.text() == "Exclude all" and "#e5534b" not in header_t.styleSheet()
+    window._exclude_button.click()
+    assert window._exclude_button.text() == "Include all" and "#e5534b" in header_t.styleSheet()
+    window._exclude_button.click()
+    assert window._exclude_button.text() == "Exclude all" and "#e5534b" not in header_t.styleSheet()
+    header_b = next(header for header, plate in window._plate_headers if plate.name == "Plate B")
+    header_b.click()
+    assert window._title.text() == "Plate B: 1 well imaged" and not grid.selection
+    type_into(window._plate_name, "Plate A")
+    names = [header.text() for header, _ in window._plate_headers]
+    assert names[:2] == ["Plate A (2026-12-01 10:00)", "Plate A (2026-12-02 11:30)"]  # same names: times added
+    return window._layout
+
+
+def check_layout_file(path, guid_a, guid_b):  # the file edit_layout's layout is saved as
+    rows = read_csv(path)
+    assert rows[0] == ["Plate", "Plate A", "Measurement", guid_a]
+    assert rows[2][:4] == ["A", "ctrl", "drug", ""] and rows[3][:4] == ["B", "ctrl_24h", "", ""]
+    title_b = rows.index(["Plate", "Plate A", "Measurement", guid_b])
+    assert rows[title_b + 3][3] == "r02c03"
+
+
+# ------------------------------------------------------------------------------------------------ harmony archive
+def test_harmony_archive_options(app, harmony_archive, tmp_path):  # ticking, choosing an archive, making a layout
+    need(app, "image_run")
+    batch = app.batch
+    archive, _ = harmony_archive
+    Dialogs.open_path = app.state["saved"]
+    batch._load(); wait(0.1)
+    assert not batch._options.isEnabled()  # greyed out until ticked
+    previous = batch._chosen_folder  # a folder of .tif images: no archive, so Run! is disabled while ticked
+    choice = batch._archive
+    batch._harmony_box.setChecked(True)
+    assert wait(30, lambda: not choice.reading)
+    wait(0.1)
+    assert batch._options.isEnabled() and not batch._run_button.isEnabled()
+    assert batch._images_label.text() == f"{os.path.basename(previous)}: not a usable Harmony archive"
+    assert not batch._create_layout.isEnabled()  # no archive yet
+    Dialogs.folder = os.path.join(archive, "hs")
+    batch._select_images()
+    assert batch._images_label.text().startswith("Reading hs...") and not batch._run_button.isEnabled()
+    assert wait(30, lambda: not choice.reading)
+    wait(0.1)
+    assert batch._images_label.text() == "archive (11 images: 6 wells)" and batch._run_button.isEnabled()
+    batch._create_layout.click(); wait(0.3)
+    window = choice._window
+    edit_layout(window, (3, 5, 10))  # each timepoint counts as an image
+    grid_click(window._grid, row=2, where="row")  # Plate B is shown: its row B
+    window._exclude_button.click()
+    assert window._counts.text() == "Used: 2 plates, 4 wells, 7 images (2 wells excluded)"
+    window._exclude_button.click()  # Include: Plate B back (its missing plane is then logged in the run)
+    assert window._exclude_button.text() == "Exclude"
+    shot(window, "13_layout_window")
+    Dialogs.save_path = str(tmp_path / "layout.csv")
+    window._save(); wait(0.3)
+    guid_a, guid_b = (plate[0] for plate in PLATES[:2])
+    rows = read_csv(Dialogs.save_path)
+    assert rows[2][:4] == ["A", "ctrl", "drug", ""] and rows[3][:4] == ["B", "ctrl_24h", "", ""]
+    assert batch._layout_label.text() == "Layout: layout.csv"
+    assert batch._images_label.text() == "archive (10 images: 5 wells)"
+    summary = choice._summary
+    shot(summary, "14_layout_summary")
+    rows = [[summary.table.item(i, j).text() for j in range(4)] for i in range(summary.table.rowCount())]
+    assert rows == [["Plate A", "ctrl", "1", "2"], ["Plate A", "drug", "1", "2"], ["Plate A", "ctrl_24h", "1", "1"],
+                    ["Plate A", "r02c03", "1", "3"], ["Time", "r03c01", "1", "2"]]
+    shot(batch.native, "15_batch_panel_harmony")
+    # unticked, the same folder is read for .tif images (hs has none, so a hint), and the archive options greyed out
+    batch._harmony_box.setChecked(False); wait(0.1)
+    assert batch._images_label.text() == "hs: a Harmony archive? Tick Harmony archive"
+    assert not batch._run_button.isEnabled() and not batch._options.isEnabled()
+    batch._harmony_box.setChecked(True)
+    assert wait(30, lambda: not choice.reading)  # read again from the cache: quick
+    wait(0.1)
+    assert batch._run_button.isEnabled() and batch._images_label.text() == "archive (10 images: 5 wells)"
+    assert choice.layout_path == Dialogs.save_path  # the same archive: its layout kept
+    app.state["archive_chosen"] = True
+
+
+def test_harmony_archive_run(app, harmony_archive):  # the pipeline run on the archive's fields, against direct calls
+    need(app, "archive_chosen")
+    batch = app.batch
+    archive, _ = harmony_archive
+    batch._threads.setValue(3)
+    batch._run_button.click()
+    run = batch._run_window
+    assert wait(300, lambda: not run._running and not run._saving), "run didn't finish"
+    shot(run, "16_progress_harmony_done")
+    assert run._n_failed == 0 and len(run._durations) == 10
+    assert run._output.folder == os.path.join(archive, "test_pipeline")  # in the archive folder, next to hs
+    log = run._log.toPlainText()
+    source = app.pipeline.harmony.HarmonySource(archive, batch._archive.layout_path)
+    assert [os.path.basename(p) for p in source.images] == [
+        "ctrl_Plate A_1.tiff", "ctrl_Plate A_2.tiff", "drug_Plate A_1.tiff", "drug_Plate A_2.tiff",
+        "ctrl_24h_Plate A_1.tiff", "r02c03_Plate A_1.tiff", "r02c03_Plate A_2.tiff", "r02c03_Plate A_3.tiff",
+        "r03c01_Time_t1_1.tiff", "r03c01_Time_t2_1.tiff"]
+    for path in source.images:  # the same analysis called directly on each field, read from its planes
+        image, notes = source.read(path)
+        nuclei = app.module.nucleate(image[0], **NUCLEI)
+        foci = app.module.findfoci_combined(image[1], nuclei, **FOCI)
+        padded = app.module.pad_objects(nuclei, 5, True)
+        line = [l for l in log.splitlines() if l.startswith(os.path.basename(path))]
+        assert line and line[0].endswith(f"Nuclei {nuclei.max()}, Foci {foci.max()}, Padded {padded.max()}"
+                                         + "".join(f"   {note}" for note in notes)), line
+    assert "1 plane not found, read blank" in next(l for l in log.splitlines() if l.startswith("r02c03_Plate A_2"))
+    assert "Finished: 10 of 10 images analysed, 1 with planes not found (read blank: see above)" in log
+    run_log = open(run_path(run, "run_log.txt"), encoding="utf-8").read()
+    assert f"Harmony archive: {archive}" in run_log and "Flatfield correction: on" in run_log
+    assert f"Layout: {batch._archive.layout_path}" in run_log
+    summary = read_csv(run_path(run, "Summary_Foci_per_Nuclei.csv"))
+    assert [row[:2] for row in summary[1:]] == [["ctrl_Plate A", "2"], ["drug_Plate A", "2"],
+                                                ["ctrl_24h_Plate A", "1"], ["r02c03_Plate A", "3"],
+                                                ["r03c01_Time_t1", "1"], ["r03c01_Time_t2", "1"]]
+    batch._harmony_box.setChecked(False); wait(0.1)  # as the tests before found it
+
+# ------------------------------------------------------------------------------------------------ harmony compile
+# (after the Harmony archive tests: the compile writes .tiff files into the archive's hs folder)
+def test_harmony_layout_window(app, harmony_archive, tmp_path):  # the archive chosen; a layout made, saved and loaded
+    need(app, "image_run")
+    panel, choice = app.compile, app.compile._archive
+    archive, _ = harmony_archive
+    assert not panel._compile_button.isEnabled() and not panel._create.isEnabled()
+    Dialogs.folder = os.path.join(archive, "hs")  # its hs folder: the archive is still the folder above it
+    app.errors.clear()
+    panel._select_archive()
+    assert panel._archive_label.text().startswith("Reading hs...") or not choice.reading  # in the background
+    assert wait(30, lambda: not choice.reading), "archive not read"
+    wait(0.1)
+    assert choice.folder == archive and panel._archive_label.text() == "archive (3 plates, 6 wells, 10 fields)"
+    assert any("fewer than 2 fields" in message for _, message in app.errors)  # the archive's warnings
+    assert panel._compile_button.isEnabled() and panel._layout_label.text() == "No layout: every well, Harmony's names"
+    # a folder that isn't a usable archive: the reasons, and the archive chosen before kept
+    broken = tmp_path / "broken" / "hs" / "a-1-2"
+    os.makedirs(broken / "images")
+    (broken / "a-1.kw.txt").write_text('Version\n{"OBJECTTYPE": "MEASUREMENT", "PLATENAME": "P"}')
+    Dialogs.folder = str(tmp_path / "broken")
+    app.errors.clear()
+    panel._select_archive()
+    assert wait(30, lambda: not choice.reading)
+    wait(0.1)
+    message = app.errors[-1][1]
+    assert "no images/index.xml" in message and "The archive chosen before (archive) is kept" in message
+    assert choice.folder == archive and panel._archive_label.text() == "archive (3 plates, 6 wells, 10 fields)"
+    # Compile! with no layout: the question first (Cancel: nothing compiled)
+    Messages.log.clear()
+    Messages.answer = Messages.StandardButton.Cancel
+    panel._compile_button.click(); wait(0.1)
+    Messages.answer = None
+    assert Messages.log and Messages.log[-1][0] == "question" and "no layout" in Messages.log[-1][1]
+    assert "every well of the archive will be compiled" in Messages.log[-1][2] and panel._run_window is None
+    panel._create.click(); wait(0.3)
+    window = choice._window
+    assert window.isVisible()
+    edit_layout(window, (3, 5, 9))
+    shot(window, "13_layout_window")
+    assert panel._layout_label.text() == "No layout: every well, Harmony's names"  # not saved: not used
+    Dialogs.save_path = str(tmp_path / "layout.csv")
+    window._save(); wait(0.3)
+    assert panel._layout_label.text() == "Layout: layout.csv" and window.windowTitle() == "Layout: layout.csv"
+    assert choice.layout_path == Dialogs.save_path
+    guid_a, guid_b = (plate[0] for plate in PLATES[:2])
+    check_layout_file(Dialogs.save_path, guid_a, guid_b)
+    summary = choice._summary
+    assert summary.isVisible()
+    shot(summary, "14_layout_summary")
+    rows = [[summary.table.item(i, j).text() for j in range(4)] for i in range(summary.table.rowCount())]
+    assert rows == [["Plate A", "ctrl", "1", "2"], ["Plate A", "drug", "1", "2"], ["Plate A", "ctrl_24h", "1", "1"],
+                    ["Plate A", "r02c03", "1", "3"], ["Time", "r03c01", "1", "1"]]
+    # the file edited by hand, then loaded in the main window: the layout window shows it too
+    file_rows = read_csv(Dialogs.save_path)
+    file_rows[2][2] = "drug_1uM"
+    with open(Dialogs.save_path, "w", newline="", encoding="utf-8-sig") as file:
+        csv.writer(file).writerows(file_rows)
+    Dialogs.open_path = Dialogs.save_path
+    panel._load.click(); wait(0.2)
+    assert window._layout.parts[(guid_a, "r01c02")] == ["drug", "1uM", "", ""]
+    assert choice._summary is not summary and choice._summary.table.item(1, 1).text() == "drug_1uM"
+    from qtpy.QtWidgets import QPushButton
+    close = [b for b in window.findChildren(QPushButton) if b.text() == "Close"]
+    close[0].click(); wait(0.1)
+    assert not window.isVisible()  # Close hides it; Create layout shows it again as it was
+    panel._create.click(); wait(0.2)
+    assert window.isVisible() and choice._window is window
+    app.state["layout"] = Dialogs.save_path
+
+
+def test_harmony_compile(app, harmony_archive):  # the archive compiled with the layout, into hs, for Batch analyse
+    need(app, "layout")
+    panel, batch = app.compile, app.batch
+    archive, stacks = harmony_archive
+    hs = os.path.join(archive, "hs")
+    panel._threads.setValue(2)
+    panel._compile_button.click()
+    run = panel._run_window
+    assert not panel._compile_button.isEnabled() and panel._compile_button.text() == "Compiling..."
+    assert wait(120, lambda: not run._running), "compile didn't finish"
+    shot(run, "15_harmony_compile_done")
+    names = ["ctrl_Plate A_1.tiff", "ctrl_Plate A_2.tiff", "drug_1uM_Plate A_1.tiff", "drug_1uM_Plate A_2.tiff",
+             "ctrl_24h_Plate A_1.tiff", "r02c03_Plate A_1.tiff", "r02c03_Plate A_2.tiff", "r02c03_Plate A_3.tiff",
+             "r03c01_Time_1.tiff"]
+    files = [name for name in os.listdir(hs) if os.path.isfile(os.path.join(hs, name))]
+    logs = [name for name in files if not name.endswith(".tiff")]
+    assert sorted(set(files) - set(logs)) == sorted(names) and len(logs) == 1
+    assert re.fullmatch(r"harmony_compile_log_[\d_-]+\.txt", logs[0])
+    log = open(os.path.join(hs, logs[0]), encoding="utf-8").read()
+    assert f"Archive: {archive}" in log and "Layout: " + app.state["layout"] in log
+    assert "Warning: Plate Plate A: 2 wells have fewer than 2 fields" in log
+    assert re.search(r"r02c03_Plate A_2.tiff   [\d.]+ s   1 plane not found, written blank", log)
+    assert "Finished: 9 of 9 files written, 1 with blank planes" in log
+    guid_a = PLATES[0][0]  # always flatfield corrected: close to the planes as written, not the same
+    compiled, raw = tifffile.imread(os.path.join(hs, "ctrl_Plate A_2.tiff")), stacks[(guid_a, "r01c01", 2, 1)]
+    assert compiled.shape == raw.shape and not np.array_equal(compiled, raw)
+    assert np.abs(compiled.astype(int) - raw).max() < 30
+    # hs is now Batch analyse's image folder: the time series gives an image per timepoint
+    assert panel._compile_button.isEnabled() and panel._compile_button.text() == "Compile!"
+    assert batch._image_folder == hs and batch._images_label.text() == "hs (10 images from 9 files)"
+    shot(app.viewer.window._qt_window, "16_harmony_panel")
+    app.state["compiled"] = hs
+
+
+def test_batch_on_compiled(app, harmony_archive):  # the pipeline run on the compiled files: a sample per well name
+    need(app, "compiled")
+    batch = app.batch
+    _, stacks = harmony_archive
+    # a compile ending while Harmony archive is ticked: unticked, as the compiled files are .tif images
+    batch._harmony_box.setChecked(True)
+    assert wait(30, lambda: not batch._archive.reading)
+    batch.set_image_folder(app.state["compiled"]); wait(0.1)
+    assert not batch._harmony_box.isChecked() and batch._images_label.text() == "hs (10 images from 9 files)"
+    Dialogs.open_path = app.state["saved"]
+    batch._load(); wait(0.1)
+    batch._run_button.click()
+    run = batch._run_window
+    assert wait(300, lambda: not run._running and not run._saving), "run didn't finish"
+    assert run._n_failed == 0 and len(run._durations) == 10
+    summary = read_csv(run_path(run, "Summary_Foci_per_Nuclei.csv"))
+    assert [row[:2] for row in summary[1:]] == [["ctrl_24h_Plate A", "1"], ["ctrl_Plate A", "2"],  # natural order
+                                                ["drug_1uM_Plate A", "2"], ["r02c03_Plate A", "3"],
+                                                ["r03c01_Time_t1", "1"], ["r03c01_Time_t2", "1"]]
+    per = read_csv(run_path(run, "Foci_per_Nuclei.csv"))
+    image = tifffile.imread(os.path.join(app.state["compiled"], "r03c01_Time_1.tiff"))[1]  # its second timepoint
+    nuclei = app.module.nucleate(image[0], **NUCLEI)
+    foci = app.module.findfoci_combined(image[1], nuclei, **FOCI)
+    rows = [row for row in per[1:] if row[0] == "r03c01_Time_1.tiff [t2]"]
+    assert [int(row[5]) for row in rows] == foci_counts(foci, nuclei).tolist() and rows[0][1] == "r03c01_Time_t2"
+
+
+def test_slow_archive_read(app, harmony_archive, monkeypatch):  # a slow read: progress shown; result taken by the timer
+    need(app, "started")
+    harmony, batch = app.pipeline.harmony, app.batch
+    real_read = harmony.read_archive
+
+    def slow_read(folder, flatfield=False, progress=None):  # as a big archive on a network drive: on plate 2 of 3
+        progress(1, 3)
+        time.sleep(1.5)
+        return real_read(folder, flatfield)
+
+    monkeypatch.setattr(harmony, "read_archive", slow_read)
+    choice = harmony.ArchiveChoice(batch.native, "Test", True)
+    choice.choose(harmony_archive[0])
+    wait(1.0)
+    assert re.fullmatch(r"Reading archive\.\.\. plate 2 of 3, 1 s", choice.reading_text()), choice.reading_text()
+    assert choice.reading and not choice.folder
+    # nothing else happens in the app: the result is still taken in, by the timer
+    assert wait(10, lambda: not choice.reading) and choice.folder == harmony_archive[0]
+    assert choice.reading_text() == "" and not choice._timer.isActive()
+

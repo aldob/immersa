@@ -1,0 +1,2112 @@
+# immersa_harmony_tools.py
+# Harmony archives for Immersa: reads Harmony 5.x archives (hs/<measurement GUID>/images/..., from PerkinElmer /
+# Revvity's Harmony software: one TIFF per plane) for two panels. Batch analyse (immersa_pipeline_tools.py, Harmony
+# archive ticked) analyses each field of each well as one (channel, z, y, x) image read straight from its planes;
+# Harmony compile (its panel is here, imported by immersa.py) writes each field as one OME-TIFF, (timepoint, channel,
+# z, y, x), into the archive's hs folder, for Batch analyse to analyse as .tif files. Both name the fields as files
+# <well name>_<plate name>_<n>.tiff, so Batch analyse takes each well as a sample and each field as an image of it, and
+# both use the same layout window, layout file and summary window, each panel with its own archive and layout
+# (ArchiveChoice). A layout renames plates and wells and leaves wells out. Channels are the archive's, by name, in
+# ChannelID order; planes are always flatfield corrected with the archive's profiles. Harmony 4.x archives are not
+# read.
+#   Harmony compile panel: archive, layout, Compile!, Threads                   -> in the main window's dock
+#   Layout window:         plates (left), the selected plate's wells (right)    -> layout .csv file
+#   Summary window:        each plate and well name, with its wells and images  -> shown on layout save / load
+#   Progress window:       files written / total, time taken and left, bar, log -> OME-TIFF files and compile log
+#
+# OVERALL FLOW
+#   folder chosen in either panel --> ArchiveChoice.choose --[reading thread]--> read_archive --> the panel's archive
+#   Create layout click           --> LayoutWindow --[Save / Load]--> layout .csv ----> the panel's layout, summary
+#   Load layout click             --> read_layout ------------------------------------> the panel's layout, summary
+#   Batch analyse Run! (ticked)   --> HarmonySource(archive, layout) --> BatchRun, which reads each image with
+#                                     HarmonySource.read on its worker threads
+#   Harmony compile Compile!      --> read_archive, read_layout, catalogue --> CompileRun --[worker threads]-->
+#                                     write_field for each field --> .tiff files in hs --> Batch analyse's image folder
+#
+# CONTENTS
+#    1. ARCHIVE METADATA         reading an archive's plates, wells, fields, channels and planes, and their warnings
+#    2. LAYOUT                   plate and well names and wells left out: the layout file, reading and writing it
+#    3. FIELDS                   each field of each well used, as one image, with its file name; counts of a layout
+#    4. READING FIELDS           a field's planes as one array, with flatfield correction
+#    5. LAYOUT WINDOW            the window that makes a layout, its plate grid, and the summary window
+#    6. CHOOSING AN ARCHIVE      a panel's archive (read in the background), its layout and windows
+#    7. HARMONY SOURCE           an archive's fields as Batch analyse's images
+#    8. WRITING FIELDS           a field as an OME-TIFF file
+#    9. HARMONY COMPILE PANEL    the panel in the main window's dock, and the progress window
+#
+# Conventions:
+#   - a "plate" is one measurement of the archive (its hs/<GUID> folder); a "well" is named 'r<row>c<col>', e.g.
+#     'r01c01', as Harmony names it (rows A, B, ... and columns 1, 2, ... in the layout window and file); a "field" is
+#     one imaged position of a well; a "plane" is one z slice of one channel at one timepoint, one TIFF in the archive
+#   - a well's "name" is its NAME_PARTS parts joined with _ (else its Harmony name); its images are named
+#     <well name>_<plate name>_<n>.tiff
+#   - IDs (ChannelID, FieldID, ...) are Harmony's, from the archive's index; channel 0, 1, ... is a channel's place in
+#     ChannelID order, as Immersa numbers channels
+#   - lengths are in µm and times in seconds
+#   - functions starting with _ are internal; immersa.py only uses CompilePanel; immersa_pipeline_tools.py uses
+#     ArchiveChoice (for the Batch analyse panel's archive widgets), HarmonySource, ArchiveError, LayoutError and
+#     looks_like_archive
+#   - widgets are only touched in the main (Qt) thread; the reading thread only reads an archive's metadata, and the
+#     worker threads (Batch analyse's and the compile's) only read planes and write files
+#   - this file imports neither immersa.py nor immersa_pipeline_tools.py: the compile panel tells immersa.py where it
+#     wrote, and immersa.py hands that folder to Batch analyse
+
+import os
+import re
+import csv
+import json
+import math
+import time
+import queue
+import threading
+import traceback
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
+from datetime import datetime
+from functools import partial
+from pathlib import Path
+
+import numpy as np
+import tifffile  # reads the archive's planes and writes the OME-TIFF files
+from napari.utils.notifications import show_error, show_warning
+from qtpy.QtCore import QEvent, QObject, QPointF, QRectF, Qt, QTimer, Signal
+from qtpy.QtGui import QColor, QFontDatabase, QPainter, QPalette, QPen
+from qtpy.QtWidgets import (QAbstractItemView, QApplication, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
+                            QLineEdit, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
+                            QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QToolTip, QVBoxLayout, QWidget)
+from superqt import QElidingLabel  # a label that shortens its text with '...' to fit (superqt comes with napari)
+
+
+########################################################################################################################
+###                                                                                                                  ###
+###   1. ARCHIVE METADATA                                                                                            ###
+###                                                                                                                  ###
+########################################################################################################################
+# Reads what a Harmony 5.x archive holds, without reading any image or listing its image files. An archive folder
+# holds hs/, which holds a folder per measurement (a plate), named by its GUID. Each measurement folder holds:
+#   <GUID without its last section>.kw.txt   the measurement's keywords: a JSON object between a Version line and
+#                                            Timestamp / Checksum lines (OBJECTTYPE MEASUREMENT, PLATENAME, counts)
+#   images/index.xml                         every plane saved: its file URL, Row, Col, FieldID, PlaneID, ChannelID,
+#                                            TimepointID, PositionZ and MeasurementTimeOffset; each channel's name
+#                                            and pixel size (in each <Image>, or once per channel in <Maps><Map>
+#                                            <Entry ChannelID="x"> in newer versions, with its FlatfieldProfile); and
+#                                            the plate's PlateRows, PlateColumns and MeasurementStartTime (<Plate>)
+#   images/[<well folder>/]*.tiff            one TIFF per plane
+#   flatfieldcorrection/*.xml                each channel's flatfield profile (also in index.xml in some versions)
+# The folder chosen may be the archive folder, its hs folder or one measurement folder (archive_folders), or a folder
+# above the archive folder down a chain of single subfolders: e.g. choosing exp1 finds exp1/rep1/run1/hs if rep1 is
+# the only subfolder of exp1 and run1 the only one of rep1 (hidden folders, whose names start with '.', don't count;
+# files don't matter). The search stops where a folder has no subfolder or several, or after HS_DEPTH folders. Reading
+# index.xml means no file name is guessed, and each ChannelID is matched to its name directly. The index is read as a
+# stream, keeping only the values above and dropping each <Image> once read: a full 384-well plate (138,240 planes)
+# takes a few seconds and little memory. Each plane's file is taken to be where its URL says (relative to images/);
+# the files aren't listed or checked here (on a network drive, listing 100,000+ files can take minutes), but when a
+# field is read (group 4). A measurement's Plate is kept (the cache) while its kw.txt and index.xml are unchanged
+# (same size and modification time), so reading the archive again, e.g. at Compile! or Run!, takes no time.
+# The index is compared with the kw.txt's counts and anything that doesn't match is returned as a warning (an
+# interrupted copy, or a measurement stopped early); nothing is changed. A measurement that can't be read is skipped
+# with a warning, so a folder with no usable measurement returns its reasons. Harmony 4.x archives (no hs folder, an
+# IMAGES.sqlite database and UUID named TIFFs) are not read. A plate's size is its index's PlateRows x PlateColumns;
+# an index without them (or with wells outside them) gets the smallest standard plate (6 to 1536 wells) holding its
+# wells.
+# Lengths are in µm (Harmony stores metres), times in seconds. A well is named 'r<row>c<col>', e.g. 'r01c01', as
+# Harmony names its files.
+#
+# FLOW (in call order; "=>" is what each step passes on)
+#   read_archive(folder, flatfield, progress)
+#     1. _measurements(folder)                         => the measurement folders: the one chosen, or those in hs
+#          |- archive_folders, _is_measurement            the archive and hs folders; whether a folder is a measurement
+#     2. for each measurement folder, in name order:
+#        _read_measurement(measurement folder)         => Plate (None if it can't be used), warnings
+#          a. _read_kw(measurement folder)                the kw.txt's keywords (not a measurement: skipped)
+#          b. _find_index(images folder)                  images/index.xml, without listing the folder (none: skipped)
+#          c. the cache, if the kw.txt and index.xml are unchanged => Plate, warnings: done
+#          d. _read_index(index)                          planes, channels, z positions, time offsets, plate details,
+#                                                         flatfield texts (|- _to_um, _to_seconds: units)
+#          e. channel names, wells, fields, planes, timepoints, voxel size; plate size (_plate_size) => Plate
+#          f. _cross_check(keywords, plate)               warnings
+#        only if flatfield: _flatfield_profiles(measurement folder, plate) => a copy of the Plate with its profiles
+#          |- _flatfield_texts                            profile text by ChannelID: flatfieldcorrection folder, else
+#               |- _extract_flatfield_profiles            the index's (kept from step d)
+#          |- _parse_flatfield_profile, _parse_profile_text   Harmony's {Key: value, ...} text, read recursively
+#   => [Plate] in GUID order, warnings
+# FLOW (separate helpers; "=>" is what each returns)
+#   archive_folders(folder)                            => (archive folder, hs folder)
+#     |- _is_measurement, _find_hs                        a measurement folder; hs down a chain of single subfolders
+#   looks_like_archive(folder)                         => whether it is (or is in) an archive: a hint for the user
+
+HARMONY_4_NOTE = ("No Harmony 5.x measurements (folders holding a .kw.txt file and images/index.xml) were found in "
+                  "'{folder}'. Choose the archive folder (or a folder above it whose subfolders lead only to it), its "
+                  "hs folder or a measurement folder. Harmony 4.x archives are not supported.")
+HS_DEPTH = 10  # how many single subfolders deep hs is looked for
+INDEX_NAMES = ("index.xml", "Index.xml", "index.idx.xml", "Index.idx.xml")  # tried before listing the folder
+
+@dataclass
+class Plate:  # one measurement (plate) of an archive, as its kw.txt and images/index.xml describe it
+    guid: str              # the measurement folder's name
+    name: str              # PLATENAME (the GUID if the kw.txt has none)
+    images_dir: str        # its images folder
+    images: dict           # (well, FieldID, PlaneID, ChannelID, TimepointID) -> plane file path from its URL (None:
+                           # empty URL); not checked to be on disk
+    time_offsets: dict     # the same keys -> seconds since the measurement started (where the index gives one)
+    channel_ids: list      # the ChannelIDs in the index, ascending
+    channel_names: list    # their names, in channel_ids order (a repeated name gets ' (ch<ID>)' added)
+    wells: list            # 'r01c01', ... in the index, sorted
+    field_ids: dict        # well -> its FieldIDs, ascending (per well: some wells may have fewer fields)
+    plane_ids: list        # PlaneIDs, ascending
+    time_ids: list         # TimepointIDs, ascending
+    voxel_size: list       # [x, y, z] in µm; None where unknown
+    flatfield: dict        # ChannelID -> flatfield profile (dicts and lists); empty unless read with flatfield on
+    rows: int              # the plate's rows (A, B, ...) and columns (1, 2, ...): its size, not only its wells'
+    columns: int
+    measured: str = ""     # MeasurementStartTime as the index gives it ('' if it has none)
+    flatfield_texts: dict = None  # ChannelID -> FlatfieldProfile text in the index (used without a
+                                  # flatfieldcorrection folder)
+
+STANDARD_PLATES = [(2, 3), (3, 4), (4, 6), (6, 8), (8, 12), (16, 24), (32, 48)]  # rows x columns, 6 to 1536 wells
+_cache = {}  # measurement folder -> (signature of its kw.txt and index.xml, Plate, warnings)
+_cache_lock = threading.Lock()  # held while _cache is read or changed (archives are read in background threads)
+
+def well_position(well):  # 'r02c11' -> (2, 11): its row and column, counted from 1
+    return int(well[1:3]), int(well[4:6])
+
+def well_id(row, column):  # (2, 11) -> 'r02c11': Harmony's name for a well
+    return "r%02dc%02d" % (row, column)
+
+def _is_measurement(folder):  # whether a folder is a measurement: an images folder and a .kw.txt
+    # the images folder first: the folder is only listed (to find a .kw.txt) if it has one
+    if not os.path.isdir(os.path.join(folder, "images")):
+        return False
+    return any(name.endswith(".kw.txt") for name in os.listdir(folder))
+
+def archive_folders(folder):  # folder chosen -> (archive folder, hs folder)
+    """
+    The folder chosen may be the archive folder (which holds hs), its hs folder, one measurement folder (whose folder
+    is taken as hs, and that folder's folder as the archive's if it is named hs), or a folder above the archive folder
+    down a chain of single subfolders (_find_hs). Where none is the case, the folder is taken as both, and read_archive
+    finds no measurement in it unless it holds measurement folders itself. Raises OSError if a folder can't be listed.
+    """
+    folder = os.path.normpath(folder)
+    if os.path.isdir(os.path.join(folder, "hs")):
+        return folder, os.path.join(folder, "hs")
+    if os.path.basename(folder).lower() == "hs":
+        return os.path.dirname(folder), folder
+    if _is_measurement(folder):
+        hs = os.path.dirname(folder)
+        return (os.path.dirname(hs) if os.path.basename(hs).lower() == "hs" else hs), hs
+    found = _find_hs(folder)
+    if found:
+        return found, os.path.join(found, "hs")
+    return folder, folder
+
+def _find_hs(folder):  # the folder holding hs, down a chain of folders each its parent's only subfolder; None if none
+    """
+    folder itself counts as the first; hidden folders (names starting with '.') aren't counted as subfolders. Stops at
+    a folder with no subfolder or several, or after HS_DEPTH folders.
+    """
+    for _ in range(HS_DEPTH):
+        if os.path.isdir(os.path.join(folder, "hs")):
+            return folder
+        with os.scandir(folder) as entries:
+            subfolders = [entry.path for entry in entries if entry.is_dir() and not entry.name.startswith(".")]
+        if len(subfolders) != 1:
+            return None
+        folder = subfolders[0]
+    return None
+
+def looks_like_archive(folder):  # whether a folder leads to an archive, as archive_folders finds it (none read)
+    folder = os.path.normpath(folder)
+    try:
+        _, hs = archive_folders(folder)
+    except OSError:
+        return False
+    return hs != folder or os.path.basename(folder).lower() == "hs"  # (archive_folders gives the folder as hs if none)
+
+def _measurements(folder):  # the measurement folders to read: the folder itself if it is one, else those in hs
+    if _is_measurement(folder):
+        return [os.path.normpath(folder)]
+    _, hs = archive_folders(folder)
+    return [os.path.join(hs, name) for name in sorted(os.listdir(hs)) if os.path.isdir(os.path.join(hs, name))]
+
+def read_archive(folder, flatfield=False, progress=None):  # archive folder -> ([Plate], warnings)
+    """
+    folder: the archive folder, its hs folder or a measurement folder. flatfield: give each Plate its channels'
+    flatfield profiles (each a copy of the cached Plate). progress: progress(measurements read, measurements), called
+    before each measurement and at the end (from the thread reading). Returns the plates in GUID (folder name) order,
+    and the warnings about each, as text for the user. An empty list means no usable Harmony 5.x measurement was found:
+    the warnings then say why for any measurement found but not usable (HARMONY_4_NOTE says why none may be found).
+    Raises OSError if the folder can't be read. Safe to call from several threads.
+    """
+    plates, warnings = [], []
+    measurements = _measurements(folder)
+    for i, measurement in enumerate(measurements):
+        if progress:
+            progress(i, len(measurements))
+        plate, notes = _read_measurement(measurement)
+        warnings += notes
+        if plate is not None and flatfield:
+            plate, notes = _flatfield_profiles(measurement, plate)
+            warnings += notes
+        if plate is not None:
+            plates.append(plate)
+    if progress:
+        progress(len(measurements), len(measurements))
+    return plates, warnings
+
+def _read_measurement(measurement):  # measurement folder -> (Plate or None, warnings), from the cache if unchanged
+    guid = os.path.basename(measurement)
+    keywords, kw_path, warning = _read_kw(measurement, guid)
+    if keywords is None:  # not a measurement folder, or its kw.txt can't be read
+        return None, [warning] if warning else []
+    name = str(keywords.get('PLATENAME', guid))
+    images_dir = os.path.join(measurement, "images")
+    index_path = _find_index(images_dir)
+    if index_path is None:
+        return None, [f"Plate {name} ({guid}): no images/index.xml, so it is skipped"]
+    signature = tuple((os.stat(path).st_size, os.stat(path).st_mtime_ns) for path in (kw_path, index_path))
+    with _cache_lock:
+        cached = _cache.get(measurement)
+    if cached is not None and cached[0] == signature:
+        return cached[1], list(cached[2])
+    try:
+        images, channels, z_positions, time_offsets, details, texts = _read_index(index_path)
+    except (ET.ParseError, KeyError, ValueError, TypeError) as error:
+        return None, [f"Plate {name} ({guid}): {index_path} couldn't be read ({type(error).__name__}: {error}), so "
+                      f"it is skipped"]
+    if not images:
+        return None, [f"Plate {name} ({guid}): {index_path} lists no images, so it is skipped"]
+
+    # channel names in ChannelID order (the ch number in the file names), not the kw.txt's CHANNEL order (the order
+    # they were chosen in Harmony). A repeated name gets its ChannelID added, so the channels can be told apart
+    channel_ids = sorted({key[3] for key in images})
+    names = [channels.get(ch, {}).get('ChannelName', f"Channel {ch}") for ch in channel_ids]
+    names = [n if names.count(n) == 1 else f"{n} (ch{ch})" for n, ch in zip(names, channel_ids)]
+    field_sets = {}
+    for key in images:
+        field_sets.setdefault(key[0], set()).add(key[1])
+    field_ids = {well: sorted(fields) for well, fields in field_sets.items()}
+
+    # voxel size: x and y are the image's pixel size from the index (the measurement xml's PixelSizeX is the camera's
+    # pixel, not the image's); z is the plane spacing, from the PositionZ of one stack's planes
+    first = channels.get(channel_ids[0], {})
+    voxel_size = [first.get('ImageResolutionX'), first.get('ImageResolutionY'), None]
+    if z_positions:
+        ref = next(iter(z_positions))
+        stack = {key[2]: z for key, z in z_positions.items()
+                 if (key[0], key[1], key[3], key[4]) == (ref[0], ref[1], ref[3], ref[4])}
+        if len(stack) > 1:
+            voxel_size[2] = round(abs(stack[max(stack)] - stack[min(stack)]) / (max(stack) - min(stack)), 6)
+    rows, columns = _plate_size(field_ids, details.get('PlateRows'), details.get('PlateColumns'))
+    plate = Plate(guid=guid, name=name, images_dir=images_dir, images=images, time_offsets=time_offsets,
+                  channel_ids=channel_ids, channel_names=names, wells=sorted(field_ids), field_ids=field_ids,
+                  plane_ids=sorted({key[2] for key in images}), time_ids=sorted({key[4] for key in images}),
+                  voxel_size=voxel_size, flatfield={}, rows=rows, columns=columns,
+                  measured=details.get('MeasurementStartTime', ""), flatfield_texts=texts)
+    warnings = []
+    if voxel_size[0] is None:
+        warnings.append(f"Plate {name}: no pixel size in the index, so none is written")
+    if len(plate.time_ids) > 1 and not time_offsets:
+        warnings.append(f"Plate {name}: no MeasurementTimeOffset in the index, so no time intervals are written")
+    warnings += _cross_check(keywords, plate)
+    with _cache_lock:
+        _cache[measurement] = (signature, plate, list(warnings))
+    return plate, warnings
+
+def _read_kw(measurement, guid):  # measurement folder -> (its kw.txt keywords, its path, warning)
+    """
+    keywords None if the folder isn't a measurement (no kw.txt, or not OBJECTTYPE MEASUREMENT; no warning) or its
+    kw.txt can't be read (a warning). The kw.txt is named after the GUID without its last section; any .kw.txt is
+    taken if the folder was renamed.
+    """
+    kw_files = sorted(name for name in os.listdir(measurement) if name.endswith(".kw.txt"))
+    if not kw_files:
+        return None, None, None
+    kw_file = "-".join(guid.split("-")[:-1]) + ".kw.txt"
+    if kw_file not in kw_files:
+        kw_file = kw_files[0]
+    path = os.path.join(measurement, kw_file)
+    # a Version line comes before the JSON, and Timestamp / Checksum lines after it: only the {...} is read
+    text = Path(path).read_text(encoding="utf-8-sig")
+    try:
+        keywords = json.loads(text[text.find("{"):text.rfind("}") + 1])
+    except ValueError:
+        return None, path, f"{kw_file} in {guid} couldn't be read, so this measurement is skipped"
+    if not (isinstance(keywords, dict) and keywords.get("OBJECTTYPE") == "MEASUREMENT"):
+        return None, path, None
+    return keywords, path, None
+
+def _find_index(images_dir):  # images folder -> path of its index.xml (or index.idx.xml); None if none
+    """
+    The usual names are tried first, so the folder (which may hold every plane: 100,000+ files) is only listed for
+    another case, e.g. INDEX.XML.
+    """
+    if not os.path.isdir(images_dir):
+        return None
+    for name in INDEX_NAMES:
+        if os.path.isfile(os.path.join(images_dir, name)):
+            return os.path.join(images_dir, name)
+    with os.scandir(images_dir) as entries:
+        for entry in entries:
+            if entry.name.lower() in ("index.xml", "index.idx.xml"):
+                return entry.path
+    return None
+
+def _tag(element):  # an xml element's tag without its namespace
+    return element.tag.split('}', 1)[-1]
+
+def _read_index(index_path):  # images/index.xml -> (planes, channels, z positions, time offsets, details, texts)
+    """
+    Returns, keyed by (well, FieldID, PlaneID, ChannelID, TimepointID):
+        planes         the plane's file path: images folder + its URL (None if its URL is empty)
+        z positions    its PositionZ in µm
+        time offsets   its MeasurementTimeOffset: seconds since the measurement started
+    and channels: ChannelID -> {'ChannelName': name, 'ImageResolutionX': µm, 'ImageResolutionY': µm}, each the first
+    value found; details: the text of each element of <Plate> (PlateRows, PlateColumns, MeasurementStartTime, ...);
+    texts: ChannelID -> the FlatfieldProfile text of its <Entry> (if any). The file is read as a stream of end events:
+    each <Image> (and <Well>) is emptied once read, so memory stays small. TimepointID is 0 if the index has none.
+    Raises KeyError, ValueError or TypeError for an <Image> without the IDs, ET.ParseError for bad xml.
+    """
+    images_dir = os.path.dirname(index_path)
+    images, channels, z_positions, time_offsets, details, texts = {}, {}, {}, {}, {}, {}
+    for _, element in ET.iterparse(index_path, events=("end",)):
+        if not element.tag.endswith(("Image", "Entry", "Plate", "Well")):  # quick test before the full one
+            continue
+        tag = _tag(element)
+        if tag == 'Plate':  # the plate's own details, in <Plates>
+            details.update({_tag(child): (child.text or "").strip() for child in element})
+            continue
+        if tag == 'Well':  # <Well> lists its <Image id="..."/>: not needed
+            element.clear()
+            continue
+        if tag == 'Image':
+            children = {_tag(child): child for child in element}
+            if 'URL' not in children:  # an <Image id="..."/> reference inside <Wells>
+                continue
+            well = well_id(int(children['Row'].text), int(children['Col'].text))
+            channel = int(children['ChannelID'].text)
+            timepoint = int(children['TimepointID'].text) if 'TimepointID' in children else 0
+            key = (well, int(children['FieldID'].text), int(children['PlaneID'].text), channel, timepoint)
+            url = (children['URL'].text or "").strip()
+            images[key] = os.path.join(images_dir, *re.split(r"[\\/]", url)) if url else None
+            if 'PositionZ' in children and children['PositionZ'].text:
+                z_positions[key] = _to_um(children['PositionZ'])
+            if 'MeasurementTimeOffset' in children and children['MeasurementTimeOffset'].text:
+                time_offsets[key] = _to_seconds(children['MeasurementTimeOffset'])
+        elif tag == 'Entry' and 'ChannelID' in element.attrib:  # newer versions: per channel, once, in <Maps>
+            children = {_tag(child): child for child in element}
+            channel = int(element.attrib['ChannelID'])
+            if 'FlatfieldProfile' in children and children['FlatfieldProfile'].text:
+                texts.setdefault(channel, children['FlatfieldProfile'].text)
+        else:
+            continue
+        info = channels.setdefault(channel, {})
+        for name in ('ChannelName', 'ImageResolutionX', 'ImageResolutionY'):
+            if name in children and name not in info and children[name].text:
+                info[name] = children[name].text.strip() if name == 'ChannelName' else _to_um(children[name])
+        if tag == 'Image':
+            element.clear()  # read: its children are no longer needed
+    return images, channels, z_positions, time_offsets, details, texts
+
+def _plate_size(field_ids, rows, columns):  # (rows, columns) of a plate: the index's, else a standard plate's
+    """
+    rows, columns: PlateRows and PlateColumns as the index gives them (None if it doesn't). They are used if they are
+    whole numbers holding every well imaged; else the smallest standard plate that does, else the wells' own extent.
+    """
+    last_row = max(well_position(well)[0] for well in field_ids)
+    last_column = max(well_position(well)[1] for well in field_ids)
+    rows, columns = _whole(rows), _whole(columns)
+    if rows and columns and rows >= last_row and columns >= last_column:
+        return rows, columns
+    return next(((r, c) for r, c in STANDARD_PLATES if r >= last_row and c >= last_column), (last_row, last_column))
+
+def _to_um(element):  # a length element -> µm, from its Unit (metres if it has none, as Harmony writes)
+    factors = {"m": 1e6, "mm": 1e3, "um": 1.0, "µm": 1.0, "nm": 1e-3}
+    return float(element.text) * factors.get(element.attrib.get("Unit", "m"), 1e6)
+
+def _to_seconds(element):  # a time element -> seconds, from its Unit (seconds if it has none or isn't known)
+    factors = {"s": 1.0, "ms": 1e-3, "min": 60.0, "h": 3600.0}
+    return float(element.text) * factors.get(element.attrib.get("Unit", "s"), 1.0)
+
+def _whole(value):  # a count (from the kw.txt or the index) as a whole number; None if it isn't one
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+def _cross_check(keywords, plate):  # warnings where the index and the kw.txt don't match
+    """
+    Compares the index's wells, fields per well, planes, timepoints, channels and files with the kw.txt's counts
+    (MEASWELLS, FIELDS, PLANES, TIMEPOINTS, CHANNEL, __NROFIMAGEFILES); then finds wells with fewer fields than the
+    others, and planes the index doesn't list (blank planes). keywords: the kw.txt as read. Whether the files are on
+    disk is only checked when they are read.
+    """
+    name, images, warnings = plate.name, plate.images, []
+    n_channels = len(keywords['CHANNEL']) if isinstance(keywords.get('CHANNEL'), list) else 1
+    most_fields = max(len(fields) for fields in plate.field_ids.values())
+    comparisons = [("wells", len(plate.wells), _whole(keywords.get('MEASWELLS'))),
+                   ("fields per well", most_fields, _whole(keywords.get('FIELDS'))),
+                   ("planes", len(plate.plane_ids), _whole(keywords.get('PLANES'))),
+                   ("timepoints", len(plate.time_ids), _whole(keywords.get('TIMEPOINTS'))),
+                   ("channels", len(plate.channel_ids), n_channels if 'CHANNEL' in keywords else None),
+                   ("image files", len(images), _whole(keywords.get('__NROFIMAGEFILES')))]
+    for label, in_index, in_kw in comparisons:
+        if in_kw is not None and in_index != in_kw:
+            warnings.append(f"Plate {name}: the index lists {in_index} {label} but the kw.txt says {in_kw}")
+    short = [well for well, fields in plate.field_ids.items() if len(fields) < most_fields]
+    if short:
+        warnings.append(f"Plate {name}: {len(short)} wells have fewer than {most_fields} fields ("
+                        + ", ".join(short[:5]) + ("..." if len(short) > 5 else "") + ")")
+    expected = (sum(len(fields) for fields in plate.field_ids.values()) * len(plate.plane_ids)
+                * len(plate.channel_ids) * len(plate.time_ids))
+    not_indexed = expected - len(images) + sum(path is None for path in images.values())
+    if not_indexed > 0:
+        warnings.append(f"Plate {name}: {not_indexed} planes are not listed in the index (or have no file name), so "
+                        f"they are blank")
+    return warnings
+
+def _flatfield_profiles(measurement, plate):  # -> (a copy of the Plate with its flatfield profiles, warnings)
+    name, profiles, warnings = plate.name, {}, []
+    try:
+        texts = _flatfield_texts(measurement, plate)
+    except ET.ParseError:
+        texts = {}
+        warnings.append(f"Plate {name}: its flatfield xml couldn't be read")
+    for ch, text in texts.items():
+        profile = _parse_flatfield_profile(text)
+        if profile is None:
+            warnings.append(f"Plate {name}: the flatfield profile of channel {ch} couldn't be read, so that channel "
+                            f"is not corrected")
+        else:
+            profiles[ch] = profile
+    if not profiles:
+        warnings.append(f"Plate {name}: no flatfield profiles found, so its images are not corrected")
+    return replace(plate, flatfield=profiles), warnings
+
+def _flatfield_texts(measurement, plate):  # {ChannelID: profile text}: flatfieldcorrection folder, else the index's
+    texts = {}
+    ff_dir = os.path.join(measurement, "flatfieldcorrection")
+    if os.path.isdir(ff_dir):
+        for name in sorted(os.listdir(ff_dir)):
+            if name.lower().endswith(".xml"):
+                texts.update(_extract_flatfield_profiles(os.path.join(ff_dir, name)))
+    return texts or dict(plate.flatfield_texts or {})
+
+def _extract_flatfield_profiles(xml_path):  # {ChannelID: text} of an xml's <Entry ChannelID><FlatfieldProfile>
+    # keyed by ChannelID: the entries are not always in ChannelID order
+    profiles = {}
+    for entry in ET.parse(xml_path).getroot().iter():
+        if _tag(entry) == 'Entry' and 'ChannelID' in entry.attrib:
+            for child in entry:
+                if _tag(child) == 'FlatfieldProfile' and child.text:
+                    profiles[int(entry.attrib['ChannelID'])] = child.text
+    return profiles
+
+def _parse_flatfield_profile(text):  # a flatfield profile's text -> dict; None if it can't be read
+    try:
+        profile, _ = _parse_profile_text(text)
+    except (ValueError, IndexError):
+        return None
+    return profile if isinstance(profile, dict) else None
+
+def _parse_profile_text(text, pos=0):  # Harmony's profile text from pos -> (value, position after it)
+    """
+    Harmony writes flatfield profiles as nested {Key: value, ...} mappings with unquoted keys and values, e.g.
+        {Background: {Character: NonFlat, Mean: 551.87, Profile: {Coefficients: [[1.26], [-0.02, -0.08]],
+         Dims: [1080, 1080], Origin: [539.5, 539.5], Scale: [0.00093, 0.00093], Type: Polynomial}, ...},
+         Channel: 3, ChannelName: 488 long, Foreground: {...}, Version: Acapella:2013}
+    {...} becomes a dict, [...] a list, a value a float where it reads as one, else a string. Raises ValueError for an
+    unexpected character, IndexError for text that ends early.
+    """
+    while text[pos].isspace():
+        pos += 1
+    if text[pos] in "{[":
+        closing = "}" if text[pos] == "{" else "]"
+        result = {} if closing == "}" else []
+        pos += 1
+        while True:
+            while text[pos].isspace():
+                pos += 1
+            if text[pos] == closing:
+                return result, pos + 1
+            if closing == "}":
+                colon = text.index(":", pos)
+                key = text[pos:colon].strip()
+                value, pos = _parse_profile_text(text, colon + 1)
+                result[key] = value
+            else:
+                value, pos = _parse_profile_text(text, pos)
+                result.append(value)
+            while text[pos].isspace():
+                pos += 1
+            if text[pos] == ",":
+                pos += 1
+            elif text[pos] != closing:
+                raise ValueError(f"unexpected character in flatfield profile at position {pos}")
+    end = pos
+    while end < len(text) and text[end] not in ",}]":
+        end += 1
+    value = text[pos:end].strip()
+    try:
+        return float(value), end
+    except ValueError:
+        return value, end
+
+
+########################################################################################################################
+###                                                                                                                  ###
+###   2. LAYOUT                                                                                                      ###
+###                                                                                                                  ###
+########################################################################################################################
+# A layout names an archive's plates and wells and says which wells are left out (excluded). It is made in the layout
+# window (group 5) and kept as a .csv file, which can also be edited by hand (e.g. in Excel, saved as CSV). Each plate
+# can be renamed (several plates may share a name); each well's name has NAME_PARTS parts, joined with _ (empty parts
+# left out), so that one part can be set for a column and another for a row. A well whose parts are all empty takes
+# its Harmony name, e.g. 'r01c01'. Channels are not part of a layout: they are always the archive's, by name, in
+# ChannelID order.
+# The file holds a block per plate, with a blank row between blocks:
+#   Plate,<plate name>,Measurement,<GUID>      the plate's name (edit it to rename the plate); its GUID matches the
+#                                              block to its measurement when the file is read
+#   ,1,2,3,...                                 the column numbers
+#   A,r01c01,r01c02,...                        a row per plate row (A, B, ...): each imaged well's name; an empty cell
+#   B,...                                      for a well not imaged, or excluded
+# Whatever a well's cell holds is its name (read back into parts at its underscores; anything past the last part's
+# underscore stays in the last part; its Harmony name gives no parts, as for a well never named), and an imaged well
+# with an empty cell is excluded (a row cut short, as Excel may save it, has empty cells at its end). A block whose
+# GUID isn't in the archive is skipped, an imaged well whose row or column is missing from its block keeps its Harmony
+# name, and a plate with no block keeps every well: each is a warning. A file with no plate of the archive is refused
+# (LayoutError). Characters that can't be in a file name (\ / : * ? " < > |) become _ (clean_name), in the window and
+# when a file is read.
+#
+# FLOW (separate helpers, not one chain; "=>" is what each returns)
+#   default_layout(plates)              => Layout: Harmony's plate names, every well, Harmony's well names
+#   well_name(layout, GUID, well)       => the well's name: its parts joined with _, else its Harmony name
+#   clean_name(text)                    => text with characters files can't have replaced
+#   write_layout(path, layout, plates)  => the layout .csv
+#     |- row_label                         1 -> 'A', 27 -> 'AA'
+#   read_layout(path, plates)           => Layout, warnings (LayoutError: unreadable, or no plate of the archive)
+#     |- _row_number                       'A' -> 1, 'AA' -> 27 (None if not a row label)
+#     |- split_name                        a name -> its NAME_PARTS parts
+#                                          called by the layout window (group 5) and the panel (Load layout, and at
+#                                          each Compile! / Run!)
+
+NAME_PARTS = 4  # parts of a well's name, joined with _
+LAYOUT_FILTER = "Layout (*.csv)"
+UNSAFE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')  # characters a file name can't hold (on Windows)
+
+class LayoutError(Exception):  # a layout file that can't be used with the archive; the message is for the user
+    pass
+
+@dataclass
+class Layout:  # names and exclusions of an archive's wells
+    plate_names: dict    # GUID -> plate name (Harmony's PLATENAME unless renamed)
+    parts: dict          # (GUID, well) -> its NAME_PARTS name parts (all '': the well's Harmony name)
+    excluded: set        # (GUID, well) of the wells left out
+
+    def copy(self):  # an independent copy (the window edits its own)
+        return Layout(dict(self.plate_names), {key: list(parts) for key, parts in self.parts.items()},
+                      set(self.excluded))
+
+def default_layout(plates):  # [Plate] -> Layout: Harmony's names, every well
+    return Layout({plate.guid: plate.name for plate in plates},
+                  {(plate.guid, well): [""] * NAME_PARTS for plate in plates for well in plate.wells}, set())
+
+def well_name(layout, guid, well):  # a well's name: its parts joined with _ (empty ones left out), else Harmony's
+    return "_".join(part for part in layout.parts.get((guid, well), ()) if part) or well
+
+def clean_name(text):  # text with characters a file name can't hold replaced by _, and outer spaces removed
+    return UNSAFE.sub("_", text).strip()
+
+def split_name(name):  # a name -> its NAME_PARTS parts, split at its underscores (the rest kept in the last part)
+    parts = clean_name(name).split("_", NAME_PARTS - 1)
+    return parts + [""] * (NAME_PARTS - len(parts))
+
+def row_label(row):  # 1 -> 'A', 26 -> 'Z', 27 -> 'AA' (rows of a 1536-well plate go past Z)
+    label = ""
+    while row > 0:
+        row, letter = divmod(row - 1, 26)
+        label = chr(ord("A") + letter) + label
+    return label
+
+def _row_number(label):  # 'A' -> 1, 'AA' -> 27; None if label isn't letters
+    label = label.strip().upper()
+    if not label.isalpha() or not label.isascii():
+        return None
+    number = 0
+    for letter in label:
+        number = number * 26 + ord(letter) - ord("A") + 1
+    return number
+
+def write_layout(path, layout, plates):  # writes the layout as a .csv: a block per plate (see this group's description)
+    with open(path, "w", newline="", encoding="utf-8-sig") as file:  # utf-8-sig: Excel reads µ, accents, ... right
+        writer = csv.writer(file)
+        for i, plate in enumerate(plates):
+            if i:
+                writer.writerow([])
+            writer.writerow(["Plate", layout.plate_names.get(plate.guid, plate.name), "Measurement", plate.guid])
+            writer.writerow([""] + [str(column) for column in range(1, plate.columns + 1)])
+            for row in range(1, plate.rows + 1):
+                cells = []
+                for column in range(1, plate.columns + 1):
+                    well = well_id(row, column)
+                    imaged = well in plate.field_ids and (plate.guid, well) not in layout.excluded
+                    cells.append(well_name(layout, plate.guid, well) if imaged else "")
+                writer.writerow([row_label(row)] + cells)
+
+def read_layout(path, plates):  # layout .csv -> (Layout, warnings); LayoutError if it can't be used
+    """
+    Starts from default_layout, and takes each block whose GUID is a plate of the archive: its plate name (empty:
+    Harmony's), and each imaged well's cell (text: its name, split into parts; empty, or past the end of its row:
+    excluded). Text in a well not imaged is ignored. Returns warnings for blocks of other measurements, imaged wells
+    whose row or column the block hasn't, text in wells not imaged, and plates with no block. Raises LayoutError for a
+    file that can't be read, has no 'Plate' rows, or has no plate of the archive.
+    """
+    by_guid = {plate.guid: plate for plate in plates}
+    layout, warnings = default_layout(plates), []
+    try:
+        with open(path, newline="", encoding="utf-8-sig") as file:  # utf-8-sig: drops the mark Excel adds
+            rows = [[cell.strip() for cell in row] for row in csv.reader(file)]
+    except (OSError, UnicodeDecodeError, csv.Error) as error:
+        raise LayoutError(f"'{os.path.basename(path)}' couldn't be read: {error}")
+    starts = [i for i, row in enumerate(rows) if row and row[0].lower() == "plate"]
+    if not starts:
+        raise LayoutError(f"'{os.path.basename(path)}' isn't a layout: it has no 'Plate' rows")
+    found = set()
+    for n, start in enumerate(starts):
+        title = rows[start] + [""] * 4
+        guid, plate = title[3], by_guid.get(title[3])
+        if plate is None:
+            warnings.append(f"layout: plate '{title[1]}' ({guid or 'no GUID'}) isn't in this archive, so it is skipped")
+            continue
+        found.add(guid)
+        layout.plate_names[guid] = title[1] or plate.name
+        block = rows[start + 1:starts[n + 1] if n + 1 < len(starts) else len(rows)]
+        header = next((row for row in block if any(row)), [])
+        columns = {j: int(cell) for j, cell in enumerate(header) if j and cell.isdigit()}
+        seen, stray = set(), 0
+        for row in block:
+            number = _row_number(row[0]) if row else None
+            if number is None:
+                continue
+            for j, column in columns.items():
+                text = row[j] if j < len(row) else ""
+                well = well_id(number, column)
+                if well not in plate.field_ids:
+                    stray += bool(text)
+                    continue
+                seen.add(well)
+                if not text:
+                    layout.excluded.add((guid, well))
+                elif clean_name(text) != well:  # (its Harmony name, as written for a well with no parts set: no parts)
+                    layout.parts[(guid, well)] = split_name(text)
+        if stray:
+            warnings.append(f"layout: plate {layout.plate_names[guid]} has text in {stray} wells that weren't imaged, "
+                            f"so it is ignored")
+        missing = len(set(plate.wells) - seen)
+        if missing:
+            warnings.append(f"layout: plate {layout.plate_names[guid]} has no row or column for {missing} imaged "
+                            f"wells, so they keep their Harmony names")
+    if not found:
+        raise LayoutError(f"'{os.path.basename(path)}' has no plate of this archive (no GUID matches)")
+    for plate in plates:
+        if plate.guid not in found:
+            warnings.append(f"layout: plate {plate.name} ({plate.guid}) has no block, so every well is used with its "
+                            f"Harmony name")
+    return layout, warnings
+
+
+########################################################################################################################
+###                                                                                                                  ###
+###   3. FIELDS                                                                                                      ###
+###                                                                                                                  ###
+########################################################################################################################
+# A field (one imaged position of a well) is one image for Immersa: its planes, as [timepoint][channel][plane] file
+# paths, make a (channel, z, y, x) stack for each timepoint, with the channels in ChannelID order. A plane the index
+# doesn't list is None, and read as a blank plane. Each field of a well not excluded is named as its file is when
+# compiled:
+#   <well name>_<plate name>_<n>.tiff
+# where n is 1, 2, ... over the fields of all the wells with that well name and plate name, in plate (GUID) order,
+# then well order (r01c01, r01c02, ...). The Batch analyse sample is the name without _<n> (see
+# immersa_pipeline_tools.py), so each well (or each group of wells named the same) is a sample, and each of its fields
+# an image of it. With split_timepoints, a field of a plate with more than one timepoint becomes one entry per
+# timepoint, named <well name>_<plate name>_t<k>_<n>.tiff (k = 1, 2, ... in timepoint order), so each timepoint is a
+# sample of its own.
+#
+# FLOW (in call order; called by the panel at Compile! / Run!)
+#   catalogue(plates, layout, flatfield, split_timepoints)
+#     for each plate, each well not excluded, each of its fields, (split_timepoints) each timepoint:
+#       planes and time offsets looked up by (well, field, plane, channel, timepoint) => Field
+#   => [Field], in plate, well, field and timepoint order
+# FLOW (separate helpers; "=>" is what each returns)
+#   images_in(plate, well, split_timepoints)        => the number of images a well gives
+#   layout_summary(plates, layout, split_timepoints) => [(plate name, well name, wells, images)], in catalogue order
+#                                                      called by the summary window (group 5)
+#   layout_totals(plates, layout, split_timepoints)  => plates, wells and images used; wells excluded
+#                                                      called by the layout window and the summary window (group 5)
+
+@dataclass
+class Field:  # one field of one well, as one image: what is needed to read or write it
+    name: str             # its file name, e.g. 'r01c01_Plate 1_3.tiff' (see this group's description)
+    planes: list          # plane file paths as [timepoint][channel][plane]; None where the index lists none
+    offsets: list         # seconds since the measurement started, as planes; None where unknown
+    channel_names: list   # in ChannelID order
+    voxel_size: list      # [x, y, z] in µm; None where unknown
+    profiles: list        # flatfield profile of each channel, in ChannelID order (None: not corrected); empty with
+                          # flatfield off
+    images_dir: str = ""  # its plate's images folder: where a plane not found at its URL's path is looked for
+
+def catalogue(plates, layout=None, flatfield=False, split_timepoints=False):  # wells used -> [Field] of their fields
+    """
+    layout: the names and wells left out (None: default_layout). flatfield: give each Field its channels' profiles (a
+    channel with none is not corrected). split_timepoints: one Field per timepoint where a plate has more than one, for
+    Batch analyse; else one Field per field with every timepoint.
+    """
+    layout = layout or default_layout(plates)
+    fields, counts = [], {}  # counts: (plate name, well name) -> fields named so far
+    for plate in plates:
+        profiles = [plate.flatfield.get(ch) for ch in plate.channel_ids] if flatfield else []
+        split = split_timepoints and len(plate.time_ids) > 1
+        plate_name = clean_name(layout.plate_names.get(plate.guid, plate.name)) or plate.guid
+        for well in plate.wells:
+            if (plate.guid, well) in layout.excluded:
+                continue
+            name = well_name(layout, plate.guid, well)
+            for field_id in plate.field_ids[well]:
+                n = counts[(plate_name, name)] = counts.get((plate_name, name), 0) + 1
+                timepoints = [[t] for t in plate.time_ids] if split else [plate.time_ids]
+                for k, times in enumerate(timepoints, 1):
+                    planes = [[[plate.images.get((well, field_id, plane, ch, t)) for plane in plate.plane_ids]
+                               for ch in plate.channel_ids] for t in times]
+                    offsets = [[[plate.time_offsets.get((well, field_id, plane, ch, t)) for plane in plate.plane_ids]
+                                for ch in plate.channel_ids] for t in times]
+                    time_part = f"_t{k}" if split else ""
+                    fields.append(Field(f"{name}_{plate_name}{time_part}_{n}.tiff", planes, offsets,
+                                        list(plate.channel_names), plate.voxel_size, profiles, plate.images_dir))
+    return fields
+
+def images_in(plate, well, split_timepoints=False):  # the number of images (files, or Batch analyse images) of a well
+    times = len(plate.time_ids) if split_timepoints and len(plate.time_ids) > 1 else 1
+    return len(plate.field_ids.get(well, ())) * times
+
+def layout_summary(plates, layout, split_timepoints=False):  # [(plate name, well name, wells, images)] used
+    """
+    One entry per plate name and well name, in catalogue order: wells of plates sharing a name, or sharing a well name
+    within them, are counted together, as their fields are named (and analysed) together.
+    """
+    rows = {}
+    for plate in plates:
+        plate_name = clean_name(layout.plate_names.get(plate.guid, plate.name)) or plate.guid
+        for well in plate.wells:
+            if (plate.guid, well) not in layout.excluded:
+                entry = rows.setdefault((plate_name, well_name(layout, plate.guid, well)), [0, 0])
+                entry[0] += 1
+                entry[1] += images_in(plate, well, split_timepoints)
+    return [(plate_name, name, wells, images) for (plate_name, name), (wells, images) in rows.items()]
+
+def layout_totals(plates, layout, split_timepoints=False):  # (plates, wells, images) used, and wells excluded
+    used = [(plate, well) for plate in plates for well in plate.wells if (plate.guid, well) not in layout.excluded]
+    images = sum(images_in(plate, well, split_timepoints) for plate, well in used)
+    return len({plate.guid for plate, _ in used}), len(used), images, sum(len(p.wells) for p in plates) - len(used)
+
+
+########################################################################################################################
+###                                                                                                                  ###
+###   4. READING FIELDS                                                                                              ###
+###                                                                                                                  ###
+########################################################################################################################
+# Reads a field's planes into one array, (timepoint, channel, z, y, x), with flatfield correction if the field has
+# profiles. The array is made once the first plane is read, with its size and type. Each plane is read from where its
+# URL says; one that isn't there is looked for by its file name anywhere in its plate's images folder (an archive
+# whose URLs leave out the well folders its planes are in): PlaneFinder lists that folder the first time a plane isn't
+# found (once per run and plate, so an archive whose URLs are right is never listed). A plane the index doesn't list,
+# or not found either way, is left blank (0) and reported, for the run window to log. A field none of whose planes can
+# be found raises FileNotFoundError. Planes are read with tifffile, which, like numpy, lets other threads run while it
+# works, so several fields can be read at once, each on its own thread.
+# Flatfield correction is Harmony's: corrected = (raw - Mean * B) / F + Mean, where B and F are the background and
+# foreground polynomial maps (each about 1) and Mean the background mean in counts; with a background profile only, it
+# is raw - Mean * (B - 1), which has been checked against Harmony's own corrected images (the division by F has not).
+# The result is rounded and clipped to 0-65535 (uint16). The maps depend only on the profile and the image size, so
+# FlatfieldMaps works each out once and shares it between threads.
+#
+# FLOW (in call order; called by the panel's worker threads)
+#   read_field(field, maps, finder)
+#     for each timepoint, channel and plane:
+#       tifffile.imread(plane file)                    => plane (not listed: noted, left blank)
+#       only if it isn't there: finder.find(images folder, file name) => its path elsewhere in the folder (none:
+#                                                         noted, left blank)
+#       only if the channel has a profile:
+#         maps.get(profile, plane size)                => (Mean, B map, F map), worked out the first time
+#           |- flatfield_maps                             Mean and the two maps
+#                |- _polynomial_map                       one polynomial profile over the image
+#         flatfield_correction(plane, maps)            => corrected plane
+#   => (timepoint, channel, z, y, x) array, the planes not found
+
+class FlatfieldMaps:  # each flatfield profile's maps, worked out once for each image size; shared by threads
+    def __init__(self):  # no maps yet
+        self._maps = {}  # (id of the profile, image shape) -> (Mean, B map, F map)
+        self._lock = threading.Lock()  # held while the maps are looked up or added
+
+    def get(self, profile, shape):  # (Mean, B map or None, F map or None) of a profile over images of this shape
+        # the profiles are kept by their Plate for the whole run, so id() isn't reused while this is in use
+        key = (id(profile), tuple(shape))
+        with self._lock:
+            if key not in self._maps:
+                self._maps[key] = flatfield_maps(profile, shape)
+            return self._maps[key]
+
+class PlaneFinder:  # finds a plane's file by name in its images folder; each folder listed once, shared by threads
+    def __init__(self):  # no folder listed yet
+        self._listings = {}  # images folder -> {file name: path} of every TIFF under it
+        self._lock = threading.Lock()  # held while a folder is listed, so it is listed once
+
+    def find(self, images_dir, name):  # the path of the TIFF called name under images_dir; None if there is none
+        with self._lock:
+            if images_dir not in self._listings:
+                listing = {}
+                for folder, _, files in os.walk(images_dir):  # one listing per well folder
+                    for file in files:
+                        if file.lower().endswith((".tif", ".tiff")):
+                            listing.setdefault(file, os.path.join(folder, file))
+                self._listings[images_dir] = listing
+            return self._listings[images_dir].get(name)
+
+def read_field(field, maps, finder=None):  # Field -> ((timepoint, channel, z, y, x) array, planes not found)
+    """
+    maps: a FlatfieldMaps, used if the field has profiles. finder: a PlaneFinder, to look for planes not where their
+    URLs say (None: not looked for). Returns the array (the first plane's type, uint16 for Harmony's planes) and a
+    message for each plane not found: 'timepoint t, channel <name>, plane z is not listed in the index' (counted from
+    1), or the path of a file not on disk. Raises FileNotFoundError if no plane is found.
+    """
+    stack, missing = None, []
+    for t, channels in enumerate(field.planes):
+        for c, paths in enumerate(channels):
+            for z, path in enumerate(paths):
+                if path is None:
+                    missing.append(f"timepoint {t + 1}, channel {field.channel_names[c]}, plane {z + 1} is not listed "
+                                   f"in the index")
+                    continue
+                try:
+                    plane = tifffile.imread(path)
+                except FileNotFoundError:
+                    elsewhere = finder.find(field.images_dir, os.path.basename(path)) if finder else None
+                    if elsewhere is None or elsewhere == path:
+                        missing.append(path)
+                        continue
+                    plane = tifffile.imread(elsewhere)
+                if stack is None:
+                    stack = np.zeros((len(field.planes), len(channels), len(paths)) + plane.shape, plane.dtype)
+                if field.profiles and field.profiles[c]:
+                    plane = flatfield_correction(plane, maps.get(field.profiles[c], plane.shape))
+                stack[t, c, z] = plane
+    if stack is None:
+        raise FileNotFoundError("none of this field's planes could be found")
+    return stack, missing
+
+def flatfield_maps(profile, shape):  # a channel's profile -> (background Mean, B map or None, F map or None)
+    background = profile.get('Background') if isinstance(profile.get('Background'), dict) else {}
+    foreground = profile.get('Foreground') if isinstance(profile.get('Foreground'), dict) else {}
+    try:
+        mean = float(background.get('Mean', 0.0))
+    except (TypeError, ValueError):
+        mean = 0.0
+    return mean, _polynomial_map(background.get('Profile'), shape), _polynomial_map(foreground.get('Profile'), shape)
+
+def _polynomial_map(profile, shape):  # one polynomial profile over a (y, x) image -> float64 map; None if not one
+    """
+    None for anything but Type: Polynomial (e.g. Type: Identity). The coefficients are triangular: row k holds the
+    degree k terms, and coefficient [k][j] multiplies x^(k - j) * y^j, where x and y are the pixel coordinates less
+    Origin, times Scale (so they run from about -0.5 to 0.5 across the image). The profile is defined on a Dims[0] x
+    Dims[1] grid; the pixel coordinates are rescaled to it, for an image binned differently.
+    """
+    if not isinstance(profile, dict) or profile.get('Type') != 'Polynomial':
+        return None
+    height, width = shape
+    dims = [float(d) for d in profile.get('Dims', [width, height])]
+    origin = [float(o) for o in profile.get('Origin', [(dims[0] - 1) / 2, (dims[1] - 1) / 2])]
+    scale = [float(s) for s in profile.get('Scale', [1 / dims[0], 1 / dims[1]])]
+    x_scaled = ((np.arange(width) + 0.5) * dims[0] / width - 0.5 - origin[0]) * scale[0]
+    y_scaled = ((np.arange(height) + 0.5) * dims[1] / height - 0.5 - origin[1]) * scale[1]
+    f_map = np.zeros((height, width), dtype=np.float64)
+    for k, row in enumerate(profile['Coefficients']):
+        for j, coefficient in enumerate(row):
+            f_map += float(coefficient) * np.outer(y_scaled ** j, x_scaled ** (k - j))
+    return f_map
+
+def flatfield_correction(image, maps):  # 2D plane -> flatfield corrected plane (uint16); maps from flatfield_maps
+    mean, b_map, f_map = maps
+    background = mean * (b_map if b_map is not None else 1.0)
+    foreground = f_map if f_map is not None else 1.0
+    corrected = (image.astype(np.float64) - background) / foreground + mean
+    return np.clip(np.rint(corrected), 0, 65535).astype(np.uint16)
+
+
+########################################################################################################################
+###                                                                                                                  ###
+###   5. LAYOUT WINDOW                                                                                               ###
+###                                                                                                                  ###
+########################################################################################################################
+# The window that makes a layout (group 2), laid out like the pipeline window: two columns.
+#   Plates (left): a header per plate, as the pipeline window's functions, selected one at a time; a repeated name gets
+#     its measurement's start (date and time, to the minute) added, and a plate whose wells are all excluded is named
+#     in red. Under them, Plate name renames the selected plate
+#     (empty: Harmony's name). Several plates may share a name: their wells' fields are then named, and analysed,
+#     together.
+#   The selected plate (right): its wells as a grid of circles (PlateGrid), its size from the archive's index, rows
+#     A, B, ... and columns 1, 2, ..., with a box above each column, beside each row and in the corner. Clicking a
+#     well selects it; Ctrl- or Shift-click adds it to (or takes it from) the selection; dragging selects a rectangle
+#     of wells; a column or row box selects the column or row (dragging across boxes selects several), and the corner
+#     box every well. Only imaged wells can be selected: the others are drawn as outlines. Selected wells are filled in
+#     napari's theme colour for the current layer, excluded wells in red. Hovering over a well shows its name.
+#     Under the grid, Well name has NAME_PARTS boxes: each shows the part the selected wells share ('various' if they
+#     differ); typing in a box and pressing Enter (or leaving it) sets that part for every selected well, and leaves
+#     the other parts as they are. So one part can be set for a column, then another for a row. Exclude leaves the
+#     selected wells out (Include, when all of them are already out, puts them back); with no well selected, it is
+#     Exclude all (or Include all) and does the same for every imaged well of the plate. The counts say how many plates,
+#     wells and images are used (images: files for Harmony compile; for Batch analyse, each timepoint counts).
+#   Load and Save (bottom right, then Close) read and write a layout file. Either makes the file the panel's layout
+#     (on_layout), as the pipeline window's Load and Save make a pipeline Batch analyse's; the panel then shows the
+#     summary window (SummaryWindow): each plate name and well name with its wells and images. Changes not saved stay
+#     in the window, but aren't used.
+# Closing the window only hides it: the panel shows it again as it was (until another archive is chosen).
+#
+# FLOW (in call order)
+#   panel's Create layout click -> LayoutWindow(plates, layout, split_timepoints, on_layout, folder) (first click)
+#                                    |- _header                         a header per plate
+#                                    |- PlateGrid                       the selected plate's wells
+#   plate header click          -> _select_plate(plate)              => grid shows it, selection cleared; _refresh
+#   Plate name left / Enter     -> _rename_plate()                    => the plate's name (clean_name); _refresh
+#   grid clicked / dragged      -> PlateGrid mouse events            => its selection; selection_changed -> _refresh
+#                                    |- _hit                            what is under the mouse: well, row, column, all
+#                                    |- _select_to                      the selection from where the drag began
+#   Well name box left / Enter  -> _set_part(i)                       => part i of each selected well; _refresh
+#   Exclude / Include click     -> _exclude()                         => the selected wells (none: the plate's) left
+#                                                                        out or put back
+#   Close click                 -> close()                            => the window hidden, as it is
+#   any change                  -> _refresh()                         => headers, grid, name boxes, Exclude, counts
+#                                    |- layout_totals                   plates, wells and images used
+#   Save click                  -> _save()
+#     1. write_layout(path, layout, plates)                          => layout .csv
+#     2. on_layout(path, copy of the layout)                          => the panel's layout; the panel shows
+#                                                                        SummaryWindow(title, plates, layout, ...)
+#   Load click                  -> _load()
+#     1. read_layout(path, plates)                                   => layout, warnings (LayoutError: message)
+#     2. set_layout(layout, path)                                     => the window shows it
+#     3. on_layout(path, copy of the layout)
+
+FLAG_COLOUR = "#e5534b"  # red for excluded wells, as for a pipeline step that can't run: readable on dark and light
+WELL_COLOUR = "#8f8f8f"  # an imaged well, neither selected nor excluded
+EMPTY_COLOUR = "#6a6a6a"  # the outline of a well that wasn't imaged
+_folders = {}  # 'archive' / 'layout' -> the folder last used for it, where the next file dialog opens
+
+def _start_folder(kind, fallback=None):  # a dialog's folder: last used for this kind, else fallback, any, home
+    return _folders.get(kind) or fallback or next(iter(_folders.values()), None) or os.path.expanduser("~")
+
+def _plural(n, word):  # 1, 'well' -> '1 well'; 3, 'well' -> '3 wells'
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+def _highlight_colour():  # napari theme's 'current' colour (that of the current layer): selected headers and wells
+    try:
+        from napari.settings import get_settings
+        from napari.utils.theme import get_theme
+        try:
+            theme = get_theme(get_settings().appearance.theme)
+        except Exception:  # e.g. the 'system' theme where Qt can't tell dark from light
+            theme = get_theme("dark")
+        return theme.current.as_hex()
+    except Exception:  # a napari without these: its dark theme's colour
+        return "#4560c4"
+
+def _header_style(highlight, flagged=False):  # a header's style: bold, highlighted while checked; red text if flagged
+    colour = f" color: {FLAG_COLOUR};" if flagged else ""
+    return (f"QPushButton {{text-align: left; font-weight: bold; padding: 5px;{colour}}} "
+            f"QPushButton:checked {{background-color: {highlight};}}")
+
+def _header(text, highlight):  # a header button as the pipeline window's: bold, checked (highlighted) while selected
+    button = QPushButton(text)
+    button.setCheckable(True)
+    button.setStyleSheet(_header_style(highlight))
+    return button
+
+def _bold(text):  # a bold label: a column's title
+    label = QLabel(text)
+    label.setStyleSheet("font-weight: bold;")
+    return label
+
+class PlateGrid(QWidget):  # a plate's wells as a grid of circles, with row, column and corner boxes, to select wells
+    selection_changed = Signal()  # sent whenever the selection changes
+
+    def __init__(self, highlight, parent=None):  # highlight: the colour of selected wells
+        super().__init__(parent)
+        self.plate, self.layout = None, None  # the plate shown, and the layout giving its names and exclusions
+        self.selection = set()  # the selected wells ('r01c01', ...): imaged ones only
+        self._highlight = QColor(highlight)
+        self._drag = None  # while the mouse is held: (kind, where it began, the selection before)
+        # a click takes the focus, so a name still being typed in a Well name box is taken in before the selection
+        # changes (its box sends editingFinished as it loses the focus)
+        self.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.setMinimumSize(260, 180)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+    def set_plate(self, plate, layout):  # shows a plate, with nothing selected
+        self.plate, self.layout = plate, layout
+        self.selection = set()
+        self.update()
+        self.selection_changed.emit()
+
+    def _geometry(self):  # (x0, y0, cell): where the wells start (right of the row boxes, under the column boxes), cell
+        metrics = self.fontMetrics()
+        x0 = metrics.horizontalAdvance("AF") + 10
+        y0 = metrics.height() + 8
+        cell = min((self.width() - x0 - 2) / self.plate.columns, (self.height() - y0 - 2) / self.plate.rows)
+        return x0, y0, max(cell, 4.0)
+
+    def _cell(self, point, clamp=False):  # (row, column) under a point, counted from 1; clamp: the nearest one
+        x0, y0, cell = self._geometry()
+        row, column = math.floor((point.y() - y0) / cell) + 1, math.floor((point.x() - x0) / cell) + 1
+        if clamp:
+            row, column = min(max(row, 1), self.plate.rows), min(max(column, 1), self.plate.columns)
+        return row, column
+
+    def _hit(self, point):  # what is under a point: ('all', None), ('row', r), ('column', c), ('well', (r, c)) or None
+        x0, y0, _ = self._geometry()
+        row, column = self._cell(point)
+        rows_ok, columns_ok = 1 <= row <= self.plate.rows, 1 <= column <= self.plate.columns
+        if point.x() < x0 and point.y() < y0:
+            return ("all", None)
+        if point.y() < y0 and columns_ok:
+            return ("column", column)
+        if point.x() < x0 and rows_ok:
+            return ("row", row)
+        if rows_ok and columns_ok:
+            return ("well", (row, column))
+        return None
+
+    def _imaged(self, rows, columns):  # the imaged wells in these rows and columns
+        return {well_id(r, c) for r in rows for c in columns if well_id(r, c) in self.plate.field_ids}
+
+    def mousePressEvent(self, event):  # a click: starts a selection from the well, box or corner under the mouse
+        if self.plate is None or event.button() != Qt.MouseButton.LeftButton:
+            return
+        adding = bool(event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier))
+        hit = self._hit(_point(event))
+        if hit is None:  # between wells or past the plate: a plain click clears the selection
+            if not adding:
+                self.selection = set()
+                self.update()
+                self.selection_changed.emit()
+            return
+        self._drag = (hit[0], hit[1], set(self.selection) if adding else set())
+        self._select_to(hit[1])
+
+    def mouseMoveEvent(self, event):  # dragging: the selection runs from where the drag began to the mouse
+        if self._drag is None:
+            return
+        kind = self._drag[0]
+        row, column = self._cell(_point(event), clamp=True)
+        self._select_to({"row": row, "column": column, "well": (row, column)}.get(kind))
+
+    def mouseReleaseEvent(self, event):  # the drag ends
+        self._drag = None
+
+    def _select_to(self, end):  # selection: the drag's start to end (rows, columns or wells), added to the one before
+        """
+        A Ctrl / Shift-click (no drag) on wells that are all selected already takes them out of the selection.
+        """
+        kind, start, before = self._drag
+        rows, columns = range(1, self.plate.rows + 1), range(1, self.plate.columns + 1)
+        if kind == "row":
+            rows = range(min(start, end), max(start, end) + 1)
+        elif kind == "column":
+            columns = range(min(start, end), max(start, end) + 1)
+        elif kind == "well":
+            rows = range(min(start[0], end[0]), max(start[0], end[0]) + 1)
+            columns = range(min(start[1], end[1]), max(start[1], end[1]) + 1)
+        chosen = self._imaged(rows, columns)
+        if before and start == end and chosen and chosen <= before:
+            self.selection = before - chosen
+        else:
+            self.selection = before | chosen
+        self.update()
+        self.selection_changed.emit()
+
+    def paintEvent(self, event):  # draws the boxes and the wells
+        if self.plate is None:
+            return
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        x0, y0, cell = self._geometry()
+        palette = self.palette()
+        box, text = palette.color(QPalette.ColorRole.Button), palette.color(QPalette.ColorRole.ButtonText)
+        font = painter.font()
+        font.setPixelSize(int(max(7, min(13, cell * 0.5))))
+        painter.setFont(font)
+        outline = QPen(QColor(EMPTY_COLOUR), 1)  # outlined: a theme's button colour can be its background colour
+        painter.setBrush(box)
+        painter.setPen(outline)
+        painter.drawRect(QRectF(1.5, 1.5, x0 - 4, y0 - 4))  # the corner box: every well
+        for column in range(1, self.plate.columns + 1):
+            rect = QRectF(x0 + (column - 1) * cell + 1.5, 1.5, cell - 3, y0 - 4)
+            painter.setPen(outline)
+            painter.drawRect(rect)
+            painter.setPen(text)
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, str(column))
+        for row in range(1, self.plate.rows + 1):
+            rect = QRectF(1.5, y0 + (row - 1) * cell + 1.5, x0 - 4, cell - 3)
+            painter.setPen(outline)
+            painter.drawRect(rect)
+            painter.setPen(text)
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, row_label(row))
+        radius = cell * 0.38
+        for row in range(1, self.plate.rows + 1):
+            for column in range(1, self.plate.columns + 1):
+                well = well_id(row, column)
+                centre = QPointF(x0 + (column - 0.5) * cell, y0 + (row - 0.5) * cell)
+                if well not in self.plate.field_ids:
+                    painter.setPen(QPen(QColor(EMPTY_COLOUR), 1))
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    painter.drawEllipse(centre, radius, radius)
+                    continue
+                excluded = (self.plate.guid, well) in self.layout.excluded
+                selected = well in self.selection
+                fill = QColor(FLAG_COLOUR) if excluded else self._highlight if selected else QColor(WELL_COLOUR)
+                # an excluded well that is selected keeps its red, with a ring in the selection colour
+                ring = QPen(self._highlight, max(2.0, cell * 0.08)) if excluded and selected else Qt.PenStyle.NoPen
+                painter.setPen(ring)
+                painter.setBrush(fill)
+                painter.drawEllipse(centre, radius, radius)
+        painter.end()
+
+    def event(self, event):  # hovering over a well: a tip with its name and fields
+        if event.type() == QEvent.Type.ToolTip and self.plate is not None:
+            hit = self._hit(QPointF(event.pos()))
+            if hit and hit[0] == "well":
+                row, column = hit[1]
+                well = well_id(row, column)
+                if well in self.plate.field_ids:
+                    out = ", excluded" if (self.plate.guid, well) in self.layout.excluded else ""
+                    tip = (f"{row_label(row)}{column} ({well}): {well_name(self.layout, self.plate.guid, well)}, "
+                           f"{_plural(len(self.plate.field_ids[well]), 'field')}{out}")
+                else:
+                    tip = f"{row_label(row)}{column} ({well}): not imaged"
+                QToolTip.showText(event.globalPos(), tip, self)
+            else:
+                QToolTip.hideText()
+            return True
+        return super().event(event)
+
+def _point(event):  # a mouse event's position (QPointF), in Qt 6 and Qt 5
+    return event.position() if hasattr(event, "position") else QPointF(event.pos())
+
+class LayoutWindow(QWidget):  # the layout window: plates (left), the selected plate's wells and names (right)
+    def __init__(self, plates, layout, split_timepoints, on_layout, folder,  # on_layout(path, layout)
+                 parent=None):  # folder: where Load and Save open until a layout file is used
+        """
+        layout: the Layout to start from (the window edits its own copy). split_timepoints: count each timepoint as an
+        image (Batch analyse), not each field (Harmony compile).
+        """
+        super().__init__(parent, Qt.WindowType.Window)  # its own window; parented so it takes napari's theme
+        self.setWindowTitle("Layout")
+        self.plates = plates  # the archive's plates, as read when the window was made
+        self._layout, self._split = layout.copy(), split_timepoints
+        self._on_layout, self._folder = on_layout, folder
+        self._highlight = _highlight_colour()
+        self._plate = plates[0]  # the plate shown
+
+        # left: the plates, and the selected plate's name
+        self._plate_headers = []  # (header button, Plate)
+        plate_list = QWidget()
+        plate_layout = QVBoxLayout(plate_list)
+        plate_layout.setContentsMargins(0, 0, 0, 0)
+        for plate in plates:
+            header = _header(plate.name, self._highlight)
+            header.clicked.connect(partial(self._select_plate, plate))
+            plate_layout.addWidget(header)
+            self._plate_headers.append((header, plate))
+        plate_layout.addStretch()
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(plate_list)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._plate_name = QLineEdit()
+        self._plate_name.setToolTip("the selected plate's name, in its images' names (empty: Harmony's). Plates can "
+                                    "share a name: their wells' images are then named together")
+        self._plate_name.editingFinished.connect(self._rename_plate)
+        left = QWidget()
+        left_layout = QVBoxLayout(left)
+        left_layout.addWidget(_bold("Plates"))
+        left_layout.addWidget(scroll, 1)
+        left_layout.addWidget(QLabel("Plate name:"))
+        left_layout.addWidget(self._plate_name)
+
+        # right: the plate's wells, the well name parts, Exclude, the counts, Load and Save
+        self._title = _bold("")
+        self._grid = PlateGrid(self._highlight)
+        self._grid.selection_changed.connect(self._refresh)
+        self._parts = []
+        parts_row = QHBoxLayout()
+        parts_row.addWidget(QLabel("Well name:"))
+        for i in range(NAME_PARTS):
+            if i:
+                parts_row.addWidget(QLabel("_"))
+            box = QLineEdit()
+            box.setToolTip(f"part {i + 1} of the selected wells' names: Enter sets it for every selected well. The "
+                           f"parts that aren't empty are joined with _ (all empty: the well's Harmony name)")
+            box.editingFinished.connect(partial(self._set_part, i))
+            parts_row.addWidget(box, 1)
+            self._parts.append(box)
+        self._exclude_button = QPushButton("Exclude all")
+        self._exclude_button.setToolTip("leave the selected wells out (red), or with none selected every well of the "
+                                        "plate; Include puts them back")
+        self._exclude_button.clicked.connect(self._exclude)
+        self._counts = QLabel()
+        load, save, close = QPushButton("Load"), QPushButton("Save"), QPushButton("Close")
+        load.setToolTip("read a layout file into the window; it becomes the panel's layout")
+        save.setToolTip("write the window's layout to a file (.csv, one grid of well names per plate); it becomes the "
+                        "panel's layout")
+        close.setToolTip("hide the window; changes not saved stay in it, but aren't used")
+        load.clicked.connect(self._load)
+        save.clicked.connect(self._save)
+        close.clicked.connect(self.close)
+        bottom = QHBoxLayout()
+        bottom.addWidget(self._exclude_button)
+        bottom.addWidget(self._counts, 1)
+        bottom.addWidget(load)
+        bottom.addWidget(save)
+        bottom.addWidget(close)
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.addWidget(self._title)
+        right_layout.addWidget(self._grid, 1)
+        right_layout.addLayout(parts_row)
+        right_layout.addLayout(bottom)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.addWidget(left)
+        splitter.addWidget(right)
+        splitter.setStretchFactor(1, 1)
+        splitter.setSizes([260, 640])
+        QVBoxLayout(self).addWidget(splitter)
+        self.resize(940, 560)
+        self._select_plate(self._plate)
+
+    def _select_plate(self, plate):  # a plate header clicked: the grid shows that plate, with nothing selected
+        self._plate = plate
+        self._grid.set_plate(plate, self._layout)  # its selection_changed refreshes the window
+
+    def set_layout(self, layout, path=None):  # shows this layout (a copy) in the window, from the file path if any
+        self._layout = layout.copy()
+        if path:
+            self._set_path(path)
+        self._grid.set_plate(self._plate, self._layout)
+
+    def _set_path(self, path):  # the layout file last saved or loaded: in the title, and where the next dialog opens
+        _folders["layout"] = os.path.dirname(path)
+        self.setWindowTitle(f"Layout: {os.path.basename(path)}")
+
+    def _rename_plate(self):  # Plate name left or Enter pressed: the selected plate takes it (empty: Harmony's name)
+        if not self._plate_name.isModified():
+            return
+        self._plate_name.setModified(False)
+        self._layout.plate_names[self._plate.guid] = clean_name(self._plate_name.text()) or self._plate.name
+        self._refresh()
+
+    def _set_part(self, i):  # Well name box i left or Enter pressed: part i of each selected well (a typed change only)
+        box = self._parts[i]
+        if not box.isModified() or not self._grid.selection:
+            return
+        box.setModified(False)
+        part = clean_name(box.text())  # (an _ in it is kept: the file holds the joined name, read back at each _)
+        for well in self._grid.selection:
+            self._layout.parts.setdefault((self._plate.guid, well), [""] * NAME_PARTS)[i] = part
+        self._refresh()
+
+    def _exclude(self):  # Exclude / Include clicked: the selected wells (none: the plate's) left out, or put back
+        keys = {(self._plate.guid, well) for well in self._grid.selection or self._plate.wells}
+        if keys <= self._layout.excluded:
+            self._layout.excluded -= keys
+        else:
+            self._layout.excluded |= keys
+        self._refresh()
+
+    def _refresh(self):  # after any change: plate headers, grid, name boxes, Exclude and counts as they are now
+        names = [self._layout.plate_names.get(plate.guid, plate.name) for plate in self.plates]
+        for (header, plate), name in zip(self._plate_headers, names):
+            all_out = all((plate.guid, well) in self._layout.excluded for well in plate.wells)
+            header.setStyleSheet(_header_style(self._highlight, flagged=all_out))  # every well excluded: in red
+            repeated = names.count(name) > 1 and plate.measured
+            # '2026-12-01T10:00:00.5+01:00' -> '2026-12-01 10:00' (the full time is in the tooltip)
+            header.setText(f"{name} ({plate.measured[:16].replace('T', ' ')})" if repeated else name)
+            header.setChecked(plate is self._plate)
+            header.setToolTip(f"Harmony's name: {plate.name}\nMeasurement: {plate.guid}\n"
+                              + (f"Measured: {plate.measured}\n" if plate.measured else "")
+                              + f"{_plural(len(plate.wells), 'well')} imaged, {plate.rows} x {plate.columns} plate")
+        plate_name = self._layout.plate_names.get(self._plate.guid, self._plate.name)
+        if not self._plate_name.hasFocus():
+            self._plate_name.setText(plate_name)
+        self._title.setText(f"{plate_name}: {_plural(len(self._plate.wells), 'well')} imaged")
+        self._grid.update()
+        selection = self._grid.selection
+        for i, box in enumerate(self._parts):
+            values = {self._layout.parts.get((self._plate.guid, well), [""] * NAME_PARTS)[i] for well in selection}
+            box.setEnabled(bool(selection))
+            box.setText(next(iter(values)) if len(values) == 1 else "")  # setText: not a typed change (isModified off)
+            box.setPlaceholderText("various" if len(values) > 1 else "")
+        keys = {(self._plate.guid, well) for well in selection or self._plate.wells}
+        every = "" if selection else " all"  # no well selected: the button is for the whole plate
+        self._exclude_button.setText(("Include" if keys <= self._layout.excluded else "Exclude") + every)
+        n_plates, n_wells, n_images, n_excluded = layout_totals(self.plates, self._layout, self._split)
+        out = f" ({_plural(n_excluded, 'well')} excluded)" if n_excluded else ""
+        self._counts.setText(f"Used: {_plural(n_plates, 'plate')}, {_plural(n_wells, 'well')}, "
+                             f"{_plural(n_images, 'image')}{out}")
+
+    def _save(self):  # Save clicked: writes the layout to a file, which becomes the panel's layout
+        path, _ = QFileDialog.getSaveFileName(self, "Save layout",
+                                              os.path.join(_start_folder("layout", self._folder), "layout.csv"),
+                                              LAYOUT_FILTER)
+        if not path:  # cancelled
+            return
+        try:
+            write_layout(path, self._layout, self.plates)
+        except OSError as error:
+            show_error(f"Layout: '{os.path.basename(path)}' couldn't be written: {error}")
+            return
+        self._set_path(path)
+        self._on_layout(path, self._layout.copy())
+
+    def _load(self):  # Load clicked: reads a layout file into the window; it becomes the panel's layout
+        path, _ = QFileDialog.getOpenFileName(self, "Load layout", _start_folder("layout", self._folder),
+                                              LAYOUT_FILTER)
+        if not path:  # cancelled
+            return
+        try:
+            layout, warnings = read_layout(path, self.plates)
+        except LayoutError as error:
+            show_error(f"Layout: {error}")
+            return
+        if warnings:
+            show_warning("Layout: " + "; ".join(warnings))
+        self.set_layout(layout, path)
+        self._on_layout(path, layout.copy())
+
+class SummaryWindow(QWidget):  # each plate name and well name of a layout, with its wells and images
+    def __init__(self, title, plates, layout, split_timepoints, parent=None):  # title: the layout file's name
+        super().__init__(parent, Qt.WindowType.Window)  # its own window; parented so it takes napari's theme
+        self.setWindowTitle(f"Layout summary: {title}")
+        rows = layout_summary(plates, layout, split_timepoints)
+        n_plates, n_wells, n_images, n_excluded = layout_totals(plates, layout, split_timepoints)
+        out = f"; {_plural(n_excluded, 'well')} excluded" if n_excluded else ""
+        totals = QLabel(f"Used: {_plural(n_plates, 'plate')}, {_plural(n_wells, 'well')}, "
+                        f"{_plural(n_images, 'image')}{out}")
+        table = QTableWidget(len(rows), 4)
+        table.setHorizontalHeaderLabels(["Plate", "Sample name", "Wells", "Images"])
+        table.verticalHeader().setVisible(False)
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        for i, row in enumerate(rows):
+            for j, value in enumerate(row):
+                item = QTableWidgetItem(str(value))
+                if j >= 2:
+                    item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+                table.setItem(i, j, item)
+        table.resizeColumnsToContents()
+        table.horizontalHeader().setStretchLastSection(True)
+        self.table = table
+        close = QPushButton("Close")
+        close.clicked.connect(self.close)
+        button_row = QHBoxLayout()
+        button_row.addStretch()
+        button_row.addWidget(close)
+        layout_box = QVBoxLayout(self)
+        layout_box.addWidget(totals)
+        layout_box.addWidget(table, 1)
+        layout_box.addLayout(button_row)
+        self.resize(520, 420)
+
+
+########################################################################################################################
+###                                                                                                                  ###
+###   6. CHOOSING AN ARCHIVE                                                                                         ###
+###                                                                                                                  ###
+########################################################################################################################
+# What a panel needs for its archive, kept here so the panel itself only holds its widgets (ArchiveChoice). choose reads
+# the folder in a background thread, so napari keeps responding (an archive is read once: read_archive keeps each
+# measurement until its files change); meanwhile `reading` holds the folder, and the panel shows reading_text ('Reading
+# <folder>... plate 2 of 5, 12 s', updated as it goes: the first read of a big archive on a network drive can take
+# minutes) and keeps its buttons that need the archive disabled. Choosing again while a folder is read starts a new
+# read, and the old one's result is dropped when it comes. A folder with a usable measurement becomes the archive: its
+# plates and warnings are kept (the warnings shown as a napari message), and if it is another archive, the layout is
+# cleared and its windows closed (a layout is for one archive). A folder that can't be used leaves the archive chosen
+# before (if any) as it was, with an error message that gives the reasons for any measurement found but not usable.
+# The layout is a file (layout_path, with its Layout kept as layout): Create layout shows the layout window (group 5)
+# for the archive, made once per archive and starting from the layout in use (if any); its Save and Load, and
+# Load layout, make the file the layout, show the summary window, and send changed. Each time the archive, the reading
+# or the layout changes (and every 250 ms while reading), changed is sent, for the panel to update its labels and
+# buttons. All but the reading thread's work run in the main (Qt) thread: the reading thread only reads, and leaves
+# its result in a queue that a timer of the main thread empties every 250 ms (as Batch analyse's progress window does).
+# The result isn't handed back through a Qt signal from the reading thread: such a signal isn't delivered reliably on
+# every system while napari is idle, which left the layout buttons greyed until some other event came.
+#
+# FLOW (in call order)
+#   panel: folder chosen  -> choose(folder)                => reading set; the timer started; changed
+#     reading thread: _read(read number, folder)           => (read number, folder, result) put in the queue
+#       |- read_archive(folder, progress)                     plates, warnings (OSError: a message)
+#            |- _set_progress                                 measurements read so far, for reading_text
+#     every 250 ms: _poll()                                => changed while reading (reading_text); the timer
+#                                                             stopped once the read has ended
+#     _finish(read number, folder, result), from _poll     (dropped unless the latest read)
+#       usable: the archive, its plates and warnings (shown); another archive: _clear_layout()
+#       not usable: refused; error with the reasons; the archive before kept
+#       => reading cleared; changed
+#   panel: Create layout  -> create_layout()               => LayoutWindow(plates, layout, ...) shown (made once)
+#   layout window Save / Load -> _layout_chosen(path, layout)
+#   panel: Load layout    -> load_layout()
+#     1. read_layout(path, plates)                         (LayoutError: message, nothing changed; warnings shown)
+#     2. the layout window shows it; _layout_chosen(path, layout)
+#   _layout_chosen(path, layout)                           => layout_path, layout; SummaryWindow shown; changed
+#   panel: Compile! / Run! -> confirm_layout(action)        => no layout: a popup asks whether to go on with every well
+#                             layout_for_run(plates)        => the layout file read again (default without one)
+
+class ArchiveChoice(QObject):  # a panel's archive: read in the background, its layout, the layout and summary windows
+    changed = Signal()  # the archive, its reading or its layout changed: the panel updates its widgets
+
+    def __init__(self, owner, title, split_timepoints):  # owner: the panel's widget; title: the panel's, for messages
+        """
+        split_timepoints: count each timepoint of a time series as an image (Batch analyse), not each field (Harmony
+        compile), in the layout window and summary.
+        """
+        super().__init__()
+        self._owner, self._title, self._split = owner, title, split_timepoints
+        self.folder = self.hs = None  # the archive folder and its hs folder, once a usable archive is read
+        self.source = None  # the folder as chosen (archive, hs or measurement folder): what a run reads again
+        self.plates, self.warnings = [], []  # its plates and their warnings, as read
+        self.layout_path, self.layout = None, None  # the layout file and its Layout (None: every well, Harmony's)
+        self.reading = None  # the folder being read; None when not reading
+        self.refused = None  # the folder last chosen, if it couldn't be used (the archive before, if any, kept)
+        self._reads = 0  # the latest read's number: an earlier read's result is dropped
+        self._window = self._summary = None  # the layout window (made once per archive) and the last summary window
+        self._results = queue.Queue()  # (read number, folder, result) of each read that has ended, for _poll
+        self._progress = (0, 0)  # (measurements read, measurements) of the latest read, set by the reading thread
+        self._started = 0.0  # time.perf_counter() when the latest read started
+        self._timer = QTimer(self)  # runs in the main thread: collects the reads' results
+        self._timer.setInterval(250)
+        self._timer.timeout.connect(self._poll)
+
+    def choose(self, folder):  # reads the folder in a background thread; changed is sent now, while and when read
+        self._reads += 1
+        self.reading, self.refused = folder, None
+        self._progress, self._started = (0, 0), time.perf_counter()
+        threading.Thread(target=self._read, args=(self._reads, folder), daemon=True).start()
+        self._timer.start()
+        self.changed.emit()
+
+    def _read(self, number, folder):  # reads the folder as an archive (reading thread); the result goes in the queue
+        try:
+            result = read_archive(folder, progress=partial(self._set_progress, number))
+        except OSError as error:
+            result = f"'{folder}' couldn't be read: {error}."
+        self._results.put((number, folder, result))
+
+    def _set_progress(self, number, done, total):  # measurements read so far (reading thread), if the latest read
+        if number == self._reads:
+            self._progress = (done, total)  # one assignment: the main thread reads it whole
+
+    def _poll(self):  # every 250 ms while reading (main thread): reads that have ended taken in; the label updated
+        while True:
+            try:
+                number, folder, result = self._results.get_nowait()
+            except queue.Empty:
+                break
+            self._finish(number, folder, result)
+        if self.reading:
+            self.changed.emit()  # the time and plates in reading_text
+        else:
+            self._timer.stop()
+
+    def reading_text(self):  # 'Reading <folder>... plate 2 of 5, 12 s' while reading; '' when not
+        if not self.reading:
+            return ""
+        name = os.path.basename(os.path.normpath(self.reading)) or self.reading
+        done, total = self._progress
+        plates = f" plate {min(done + 1, total)} of {total}," if total > 1 else ""
+        return f"Reading {name}...{plates} {time.perf_counter() - self._started:.0f} s"
+
+    def _finish(self, number, folder, result):  # a read has ended (main thread, from _poll): the archive, or an error
+        if number != self._reads:  # another folder has been chosen since
+            return
+        self.reading = None
+        kept = (f" The archive chosen before ({os.path.basename(self.folder) or self.folder}) is kept."
+                if self.folder else "")
+        if isinstance(result, str):
+            self.refused = folder
+            show_error(f"{self._title}: {result}{kept}")
+        elif not result[0]:
+            self.refused = folder
+            reasons = f" Measurements found but not used: {'; '.join(result[1])}." if result[1] else ""
+            show_error(f"{self._title}: {HARMONY_4_NOTE.format(folder=folder)}{reasons}{kept}")
+        else:
+            archive, hs = archive_folders(folder)
+            if (archive, hs) != (self.folder, self.hs):
+                self._clear_layout()
+            self.folder, self.hs, self.source = archive, hs, folder
+            self.plates, self.warnings = result
+            if self.warnings:
+                show_warning(f"{self._title}: " + "; ".join(self.warnings))
+        self.changed.emit()
+
+    def _clear_layout(self):  # no layout, and its windows closed (another archive was chosen)
+        self.layout_path = self.layout = None
+        for window in (self._window, self._summary):
+            if window is not None:
+                window.close()
+        self._window = self._summary = None
+
+    def name(self):  # the archive folder's name ('' if none)
+        return (os.path.basename(os.path.normpath(self.folder)) or self.folder) if self.folder else ""
+
+    def layout_text(self):  # the layout, as the panel writes it under its layout buttons
+        if self.layout_path:
+            return f"Layout: {os.path.basename(self.layout_path)}"
+        return "No layout: every well, Harmony's names"
+
+    def totals(self):  # (plates, wells, images) the layout uses, and wells excluded (layout_totals)
+        return layout_totals(self.plates, self.layout or default_layout(self.plates), self._split)
+
+    def create_layout(self):  # shows the archive's layout window (as left, if made before)
+        if not self.folder or self.reading:
+            show_error(f"{self._title}: choose an archive first")
+            return
+        if self._window is None:
+            self._window = LayoutWindow(self.plates, self.layout or default_layout(self.plates), self._split,
+                                        self._layout_chosen, self.hs, parent=self._owner.window())
+        self._window.show()
+        self._window.raise_()
+        self._window.activateWindow()
+
+    def load_layout(self):  # a layout file that fits the archive becomes the layout (the layout window shows it too)
+        if not self.folder or self.reading:
+            show_error(f"{self._title}: choose an archive first")
+            return
+        path, _ = QFileDialog.getOpenFileName(self._owner.window(), "Load layout", _start_folder("layout", self.hs),
+                                              LAYOUT_FILTER)
+        if not path:  # cancelled
+            return
+        try:
+            layout, warnings = read_layout(path, self.plates)
+        except LayoutError as error:
+            show_error(f"{self._title}: {error}")
+            return
+        if warnings:
+            show_warning(f"{self._title}: " + "; ".join(warnings))
+        _folders["layout"] = os.path.dirname(path)
+        if self._window is not None:
+            self._window.set_layout(layout, path)
+        self._layout_chosen(path, layout)
+
+    def _layout_chosen(self, path, layout):  # a layout saved or loaded: the layout; the summary window shown
+        self.layout_path, self.layout = path, layout
+        self._summary = SummaryWindow(os.path.basename(path), self.plates, layout, self._split,
+                                      parent=self._owner.window())
+        self._summary.show()
+        self.changed.emit()
+
+    def confirm_layout(self, action):  # with no layout, asks (popup) whether to go on with every well; -> go on
+        """
+        action: what Compile! / Run! does, e.g. 'compiled'. True straight away if there is a layout.
+        """
+        if self.layout_path:
+            return True
+        answer = QMessageBox.question(
+            self._owner.window(), f"{self._title}: no layout",
+            f"No layout has been saved or loaded, so every well of the archive will be {action}, with Harmony's names "
+            f"(e.g. r01c01_<plate>_1.tiff).\n\nGo on anyway?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel)
+        return answer == QMessageBox.StandardButton.Yes
+
+    def layout_for_run(self, plates):  # -> (Layout, warnings): the layout file read again; default without one
+        """
+        Raises LayoutError if the file can no longer be used. plates: the archive's, as read for the run.
+        """
+        if not self.layout_path:
+            return default_layout(plates), []
+        return read_layout(self.layout_path, plates)
+
+
+########################################################################################################################
+###                                                                                                                  ###
+###   7. HARMONY SOURCE                                                                                              ###
+###                                                                                                                  ###
+########################################################################################################################
+# An archive's fields as Batch analyse's images. HarmonySource reads the archive and the layout file (or takes the
+# default layout without one), lists the fields (group 3) with each timepoint of a time series as an image of its own,
+# and gives each one a path: <archive folder>/<field's name>. No file is there: the path is a name for Batch analyse's
+# tables and log (its file name and sample, as a compiled file of the field would have) and the key read uses to find
+# the field. read gives the field's (channel, z, y, x) stack, read from its planes, so a run's tables are the same as
+# those of a run on the compiled files, and a note for any planes not found (read as blank), for the run window to
+# log with that image. The archive is read again (quick: read_archive keeps it while its files are unchanged) and the
+# layout file read again, as either may have changed.
+#
+# FLOW (in call order; called by the Batch analyse panel at Select images and Run!)
+#   HarmonySource(folder, layout file, flatfield)
+#     1. archive_folders(folder)                        => the archive folder
+#     2. read_archive(folder, flatfield)                => plates, warnings (none: ArchiveError, with the reasons)
+#     3. read_layout(file, plates), or default_layout(plates) => layout, warnings (LayoutError)
+#     4. catalogue(plates, layout, flatfield, split_timepoints) => fields; a path for each
+#   => .images (paths, in catalogue order), .n_wells, .notes (lines for the run log), .warnings
+#   HarmonySource.read(path)                          => one field's (channel, z, y, x) stack, notes (worker threads)
+#     |- read_field                                      its planes, flatfield corrected if on; planes not found
+
+class ArchiveError(Exception):  # an archive that can't be read, or has no Harmony 5.x measurement; for the user
+    pass
+
+class HarmonySource:  # an archive's fields as Batch analyse's images: their paths, and read for each one
+    def __init__(self, folder, layout_path=None, flatfield=True):  # folder: the archive, hs or measurement folder
+        """
+        layout_path: a layout file, or None for every well with Harmony's names. flatfield: correct the planes (the
+        panel always does).
+        Raises ArchiveError if the folder can't be read or holds no Harmony 5.x measurement, LayoutError for a layout
+        file that can't be used. With every well excluded, images is empty.
+        """
+        self.folder = archive_folders(folder)[0]  # Batch analyse saves its tables in <this>/<pipeline>
+        try:
+            self.plates, archive_warnings = read_archive(folder, flatfield)
+        except OSError as error:
+            raise ArchiveError(f"'{folder}' couldn't be read: {error}")
+        if not self.plates:
+            reasons = f" Measurements found but not used: {'; '.join(archive_warnings)}." if archive_warnings else ""
+            raise ArchiveError(HARMONY_4_NOTE.format(folder=folder) + reasons)
+        if layout_path:
+            layout, layout_warnings = read_layout(layout_path, self.plates)
+        else:
+            layout, layout_warnings = default_layout(self.plates), []
+        fields = catalogue(self.plates, layout, flatfield, split_timepoints=True)
+        self.images = [os.path.join(self.folder, field.name) for field in fields]
+        self.n_wells = layout_totals(self.plates, layout)[1]
+        self.warnings = archive_warnings + layout_warnings
+        layout_text = layout_path or "none (every well, Harmony's names)"
+        self.notes = [f"Harmony archive: {self.folder}", f"Layout: {layout_text}",
+                      f"Flatfield correction: {'on' if flatfield else 'off'}"]
+        self.notes += [f"Warning: {warning}" for warning in self.warnings]
+        self._fields = dict(zip(self.images, fields))
+        self._maps = FlatfieldMaps()  # each flatfield profile's maps, shared by the worker threads
+        self._finder = PlaneFinder()  # finds planes not where their URLs say (lists a plate's images folder if needed)
+
+    def read(self, path):  # one image's path -> (its field's (channel, z, y, x) stack, notes) (worker thread)
+        """
+        notes: ['N planes not found, read blank, e.g. <first>'] if any are missing, else []. Raises FileNotFoundError
+        if none of the field's planes can be found. A field split by timepoint has one timepoint, so its stack is the
+        only one.
+        """
+        stack, missing = read_field(self._fields[path], self._maps, self._finder)
+        n = len(missing)
+        notes = [f"{n} plane{'s' if n != 1 else ''} not found, read blank, e.g. {missing[0]}"] if missing else []
+        return stack[0], notes
+
+
+########################################################################################################################
+###                                                                                                                  ###
+###   8. WRITING FIELDS                                                                                              ###
+###                                                                                                                  ###
+########################################################################################################################
+# Writes a field as one OME-TIFF file, (timepoint, channel, z, y, x), with tifffile. Its OME metadata holds each
+# channel's name (no colour: the archive has none), the voxel size, each plane's DeltaT (its time offset: seconds since
+# the measurement started) and the TimeIncrement (the mean time between the starts of the timepoints, each timepoint's
+# start being its earliest plane), where the index gives them. A file is written under a temporary name and then
+# renamed, so an interrupted write never leaves a part-written .tiff for Batch analyse to find; an existing file of the
+# same name is replaced. The files are written uncompressed, so Batch analyse can read one timepoint of a time series
+# without reading the rest.
+# Read back (by tifffile, napari or Immersa), a file's length 1 axes are dropped, but its OME metadata keeps the axes
+# that are left: e.g. a single plane with channels reads as (channel, y, x), and Immersa reads those axes from the file.
+#
+# FLOW (in call order; called by CompileRun's worker threads)
+#   write_field(field, path, maps, finder)
+#     1. read_field(field, maps, finder)               => (timepoint, channel, z, y, x) array, planes not found
+#     2. _ome_metadata(field)                          => channel names, voxel size, DeltaT, TimeIncrement
+#     3. tifffile.imwrite(temporary file, array, metadata), then renamed to path
+#   => the planes not found (written blank)
+
+TEMPORARY = ".part"  # ends a file's name while it is written
+
+def write_field(field, path, maps, finder=None):  # Field -> OME-TIFF file at path; -> planes not found (blank)
+    stack, missing = read_field(field, maps, finder)
+    temporary = path + TEMPORARY
+    try:
+        tifffile.imwrite(temporary, stack, ome=True, photometric='minisblack', metadata=_ome_metadata(field))
+        os.replace(temporary, path)
+    except BaseException:
+        if os.path.exists(temporary):
+            os.remove(temporary)
+        raise
+    return missing
+
+def _ome_metadata(field):  # Field -> tifffile's OME metadata for its (timepoint, channel, z, y, x) array
+    metadata = {'axes': 'TCZYX', 'Channel': {'Name': list(field.channel_names)}}
+    for axis, size in zip("XYZ", field.voxel_size):
+        if size is not None:
+            metadata[f'PhysicalSize{axis}'] = size
+            metadata[f'PhysicalSize{axis}Unit'] = 'µm'
+    starts = [min((offset for channel in timepoint for offset in channel if offset is not None), default=None)
+              for timepoint in field.offsets]
+    timed = [(t, start) for t, start in enumerate(starts) if start is not None]
+    if len(timed) > 1:
+        metadata['TimeIncrement'] = round((timed[-1][1] - timed[0][1]) / (timed[-1][0] - timed[0][0]), 3)
+        metadata['TimeIncrementUnit'] = 's'
+    # one entry per plane, in tifffile's plane order for TCZYX (z fastest, then channel, then timepoint); an empty one
+    # writes a Plane without DeltaT
+    planes = [{'DeltaT': offset, 'DeltaTUnit': 's'} if offset is not None else {}
+              for timepoint in field.offsets for channel in timepoint for offset in channel]
+    if any(planes):
+        metadata['Plane'] = planes
+    return metadata
+
+
+########################################################################################################################
+###                                                                                                                  ###
+###   9. HARMONY COMPILE PANEL                                                                                       ###
+###                                                                                                                  ###
+########################################################################################################################
+# The panel in the main window's dock, under Batch analyse: Select archive, with the archive and what it holds written
+# underneath ('Reading ...' while it is read); Create layout and Load layout, with the layout file underneath; then
+# Compile! and Threads. Each plane is always flatfield corrected with its channel's profile from the archive (a plate
+# with none is written as it is, with a warning). The archive, its reading in the background, its layout and the
+# layout and summary windows are an ArchiveChoice's (group 6): the panel holds only its widgets, kept up to date by
+# _show_archive each time the ArchiveChoice sends changed. The layout buttons and Compile! are enabled once an archive
+# is read (Compile! not while a compile is going on). Without a layout, every well is used with Harmony's names, once
+# a popup has asked whether to go on. The files are written into the archive's hs folder (the folder holding its
+# measurements).
+# Compile! reads the archive and the layout file again (quick: an unchanged archive isn't read again; the layout file
+# may have changed), lists the fields (group 3) and opens the progress window (CompileRun), which writes them on
+# Threads worker threads, a field at a time each. Threads start at half the computer's logical CPUs; each holds one
+# field while it works (about 0.4 GB for 4 channels of 10 x 2160 x 2160 planes). The window shows the files written
+# (or failed) out of the total, the time taken and an estimate of the time left, a bar with the percentage, and a line
+# per file (with the planes not found, written blank), also written to a compile log in the hs folder:
+#   harmony_compile_log_<date>_<time>.txt     the archive, layout and settings, the archive's and the layout's
+#                                             warnings, a line per file, and a summary
+# Its timer collects the finished files from a queue every 250 ms, so the workers never touch a widget. A file that
+# fails is logged, its traceback printed to the console (once for each different error), and the compile goes on. Stop,
+# or closing the window, starts no more files; those being written are finished. When a compile ends with every file
+# written, on_compiled(hs folder) is called: immersa.py makes that folder Batch analyse's image folder.
+#
+# FLOW (in call order)
+#   Select archive click   -> _select_archive()            => ArchiveChoice.choose(folder): read in the background
+#   ArchiveChoice changed  -> _show_archive()              => archive (or 'Reading ...'), layout, buttons as they are
+#   Create layout click    -> ArchiveChoice.create_layout()
+#   Load layout click      -> ArchiveChoice.load_layout()
+#   Compile! click         -> _compile()
+#     0. ArchiveChoice.confirm_layout('compiled')             (no layout: a popup; Cancel: nothing done)
+#     1. read_archive(folder chosen, flatfield=True)          => plates, warnings (the cache's, if unchanged)
+#     2. ArchiveChoice.layout_for_run(plates)                 => layout, warnings (LayoutError: message)
+#     3. catalogue(plates, layout, flatfield)                 => fields (none: message)
+#     4. CompileRun(fields, hs folder, threads, ...).start()  => progress window; Compile! disabled
+#          for each field, queued on the thread pool:
+#            write_field(field, hs folder / field's name, maps, finder) => planes not found
+#          every 250 ms: _tick()                              => finished files logged; counts, times and bar updated
+#          once every file has ended: _end()                  => summary, Close button, _compile_finished
+#   compile ended          -> _compile_finished(complete)      => Compile! enabled; only if complete:
+#                                                                 on_compiled(hs folder)
+#   Stop click, or window closed while running -> CompileRun._stop() => no more files started
+
+def _clock(seconds):  # 83 -> '1:23', 3723 -> '1:02:03'
+    minutes, seconds = divmod(int(round(seconds)), 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
+
+class CompilePanel:  # the Harmony compile panel; .native is its Qt widget, as for the magicgui panels
+    def __init__(self, on_compiled):  # on_compiled(folder): called after a compile that wrote every file
+        self._on_compiled = on_compiled
+        self._run_window = None  # the progress window of the last compile
+        self._running = False
+
+        self.native = QWidget()
+        self._archive = ArchiveChoice(self.native, "Harmony compile", False)
+        self._archive.changed.connect(self._show_archive)
+        grid = QGridLayout(self.native)
+        select = QPushButton("Select archive")
+        select.setToolTip("choose a Harmony 5.x archive folder (the folder holding 'hs'), its hs folder, or one "
+                          "measurement folder")
+        select.clicked.connect(self._select_archive)
+        self._archive_label = QElidingLabel("No archive chosen")
+        self._create, self._load = QPushButton("Create layout"), QPushButton("Load layout")
+        self._create.setToolTip("open the layout window, to name the archive's plates and wells and leave wells out, "
+                                "and save it as a layout file")
+        self._load.setToolTip("choose a saved layout (.csv) for the archive")
+        self._create.clicked.connect(self._archive.create_layout)
+        self._load.clicked.connect(self._archive.load_layout)
+        self._layout_label = QElidingLabel()
+        self._compile_button = QPushButton("Compile!")
+        self._compile_button.setToolTip("write each field of each well used as one OME-TIFF file, named <well name>_"
+                                        "<plate name>_<n>.tiff, in the archive's hs folder. The folder then becomes "
+                                        "Batch analyse's image folder")
+        self._compile_button.clicked.connect(self._compile)
+        total = (os.process_cpu_count() if hasattr(os, "process_cpu_count") else os.cpu_count()) or 1
+        self._threads = QSpinBox()
+        self._threads.setRange(1, total)
+        self._threads.setValue(max(1, total // 2))
+        self._threads.setToolTip("how many fields are written at once, each on one thread. Each thread holds its "
+                                 "field: about 0.4 GB for 4 channels of 10 x 2160 x 2160")
+        threads_row = QHBoxLayout()
+        for widget in (QLabel("Threads:"), self._threads, QLabel(f"/ {total}")):
+            threads_row.addWidget(widget)
+        threads_row.addStretch()
+        grid.addWidget(select, 0, 0, 1, 2)
+        grid.addWidget(self._archive_label, 1, 0, 1, 2)
+        grid.addWidget(self._create, 2, 0)
+        grid.addWidget(self._load, 2, 1)
+        grid.addWidget(self._layout_label, 3, 0, 1, 2)
+        grid.addWidget(self._compile_button, 4, 0, 1, 2)
+        grid.addLayout(threads_row, 5, 0, 1, 2)
+        self._show_archive()
+
+    def _select_archive(self):  # Select archive clicked: the folder chosen is read as an archive in the background
+        folder = QFileDialog.getExistingDirectory(self.native.window(), "Select Harmony archive",
+                                                  _start_folder("archive"))
+        if not folder:  # cancelled
+            return
+        _folders["archive"] = folder
+        self._archive.choose(folder)
+
+    def _show_archive(self):  # the archive (or 'Reading ...'), the layout and the buttons, as they are now
+        archive = self._archive
+        if archive.reading:
+            self._archive_label.setText(archive.reading_text())  # updated every 250 ms while reading
+            self._archive_label.setToolTip(f"{archive.reading}: the layout buttons and Compile! are available once it "
+                                           f"is read")
+        elif archive.folder:
+            wells = sum(len(plate.wells) for plate in archive.plates)
+            fields = sum(len(fields) for plate in archive.plates for fields in plate.field_ids.values())
+            self._archive_label.setText(f"{archive.name()} ({_plural(len(archive.plates), 'plate')}, "
+                                        f"{_plural(wells, 'well')}, {_plural(fields, 'field')})")
+            self._archive_label.setToolTip(archive.folder)
+        elif archive.refused:
+            name = os.path.basename(os.path.normpath(archive.refused)) or archive.refused
+            self._archive_label.setText(f"{name}: no Harmony 5.x measurements")
+            self._archive_label.setToolTip(archive.refused)
+        else:
+            self._archive_label.setText("No archive chosen")
+        self._layout_label.setText(archive.layout_text())
+        self._layout_label.setToolTip(archive.layout_path or "")
+        ready = bool(archive.folder) and not archive.reading
+        self._create.setEnabled(ready)
+        self._load.setEnabled(ready)
+        self._compile_button.setEnabled(ready and not self._running)
+
+    def _compile(self):  # Compile! clicked: reads the archive and layout again, lists the fields, starts writing
+        archive = self._archive
+        if not archive.confirm_layout("compiled"):
+            return
+        try:
+            plates, warnings = read_archive(archive.source, flatfield=True)
+        except OSError as error:
+            show_error(f"Harmony compile: '{archive.folder}' couldn't be read: {error}")
+            return
+        if not plates:
+            show_error("Harmony compile: " + HARMONY_4_NOTE.format(folder=archive.folder))
+            return
+        try:
+            layout, notes = archive.layout_for_run(plates)
+        except LayoutError as error:
+            show_error(f"Harmony compile: {error}")
+            return
+        fields = catalogue(plates, layout, flatfield=True)
+        if not fields:
+            show_error("Harmony compile: every well is excluded by the layout: nothing to compile")
+            return
+        layout_text = archive.layout_path or "none (every well, Harmony's names)"
+        lines = [f"Archive: {archive.folder}", f"Layout: {layout_text}"]
+        lines += [f"Warning: {warning}" for warning in warnings + notes]
+        self._running = True
+        self._compile_button.setText("Compiling...")
+        self._show_archive()
+        self._run_window = CompileRun(fields, archive.hs, self._threads.value(), archive.name(), lines,
+                                      self._compile_finished, parent=self.native.window())
+        self._run_window.show()
+        self._run_window.start()
+
+    def _compile_finished(self, complete):  # the compile has ended; complete: every file written (not stopped)
+        self._running = False
+        self._compile_button.setText("Compile!")
+        self._show_archive()
+        if complete:
+            self._on_compiled(self._run_window.folder)
+
+class CompileRun(QWidget):  # the progress window, which also writes the fields' files on worker threads
+    def __init__(self, fields, folder, threads, title, lines, on_finished,  # lines: logged first
+                 parent=None):  # on_finished(complete): called once every file has ended
+        super().__init__(parent, Qt.WindowType.Window)  # its own window; parented so it takes napari's theme
+        self.setWindowTitle(f"Harmony compile: {title}")
+        self.folder = folder
+        self._fields, self._lines, self._on_finished = fields, lines, on_finished
+        self._threads = max(1, min(threads, len(fields)))  # no more threads than files
+        self._log_path = os.path.join(folder, f"harmony_compile_log_{datetime.now():%Y-%m-%d_%H-%M-%S}.txt")
+        self._maps = FlatfieldMaps()
+        self._finder = PlaneFinder()  # finds planes not where their URLs say (lists a plate's images folder if needed)
+        self._finished = queue.Queue()  # (field, future) of each file whose worker has ended, or was cancelled
+        self._started = {}  # field name -> time.perf_counter() when its worker started it, while it is written
+        self._lock = threading.Lock()  # held while _started is changed or read
+        self._durations = []  # seconds taken by each file written so far
+        self._n_ended = self._n_failed = self._n_blank = 0  # ended: written, failed or never started
+        self._errors_printed = set()  # messages of the errors whose traceback is printed (once each)
+        self._running = self._stopped = self._close_when_done = False
+        self._executor, self._t0, self._t_end = None, 0.0, None
+
+        self._count_label, self._time_label = QLabel(), QLabel()
+        self._time_label.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self._bar = QProgressBar()
+        self._bar.setRange(0, len(fields))
+        self._bar.setFormat("%p%")  # the percentage, on the bar
+        self._bar.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        # napari's theme fills the bar grey on grey, which barely shows: the theme's current-layer colour instead
+        self._bar.setStyleSheet(f"QProgressBar::chunk {{background-color: {_highlight_colour()};}}")
+        self._log = QPlainTextEdit()  # the settings, a line per file as it ends, then a summary
+        self._log.setReadOnly(True)
+        self._log.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
+        self._button = QPushButton("Stop")
+        self._button.setToolTip("start no more files; those being written are finished")
+        self._button.clicked.connect(self._button_clicked)
+        layout = QGridLayout(self)
+        layout.addWidget(self._count_label, 0, 0)
+        layout.addWidget(self._time_label, 0, 1)
+        layout.addWidget(self._bar, 1, 0, 1, 2)
+        layout.addWidget(self._log, 2, 0, 1, 2)
+        button_row = QHBoxLayout()
+        button_row.addStretch()
+        button_row.addWidget(self._button)
+        layout.addLayout(button_row, 3, 0, 1, 2)
+        self.resize(620, 340)
+        self._timer = QTimer(self)
+        self._timer.setInterval(250)
+        self._timer.timeout.connect(self._tick)
+        # quitting napari mid-compile: no more files started (Python waits for those being written before it exits)
+        QApplication.instance().aboutToQuit.connect(self._stop)
+
+    def start(self):  # logs the settings and queues every field on a pool of worker threads
+        self._t0 = time.perf_counter()
+        self._running = True
+        for line in self._lines:
+            self._log_line(line)
+        self._log_line(f"{_plural(len(self._fields), 'file')}, {self._threads} at a time, to {self.folder}")
+        self._executor = ThreadPoolExecutor(self._threads, thread_name_prefix="harmony")
+        for field in self._fields:
+            future = self._executor.submit(self._write, field)
+            # called in the worker thread (or here, if cancelled): only queues it, for _tick in the main thread
+            future.add_done_callback(partial(lambda field, future: self._finished.put((field, future)), field))
+        self._tick()
+        self._timer.start()
+
+    def _write(self, field):  # writes one field's file (worker thread) -> (seconds taken, planes not found)
+        t0 = time.perf_counter()
+        with self._lock:
+            self._started[field.name] = t0
+        try:
+            missing = write_field(field, os.path.join(self.folder, field.name), self._maps, self._finder)
+            return time.perf_counter() - t0, missing
+        finally:
+            with self._lock:
+                del self._started[field.name]
+
+    def _log_line(self, text):  # a line in the window's log and in the compile log file (one that can't be is skipped)
+        self._log.appendPlainText(text)
+        try:
+            with open(self._log_path, "a", encoding="utf-8") as file:
+                file.write(text + "\n")
+        except OSError:
+            pass
+
+    def _tick(self):  # every 250 ms: logs ended files, updates the counts, times and bar
+        while True:
+            try:
+                field, future = self._finished.get_nowait()
+            except queue.Empty:
+                break
+            self._n_ended += 1
+            if future.cancelled():  # never started: Stop was pressed
+                continue
+            error = future.exception()
+            if error is None:
+                seconds, missing = future.result()
+                self._durations.append(seconds)
+                blank = ""
+                if missing:
+                    self._n_blank += 1
+                    blank = f"   {_plural(len(missing), 'plane')} not found, written blank, e.g. {missing[0]}"
+                self._log_line(f"{field.name}   {seconds:.1f} s{blank}")
+            else:
+                self._n_failed += 1
+                message = ("out of memory: try fewer threads" if isinstance(error, MemoryError)
+                           else str(error) or type(error).__name__)
+                self._log_line(f"{field.name}   FAILED: {message}")
+                if message not in self._errors_printed:  # for debugging; an error every file has is printed once
+                    self._errors_printed.add(message)
+                    print(f"Harmony compile: {field.name} failed (later errors with the same message aren't printed):")
+                    traceback.print_exception(type(error), error, error.__traceback__)
+        self._show_progress()
+        if self._running and self._n_ended == len(self._fields):
+            self._end()
+
+    def _show_progress(self):  # the files complete, the time taken and left, and the bar, as they are now
+        complete = len(self._durations) + self._n_failed
+        failed = f" ({self._n_failed} failed)" if self._n_failed else ""
+        self._count_label.setText(f"Files complete: {complete} / {len(self._fields)}{failed}")
+        self._bar.setValue(complete)
+        if self._running:
+            left = self._time_left()
+            left = "estimating..." if left is None else f"~{_clock(left)}"
+        else:  # ended: 0:00 if every file ended by itself, - if stopped
+            left = "-" if self._stopped else _clock(0)
+        taken = (self._t_end or time.perf_counter()) - self._t0
+        self._time_label.setText(f"Time taken: {_clock(taken)}    Time left: {left}")
+
+    def _time_left(self):  # estimated seconds until every file is written; None until one has been
+        # as Batch analyse's: each file left takes the mean time so far, less the time already spent on those being
+        # written, shared by the threads (or by fewer, if fewer files are left)
+        if not self._durations:
+            return None
+        per_file = sum(self._durations) / len(self._durations)
+        now = time.perf_counter()
+        with self._lock:
+            spent = [now - start for start in self._started.values()]
+        waiting = 0 if self._stopped else len(self._fields) - self._n_ended - len(spent)
+        work = waiting * per_file + sum(max(per_file - s, 0.0) for s in spent)
+        return work / max(1, min(self._threads, waiting + len(spent)))
+
+    def _end(self):  # every file has ended: summary, Close button, on_finished
+        self._running = False
+        self._timer.stop()
+        self._executor.shutdown(wait=False)  # every worker is idle by now
+        self._t_end = time.perf_counter()
+        self._show_progress()  # times shown as final
+        written = len(self._durations)
+        details = [f"{self._n_blank} with blank planes"] if self._n_blank else []
+        details += [f"{self._n_failed} failed"] if self._n_failed else []
+        self._log_line(f"{'Stopped' if self._stopped else 'Finished'}: {written} of {len(self._fields)} files written"
+                       + "".join(f", {detail}" for detail in details) + f", in {_clock(self._t_end - self._t0)}.")
+        complete = not self._stopped and written == len(self._fields)
+        if complete:
+            self._log_line(f"Batch analyse's image folder is now {self.folder}")
+        self._button.setText("Close")
+        self._button.setEnabled(True)
+        self._button.setToolTip("")
+        self._on_finished(complete)
+        if self._close_when_done:
+            self.close()
+
+    def _button_clicked(self):  # Stop while running, Close once ended
+        if self._running:
+            self._stop()
+        else:
+            self.close()
+
+    def _stop(self):  # no more files started; those being written are finished
+        if not self._running or self._stopped:
+            return
+        self._stopped = True
+        self._executor.shutdown(wait=False, cancel_futures=True)  # the queued files are cancelled
+        self._button.setText("Stopping...")
+        self._button.setEnabled(False)
+        self._log_line("Stopping: the files being written are finished")
+
+    def closeEvent(self, event):  # closed while running: stops the compile, and closes once the files have ended
+        if self._running:
+            self._close_when_done = True
+            self._stop()
+            event.ignore()
+        else:
+            event.accept()
