@@ -408,3 +408,30 @@ def test_hs_down_single_subfolders(harmony_archive, tmp_path):  # exp1/rep1/run1
     assert H.archive_folders(str(tmp_path / "exp1")) == (str(tmp_path / "exp1"),) * 2
     assert H.read_archive(str(tmp_path / "exp1")) == ([], []) and not H.looks_like_archive(str(tmp_path / "exp1"))
     assert H.archive_folders(str(tmp_path / "exp1" / "rep1")) == (str(run), str(run / "hs"))  # from below the fork
+
+
+@pytest.mark.parametrize("cpus, start", [(1, 1), (2, 1), (4, 2), (8, 4), (9, 5), (12, 8), (32, 28), (None, 1)])
+def test_thread_counts(monkeypatch, cpus, start):  # half the CPUs up to 8 of them; above 8, all but 4
+    monkeypatch.setattr(os, "process_cpu_count", lambda: cpus, raising=False)
+    monkeypatch.setattr(os, "cpu_count", lambda: cpus)
+    assert H.thread_counts() == (cpus or 1, start)
+
+
+@pytest.mark.parametrize("free, warned", [(0.05, True), (0.099, True), (0.1, False), (0.6, False)])
+def test_memory_warning(monkeypatch, free, warned):  # a warning only below LOW_MEMORY (10%) of the memory free
+    psutil = pytest.importorskip("psutil")
+    total = 16 * 2 ** 30
+    monkeypatch.setattr(psutil, "virtual_memory", lambda: type("Memory", (), {"available": free * total,
+                                                                                  "total": total})())
+    warning = H.memory_warning("images")
+    assert (warning is not None) == warned
+    if warned:
+        assert f"{free * 16:.1f} GB of 16 GB free" in warning and "images fail" in warning
+
+
+def test_memory_warning_unknown(monkeypatch):  # psutil can't read the memory: no warning
+    psutil = pytest.importorskip("psutil")
+    def fails():
+        raise OSError("can't read")
+    monkeypatch.setattr(psutil, "virtual_memory", fails)
+    assert H.memory_warning() is None
