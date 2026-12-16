@@ -34,14 +34,15 @@ test = ["pytest>=7", "scikit-image>=0.20"]
 immersa = "immersa.__main__:run"
 
 [project.gui-scripts]
-# the same app with no console window (Windows): the installer's shortcuts start it; its output goes to a log file
+# the same app with no console window: the installers' shortcuts and launchers start it; its output goes to a log file
 immersa-app = "immersa.__main__:run_app"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-immersa = ["immersa.ico", "splash.png"]  # the app icon (windows, taskbar or dock, Windows shortcuts); the splash
+immersa = ["immersa.ico", "immersa.icns", "splash.png"]  # the app icon (windows, taskbar or dock, Windows shortcuts; macOS
+                                                        # app); the splash (also the Linux menu icon)
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

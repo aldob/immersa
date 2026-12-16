@@ -2,11 +2,14 @@
 # --help and --version answer at once (and without a display), then shows the splash (splash.py: Immersa's icon in the
 # middle of the screen, from a process of its own, until Immersa's window is ready) and starts the app: immersa.py's
 # main.
-# immersa-app is the same app with no console window (a Windows GUI program, as the installer's shortcuts start it):
-# whatever it prints goes to a log file, and if it fails to start, a message box says so and where the log is.
+# immersa-app is the same app for the installers' shortcuts, with no console window: on Windows a GUI program, on macOS
+# and Linux started from Immersa.app or the applications menu. Whatever it prints goes to a log file (unless it runs
+# in a terminal), and if it fails to start, a message box says so and where the log is.
 import os
 import sys
+import shutil
 import argparse
+import subprocess
 import traceback
 from datetime import datetime
 from importlib.metadata import version, PackageNotFoundError
@@ -40,21 +43,32 @@ def log_path():  # the immersa-app log: %LOCALAPPDATA%\Immersa\immersa.log on Wi
               else os.path.join(os.path.expanduser("~"), ".immersa"))
     return os.path.join(folder, "immersa.log")
 
+def _in_terminal(stream):  # whether a stream is shown in a terminal (None, a file or /dev/null: not)
+    try:
+        return stream is not None and stream.isatty()
+    except (OSError, ValueError):  # closed or unusable
+        return False
+
 def run_app():  # the immersa-app command: run() with no console; output to the log, a message box if it fails
     """
-    A GUI program has no console (sys.stdout and sys.stderr are None), so they are pointed at the log, written fresh
-    at each start. An error that stops the app starting is written there too, and shown in a message box (on
-    Windows; elsewhere it is only logged).
+    Started from a shortcut, nobody sees what it prints: on Windows there is no console (sys.stdout and sys.stderr are
+    None), on macOS and Linux they go to /dev/null or the system's log. So each that isn't a terminal is pointed at
+    the log, written fresh at each start; on macOS and Linux the log also takes what Qt and other libraries write
+    themselves (file descriptors 1 and 2), e.g. Qt's message when it can't open a window. An error that stops the app
+    starting is written there too, and shown in a message box (_message_box).
     """
     log = None
-    if sys.stdout is None or sys.stderr is None:
+    if not (_in_terminal(sys.stdout) and _in_terminal(sys.stderr)):
         path = log_path()
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             log = open(path, "w", encoding="utf-8", buffering=1)  # line buffered: a crash still leaves the lines
             log.write(f"Immersa {_version()} started {datetime.now():%Y-%m-%d %H:%M:%S}\n")
-            sys.stdout = sys.stdout or log
-            sys.stderr = sys.stderr or log
+            for name, fd in (("stdout", 1), ("stderr", 2)):
+                if not _in_terminal(getattr(sys, name)):
+                    setattr(sys, name, log)
+                    if sys.platform != "win32":  # (a Windows GUI program has no file descriptors 1 and 2 to point)
+                        os.dup2(log.fileno(), fd)
         except OSError:  # no log: output is dropped, as a GUI program's is
             log = None
     try:
@@ -65,10 +79,25 @@ def run_app():  # the immersa-app command: run() with no console; output to the 
                      + (f"\nThe full message is in {log_path()}" if log else ""))
         raise SystemExit(1)
 
-def _message_box(title, text):  # an error message box on Windows (ctypes: no Qt needed); elsewhere nothing
-    if sys.platform == "win32":
-        import ctypes
-        ctypes.windll.user32.MessageBoxW(None, text, title, 0x10)  # 0x10: the error icon
+def _message_box(title, text):  # an error message box, without Qt (it may be what failed); nothing if none can show
+    """
+    Windows: the system's message box (ctypes). macOS: an AppleScript dialog (osascript). Linux: zenity or kdialog,
+    if installed. The text is passed as an argument, never as script, so no character in it needs escaping.
+    """
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(None, text, title, 0x10)  # 0x10: the error icon
+        elif sys.platform == "darwin":
+            subprocess.run(["osascript", "-e", "on run argv", "-e", "display dialog (item 2 of argv) with title "
+                            "(item 1 of argv) buttons {\"OK\"} default button 1 with icon stop", "-e", "end run",
+                            title, text], timeout=600)
+        elif shutil.which("zenity"):
+            subprocess.run(["zenity", "--error", "--title", title, "--no-markup", "--text", text], timeout=600)
+        elif shutil.which("kdialog"):
+            subprocess.run(["kdialog", "--title", title, "--error", text], timeout=600)
+    except (OSError, subprocess.SubprocessError):  # no way to show it: it is in the log
+        pass
 
 if __name__ == "__main__":
     run()
