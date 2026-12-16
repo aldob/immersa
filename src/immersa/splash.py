@@ -88,19 +88,6 @@ def close(process):  # closes the splash process's pipe, so it quits; nothing fo
 #     2. the splash window: the icon at SPLASH_SIZE, centred, shown, its opacity pulsing
 #     3. every 100 ms: closed set, or limit seconds passed => quits
 
-def _wait_for_close(closed):  # reads standard input until the pipe closes (or can't be read), then sets closed
-    """
-    Reads the file descriptor itself, not sys.stdin's buffered reader: a thread still waiting in that when the process
-    quits (e.g. after its limit) would hold its lock and stop Python shutting down cleanly.
-    """
-    try:
-        fd = sys.stdin.fileno()
-        while os.read(fd, 1024):  # b'' at the end: the pipe closed (or the main process ended)
-            pass
-    except (AttributeError, OSError, ValueError):  # no standard input (None) or not readable: quit rather than stay
-        pass
-    closed.set()
-
 def _show_splash(limit):  # the splash window, until the pipe closes or limit seconds pass (a click hides it)
     started = time.monotonic()
     closed = threading.Event()
@@ -136,6 +123,19 @@ def _show_splash(limit):  # the splash window, until the pipe closes or limit se
     timer.timeout.connect(lambda: (closed.is_set() or time.monotonic() - started > limit) and app.quit())
     timer.start(100)
     app.exec()
+
+def _wait_for_close(closed):  # reads standard input until the pipe closes (or can't be read), then sets closed
+    """
+    Reads the file descriptor itself, not sys.stdin's buffered reader: a thread still waiting in that when the process
+    quits (e.g. after its limit) would hold its lock and stop Python shutting down cleanly.
+    """
+    try:
+        fd = sys.stdin.fileno()
+        while os.read(fd, 1024):  # b'' at the end: the pipe closed (or the main process ended)
+            pass
+    except (AttributeError, OSError, ValueError):  # no standard input (None) or not readable: quit rather than stay
+        pass
+    closed.set()
 
 
 if __name__ == "__main__":  # python splash.py [limit]: the splash process (started by start())

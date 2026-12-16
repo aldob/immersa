@@ -431,7 +431,7 @@ def test_memory_warning(monkeypatch, free, warned):  # a warning only below LOW_
 
 def test_memory_warning_unknown(monkeypatch):  # psutil can't read the memory: no warning
     psutil = pytest.importorskip("psutil")
-    def fails():
+    def fails():  # stands in for psutil.virtual_memory: can't read the memory
         raise OSError("can't read")
     monkeypatch.setattr(psutil, "virtual_memory", fails)
     assert H.memory_warning() is None

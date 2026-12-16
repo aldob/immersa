@@ -1799,20 +1799,21 @@ def _touching_pairs(lab_box, unlabelled):  # pairs of labels (a < b) that touch,
 # its group, so objects not merged keep their label. Merging is worked out on the objects with their padding, before
 # the objects' own voxels are left out for the ring.
 #
-# FLOW (in call order; called by pad_objects_widget)
+# FLOW (in call order; called by pad_objects_widget and _batch_pad_objects)
 #   pad_objects(labels, n, included, merge, contact)
-#     |- _pad_planes(labels, n, included, output of zeros), for each z slice (objects included when merging):
-#     1.   along x, row by row:
-#            |- _next_object                     skips the background to the next object voxel
-#          padding within n of each object in the row   => output (the nearer object in the row), points for step 2
-#          object voxels                                => output (Include object on), points for step 2 (top / bottom
-#                                                          edges)
-#     2.   along y: _pad_y(points)               => output: the nearest object in the slice, where it differs
-#     |- only with merge: merge_touching(output, contact) => each label's new label (its group's smallest)
-#          1. _contacts(output)                  => each object's surface faces; each touching pair's shared faces
-#          2. the pairs touching enough, joined   (_union: the smallest label is the root)
-#        _relabel(output, new labels)            => output merged, in place; then (Include object off) the objects'
-#                                                   own voxels set to 0
+#     1. _pad_planes(labels, n, included or merge, output of zeros) (in place), for each z slice:
+#          a. along x, row by row:
+#               |- _next_object                        skips the background to the next object voxel
+#             padding within n of each object       => output (the nearer object in the row), points for b
+#             object voxels                         => output (Include object on, or merging), points for b (top /
+#                                                      bottom edges)
+#          b. along y: _pad_y(points)               => output: the nearest object in the slice, where it differs
+#     2. only if merge:
+#        merge_touching(output, contact)            => each label's new label (the smallest of its touching group)
+#          |- _contacts(output)                        each object's surface faces; each touching pair's shared faces
+#          |- _join_pairs(pairs touching enough)       joined into groups (_union: the smallest label is the root)
+#        only if a label changes: _relabel          => output merged (in place)
+#        only if Include object off                 => the objects' own voxels set to 0: the ring
 #   => padded label mask (same type as labels)
 
 def pad_objects(labels, n, included, merge=False, contact=1):  # labels -> padded (nearest object wins), merged
@@ -1833,90 +1834,6 @@ def pad_objects(labels, n, included, merge=False, contact=1):  # labels -> padde
         if not included:  # the ring: the objects' own voxels left out after merging
             out[labels != 0] = 0
     return out
-
-def merge_touching(labels, contact=1):  # -> new_label[label]: the smallest label of the touching group it is in
-    """
-    Two objects touch if a voxel of each shares a face (in x, y or z). They are merged if the faces they share are at
-    least (contact - 1) / 99 of the smaller one's surface (its faces meeting a voxel not its own, not counting faces on
-    the image's edge): contact 1 merges any objects that touch, 100 only one whose whole surface meets the other.
-    Objects merged with the same object are merged together. new_label[0] is 0; labels not merged map to themselves.
-    """
-    n_labels = int(labels.max(initial=0))
-    surface, a, b, shared = _contacts(labels, n_labels)
-    need = (min(max(int(contact), 1), 100) - 1) / 99
-    smaller = np.minimum(surface[a], surface[b])
-    keep = shared >= need * smaller
-    parent = np.arange(n_labels + 1, dtype=np.int64)
-    _join_pairs(parent, a[keep], b[keep])
-    return parent.astype(labels.dtype)
-
-@njit(cache=True, nogil=True)
-def _contacts(labels, n_labels):  # -> each label's surface faces; the touching pairs (a < b) and the faces they share
-    """
-    One pass over each voxel and its next neighbour in x, y and z: a face between two different labels adds to both
-    labels' surfaces (not to the background's), and, if neither is background, to the pair's shared faces.
-    """
-    z_len, y_len, x_len = labels.shape
-    surface = np.zeros(n_labels + 1, np.int64)
-    codes = np.empty(1024, np.int64)  # each shared face, as a * (n_labels + 1) + b
-    m = 0
-    for z in range(z_len):
-        for y in range(y_len):
-            for x in range(x_len):
-                a = np.int64(labels[z, y, x])
-                for step in range(3):
-                    if step == 0:
-                        if x + 1 == x_len:
-                            continue
-                        b = np.int64(labels[z, y, x + 1])
-                    elif step == 1:
-                        if y + 1 == y_len:
-                            continue
-                        b = np.int64(labels[z, y + 1, x])
-                    else:
-                        if z + 1 == z_len:
-                            continue
-                        b = np.int64(labels[z + 1, y, x])
-                    if a == b:
-                        continue
-                    if a:
-                        surface[a] += 1
-                    if b:
-                        surface[b] += 1
-                    if a and b:
-                        if m == len(codes):
-                            codes = _grow(codes)
-                        codes[m] = min(a, b) * (n_labels + 1) + max(a, b)
-                        m += 1
-    codes = np.sort(codes[:m])  # each pair's faces one after another
-    n_pairs = 0
-    for i in range(m):
-        if i == 0 or codes[i] != codes[i - 1]:
-            n_pairs += 1
-    pair_a = np.empty(n_pairs, np.int64)
-    pair_b = np.empty(n_pairs, np.int64)
-    shared = np.zeros(n_pairs, np.int64)
-    p = -1
-    for i in range(m):
-        if i == 0 or codes[i] != codes[i - 1]:  # a new pair
-            p += 1
-            pair_a[p], pair_b[p] = codes[i] // (n_labels + 1), codes[i] % (n_labels + 1)
-        shared[p] += 1
-    return surface, pair_a, pair_b, shared
-
-@njit(cache=True, nogil=True)
-def _join_pairs(parent, a, b):  # joins each pair's sets, then points every label straight at its root (smallest label)
-    for i in range(len(a)):
-        _union(parent, a[i], b[i])
-    for label in range(len(parent)):
-        parent[label] = _find(parent, label)
-
-@njit(cache=True, nogil=True)
-def _relabel(labels, new_label):  # each voxel's label replaced by new_label[label], in place (0 stays 0)
-    flat = labels.ravel()
-    for i in range(len(flat)):
-        if flat[i]:
-            flat[i] = new_label[flat[i]]
 
 @njit(cache=True, nogil=True)
 def _pad_planes(labels, n, included, out):  # pads each z slice: along x here, then along y (_pad_y)
@@ -1984,6 +1901,29 @@ def _pad_planes(labels, n, included, out):  # pads each z slice: along x here, t
                 x = nxt
         row_start[y_len] = m
         _pad_y(pt_x, pt_d, row_start, src, dst, reach)
+
+def merge_touching(labels, contact=1):  # -> new_label[label]: the smallest label of the touching group it is in
+    """
+    Two objects touch if a voxel of each shares a face (in x, y or z). They are merged if the faces they share are at
+    least (contact - 1) / 99 of the smaller one's surface (its faces meeting a voxel not its own, not counting faces on
+    the image's edge): contact 1 merges any objects that touch, 100 only one whose whole surface meets the other.
+    Objects merged with the same object are merged together. new_label[0] is 0; labels not merged map to themselves.
+    """
+    n_labels = int(labels.max(initial=0))
+    surface, a, b, shared = _contacts(labels, n_labels)
+    need = (min(max(int(contact), 1), 100) - 1) / 99
+    smaller = np.minimum(surface[a], surface[b])
+    keep = shared >= need * smaller
+    parent = np.arange(n_labels + 1, dtype=np.int64)
+    _join_pairs(parent, a[keep], b[keep])
+    return parent.astype(labels.dtype)
+
+@njit(cache=True, nogil=True)
+def _relabel(labels, new_label):  # each voxel's label replaced by new_label[label], in place (0 stays 0)
+    flat = labels.ravel()
+    for i in range(len(flat)):
+        if flat[i]:
+            flat[i] = new_label[flat[i]]
 
 @njit(cache=True, nogil=True)
 def _next_object(row, x):  # position of the next object voxel in a row from x (len(row) if none)
@@ -2061,6 +2001,67 @@ def _pad_y(pt_x, pt_d, row_start, src, out, reach):  # adds y to the nearest-obj
                     for q in range(q0, q1 + 1):
                         out[q, c] = label[i, j]
 
+@njit(cache=True, nogil=True)
+def _contacts(labels, n_labels):  # -> each label's surface faces; the touching pairs (a < b) and the faces they share
+    """
+    One pass over each voxel and its next neighbour in x, y and z: a face between two different labels adds to both
+    labels' surfaces (not to the background's), and, if neither is background, to the pair's shared faces.
+    """
+    z_len, y_len, x_len = labels.shape
+    surface = np.zeros(n_labels + 1, np.int64)
+    codes = np.empty(1024, np.int64)  # each shared face, as a * (n_labels + 1) + b
+    m = 0
+    for z in range(z_len):
+        for y in range(y_len):
+            for x in range(x_len):
+                a = np.int64(labels[z, y, x])
+                for step in range(3):
+                    if step == 0:
+                        if x + 1 == x_len:
+                            continue
+                        b = np.int64(labels[z, y, x + 1])
+                    elif step == 1:
+                        if y + 1 == y_len:
+                            continue
+                        b = np.int64(labels[z, y + 1, x])
+                    else:
+                        if z + 1 == z_len:
+                            continue
+                        b = np.int64(labels[z + 1, y, x])
+                    if a == b:
+                        continue
+                    if a:
+                        surface[a] += 1
+                    if b:
+                        surface[b] += 1
+                    if a and b:
+                        if m == len(codes):
+                            codes = _grow(codes)
+                        codes[m] = min(a, b) * (n_labels + 1) + max(a, b)
+                        m += 1
+    codes = np.sort(codes[:m])  # each pair's faces one after another
+    n_pairs = 0
+    for i in range(m):
+        if i == 0 or codes[i] != codes[i - 1]:
+            n_pairs += 1
+    pair_a = np.empty(n_pairs, np.int64)
+    pair_b = np.empty(n_pairs, np.int64)
+    shared = np.zeros(n_pairs, np.int64)
+    p = -1
+    for i in range(m):
+        if i == 0 or codes[i] != codes[i - 1]:  # a new pair
+            p += 1
+            pair_a[p], pair_b[p] = codes[i] // (n_labels + 1), codes[i] % (n_labels + 1)
+        shared[p] += 1
+    return surface, pair_a, pair_b, shared
+
+@njit(cache=True, nogil=True)
+def _join_pairs(parent, a, b):  # joins each pair's sets, then points every label straight at its root (smallest label)
+    for i in range(len(a)):
+        _union(parent, a[i], b[i])
+    for label in range(len(parent)):
+        parent[label] = _find(parent, label)
+
 
 ########################################################################################################################
 ###                                                                                                                  ###
@@ -2115,7 +2116,7 @@ def warm_up_numba():  # compiles every numba function the panels will use, on ti
         _group_by_label(np.ones((1, 2, 2), dtype=label_dtype))
     for label_dtype in (np.uint16, np.uint32):  # Pad objects on nuclei or foci layers, merging touching objects or not
         pad_objects(np.eye(4, dtype=label_dtype).reshape(1, 4, 4), 2, False)
-        pad_objects(np.eye(4, dtype=label_dtype).reshape(1, 4, 4), 1, False, merge=True, contact=1)
+        pad_objects(np.array([[[1, 2, 0, 3]]], dtype=label_dtype), 0, False, merge=True)  # 1 and 2 touch: merged
     for label_dtype in (np.uint8, np.uint16, np.uint32, np.int32, np.int64):  # contours of labels layers of these types
         _contours_2d(np.ones((8, 8), dtype=label_dtype), 2, label_dtype(0), label_dtype(np.iinfo(label_dtype).min))
     print(f"numba warm-up done in {time.time() - t0:.1f} s")
@@ -2265,7 +2266,8 @@ def _reflect(i, n):  # index i mirrored into 0..n-1, as scipy.ndimage's 'reflect
 #     4. layer_id, FociInfo                                          => settings record
 #     5. _add_result(mask, name, settings record)                    => 'Foci' labels layer
 #   Pad objects click -> pad_objects_widget(settings)
-#     1. pad_objects(objects labels, pixels, included, merge, contact) => padded mask (touching objects merged)
+#     1. pad_objects(objects labels, settings)                       => padded mask (touching objects merged with
+#                                                                       Merge objects ticked)
 #     2. layer_id, PadInfo                                           => settings record
 #     3. _add_result(mask, name, settings record)                    => 'Padded' labels layer
 #   Image dropdown changed        -> image_changed(panel, image name) => Channel choices, Threshold and size limits

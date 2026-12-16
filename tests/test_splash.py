@@ -43,7 +43,7 @@ def test_quits_when_main_process_ends():  # the main process ends without closin
 
 
 def test_start_failure_skipped(monkeypatch):  # a splash that can't be started: None, and closing None does nothing
-    def refuse(*args, **kwargs):
+    def refuse(*args, **kwargs):  # stands in for subprocess.Popen: can't start anything
         raise OSError("no Python to run")
     monkeypatch.setattr(splash.subprocess, "Popen", refuse)
     assert splash.start() is None

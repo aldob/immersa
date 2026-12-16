@@ -172,17 +172,6 @@ def _function(step_type):  # the function whose parameters are a step type's set
 def _setting_label(step_type, key):  # a setting's name as its widget shows it, e.g. 'Foci A' for Foci_A
     return step_type.options.get(key, {}).get("label", key.replace("_", " "))
 
-def link_enabled(settings, enabled_by):  # greys out each setting while its tick box is off (now and on each change)
-    """
-    settings: a magicgui panel or a pipeline step's settings; enabled_by: setting -> tick box (a StepType's enabled_by;
-    None: nothing). The setting keeps its value while greyed out (e.g. Pad objects' Contact while Merge objects is off).
-    """
-    for setting, box in (enabled_by or {}).items():
-        def update(*_, setting=setting, box=box):  # the setting enabled exactly while its tick box is on
-            settings[setting].enabled = bool(settings[box].value)
-        settings[box].changed.connect(update)
-        update()
-
 def setting_defaults(step_type):  # the step type's settings -> their defaults (Channel 0; inputs None)
     params = inspect.signature(_function(step_type)).parameters
     defaults = {}
@@ -334,6 +323,17 @@ def unique_name(name, taken):  # name if not taken, else the first of name [1], 
         i += 1
     return f"{name} [{i}]"
 
+def link_enabled(settings, enabled_by):  # greys out each setting while its tick box is off (now and on each change)
+    """
+    settings: a magicgui panel or a pipeline step's settings; enabled_by: setting -> tick box (a StepType's enabled_by;
+    None: nothing). The setting keeps its value while greyed out (e.g. Pad objects' Contact while Merge objects is off).
+    """
+    for setting, box in (enabled_by or {}).items():
+        def update(*_, setting=setting, box=box):  # the setting enabled exactly while its tick box is on
+            settings[setting].enabled = bool(settings[box].value)
+        settings[box].changed.connect(update)
+        update()
+
 
 ########################################################################################################################
 ###                                                                                                                  ###
@@ -360,7 +360,8 @@ def unique_name(name, taken):  # name if not taken, else the first of name [1], 
 #     place with that input not chosen.
 #   A step that can't run (step_problems) is flagged red: its header, with the reasons as the header's tooltip, and the
 #     box of each input not chosen. Until every flag is gone the pipeline can't be saved. A setting that needs a
-#     parent (Background normalise) is unticked and greyed out while its input's result has none.
+#     parent (Background normalise) is unticked and greyed out while its input's result has none, and a setting that
+#     needs a tick box (Pad objects' Contact: Merge objects) is greyed out while that box is off (link_enabled).
 #   Load and Save (bottom right) read and write a pipeline file. A successful save, or the load of a pipeline that can
 #     run, makes it Batch analyse's pipeline (on_pipeline).
 # Names are kept unique as napari keeps layer names unique: a name another step has gets [1], [2], ... added. A step
@@ -377,6 +378,7 @@ def unique_name(name, taken):  # name if not taken, else the first of name [1], 
 #        data step:  setting_defaults(step type)              => its function's defaults
 #     2. image step: unique_name(result name, the steps' names) => name
 #     3. _insert(position, step type, name, settings)         => _PipelineStep (expanded), in its half and the list
+#          |- link_enabled                                       settings greyed out while their tick box is off
 #     4. _default_refs(step, steps above, wanted names)       => the step's refs
 #     5. _refresh()                                           => numbers, headers, input choices, greying and flags
 #          |- step_problems                                      what stops each step running
@@ -1194,8 +1196,8 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
 #          |- _ImageMeasures(image, results, layers)          the measurements, each worked out once (group 6)
 #          |- for each table: its measure(measurements)    => the table's columns for this image
 #     3. every 250 ms: _tick()                             => finished images logged; counts, times and bar updated
-#          |- harmony.memory_warning()                        free memory low: logged and shown, once
 #          |- _save(_Output.add, image, measurements)         kept and written to the _incomplete files (writer)
+#          |- harmony.memory_warning("images")                free memory low: logged and shown, once
 #          |- _time_left                                      from the mean time per image so far and the images
 #                                                             still being analysed
 #     4. once every image has ended: _end_images()         => _save(_Output.finish, complete) (writer thread)
@@ -1640,8 +1642,8 @@ class BatchRun(QWidget):  # the progress window, which also runs the pipeline on
 #                                 then the columns of each of the result's per-object tables below, side by side. A
 #                                 column measuring what an earlier one did is left out (e.g. Foci_per_<result>'s size,
 #                                 also in <result>_properties)
-# Its per-object tables ("part" tables, measured but not saved themselves: combined_into is per_<result>_analysis)
-# are, for every result:
+# Its part tables (per-object tables measured for it but not saved themselves: combined_into is
+# per_<result>_analysis) are, for every result:
 #   <result>_properties           Size, Sum intensity and Intensity per pixel (mean) of each object, in the result's
 #                                 channel, raw (no background subtracted)
 # and, for every result that foci are found in (the parent of one or more Find foci results):
@@ -1653,7 +1655,7 @@ class BatchRun(QWidget):  # the progress window, which also runs the pipeline on
 # A focus belongs to the object holding most of its voxels (all of them, unless Out of bounds let it carry on outside
 # its object or it touches a neighbouring object; a tie goes to the lower label). Sizes are in voxels (of the whole
 # focus), intensities are sums over voxels. The data steps (DATA_STEP_TYPES), added in the pipeline window's Data
-# analysis half, add (the first two: part tables, in per_<result>_analysis):
+# analysis half, add (Foci counts: per-sample tables; the others: part tables, in per_<result>_analysis):
 #   Calculate intensity    <stat>_channel<#>_per_<result>, one column for each of Sum, Median and Mean ticked: that
 #                          of the chosen channel (numbered as in the panels' Channel) over each object. Background
 #                          normalise (results with a parent only) first subtracts the object's parent object's
@@ -1669,10 +1671,11 @@ class BatchRun(QWidget):  # the progress window, which also runs the pipeline on
 #                          of foci of A, how many share a voxel with a focus of B, and that as a %; and the same for B
 #                          with A (B's foci counted in A's parent's objects). A part table of per_<objects>_analysis;
 #                          its Summary is saved (Summary_Colocalisation_<A>_with_<B>_per_<objects>.csv)
-# Table kinds: "part" is a per-object table saved only as columns of per_<result>_analysis (its measure gives a value
-# per object for each column); "objects" has a row per object, with its file name, sample and label (it is
-# per_<result>_analysis, or a part table that also has a Summary); "thresholds" a row per sample; "histogram" a row per
-# number of foci. Means skip empty values. Names are made safe for file names, and unique (case ignored).
+# Table kinds: "part" is a part table with no Summary (its measure gives a value per object for each column, nothing
+# else); "objects" has a row per object, with its file name, sample and label: per_<result>_analysis itself, and the
+# part tables that have a Summary (Foci_per_<objects> and Colocalisation's, whose Summary counts the objects);
+# "thresholds" a row per sample; "histogram" a row per number of foci. Means skip empty values. Names are made safe
+# for file names, and unique (case ignored).
 #
 # FLOW (separate helpers, not one chain; "=>" is what each returns)
 #   plan_tables(steps)                 => the run's _Tables, in order, with unique file names
