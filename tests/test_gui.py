@@ -1184,6 +1184,64 @@ def test_slow_archive_read(app, harmony_archive, monkeypatch):  # a slow read: p
 
 
 
+def test_side_sliders(app, tmp_path):  # z and timepoint sliders upright left of the image; channels' under it
+    need(app, "started")
+    from qtpy.QtCore import QPoint, Qt
+    from qtpy.QtTest import QTest
+    from conftest import make_image
+    viewer, sliders = app.viewer, app.module.side_sliders
+    assert sliders is not None, "the sliders stayed under the image"
+    dims, column = sliders.dims, sliders.column
+    rows = dims.slider_widgets
+    assert viewer.dims.ndim == 4 and app.module.image_axes(viewer.layers[0]) == "CZYX"  # the first test image
+    channel, z = rows[0], rows[1]
+    assert channel.parentWidget() is dims and channel.slider.orientation() == Qt.Orientation.Horizontal
+    assert z.parentWidget() is column and z.slider.orientation() == Qt.Orientation.Vertical
+    assert z.slider.invertedAppearance() and dims.minimumHeight() == dims.SLIDERHEIGHT  # one row under the image
+    canvas = viewer.window._qt_viewer.canvas.native
+    window = viewer.window._qt_window
+    assert column.mapTo(window, QPoint(0, 0)).x() < canvas.mapTo(window, QPoint(0, 0)).x()  # left of the image
+    shot(window, "02b_side_sliders")
+    # the same behaviour as napari's: sliding, the step shown, typing a slice, click-to-jump (0 at the bottom), play
+    z.slider.setValue(3); wait(0.05)
+    assert viewer.dims.current_step[1] == 3
+    viewer.dims.set_current_step(1, 5); wait(0.05)
+    assert z.slider.value() == 5
+    type_into(z.curslice_label, "2")
+    assert viewer.dims.current_step[1] == 2
+    from qtpy.QtWidgets import QStyle, QStyleOptionSlider
+    option = QStyleOptionSlider()
+    z.slider.initStyleOption(option)
+    groove = z.slider.style().subControlRect(QStyle.ComplexControl.CC_ScrollBar, option,
+                                             QStyle.SubControl.SC_ScrollBarGroove, z.slider)
+    x = groove.center().x()
+    QTest.mouseClick(z.slider, Qt.MouseButton.LeftButton, pos=QPoint(x, groove.bottom() - 1)); wait(0.05)
+    bottom = viewer.dims.current_step[1]
+    QTest.mouseClick(z.slider, Qt.MouseButton.LeftButton, pos=QPoint(x, groove.top() + 1)); wait(0.05)
+    top = viewer.dims.current_step[1]
+    assert bottom == 0 and top == viewer.dims.nsteps[1] - 1
+    viewer.dims.set_current_step(1, 0)
+    QTest.mouseClick(z.play_button, Qt.MouseButton.LeftButton); wait(0.8)  # plays (napari's button acts on release)
+    assert viewer.dims.current_step[1] > 0
+    dims.stop(); wait(0.1)
+    viewer.dims.ndisplay = 3; wait(0.2)  # 3D: z is shown, not a slider (napari hides its row)
+    assert z.isHidden()
+    viewer.dims.ndisplay = 2; wait(0.2)
+    assert not z.isHidden()
+    # a time series: napari rebuilds the rows; timepoint and z upright, channel under the image
+    series = np.stack([make_image(5, (6, 512, 512), 6), make_image(6, (6, 512, 512), 6)])
+    path = tmp_path / "series.ome.tif"
+    tifffile.imwrite(path, series, ome=True, photometric="minisblack", metadata={"axes": "TCZYX"})
+    layer = viewer.open(str(path))[0]; wait(0.2)
+    rows = dims.slider_widgets
+    assert viewer.dims.ndim == 5 and [row.parentWidget() is column for row in rows[:3]] == [True, False, True]
+    assert rows[1].slider.orientation() == Qt.Orientation.Horizontal and dims.minimumHeight() == dims.SLIDERHEIGHT
+    viewer.layers.remove(layer); wait(0.2)  # as the tests before found it: the first image only
+    assert [row.parentWidget() is column for row in dims.slider_widgets[:2]] == [False, True]
+    # a napari not laid out as expected: nothing changed, None (napari's sliders stay under the image)
+    assert app.module.use_side_sliders(SimpleNamespace(window=SimpleNamespace())) is None
+
+
 def test_pixel_size(app, tmp_path):  # µm: an image's pixel size as its scale; results, shapes and the scale bar too
     need(app, "started")
     from conftest import make_image

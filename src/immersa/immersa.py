@@ -2,7 +2,7 @@
 # Immersa: finds nuclei and DNA damage foci in 3D confocal stacks in napari. Images are (z, y, x), or (channel, z, y, x)
 # with up to 4 channels, typically 10 x 2160 x 2160; 2D images are analysed as one z slice, and time series one
 # timepoint at a time (a .tif's axes are read from its metadata: see immersa_pipeline_tools.py's tif_layout). Started by
-# the immersa command, python immersa.py or napari immersa.py (main, group 13; the immersa command itself is in
+# the immersa command, python immersa.py or napari immersa.py (main, group 14; the immersa command itself is in
 # __main__.py).
 #   Find nuclei:     large blobs above a threshold in one channel                    -> 'Nuclei' labels layer
 #   Find foci:       small blobs above a threshold inside the nuclei (or any labels) -> 'Foci' labels layer
@@ -40,7 +40,8 @@
 #   10. FAST LABEL CONTOURS      faster drop-in for napari's contour drawing
 #   11. WIDGETS                  the three analysis panels, their dropdowns and headers
 #   12. BATCH ANALYSE            the analysis panels as pipeline steps, for immersa_pipeline_tools.py
-#   13. RUN                      main(): starts napari with the panels (Batch analyse and Harmony compile from
+#   13. SIDE SLIDERS             the z and timepoint sliders as vertical columns left of the image
+#   14. RUN                      main(): starts napari with the panels (Batch analyse and Harmony compile from
 #                                their own files) and Immersa's icon, opening any images given
 #
 # Conventions:
@@ -2678,7 +2679,154 @@ STEP_TYPES = (  # the image steps a pipeline can have, in the order the pipeline
 
 ########################################################################################################################
 ###                                                                                                                  ###
-###   13. RUN                                                                                                        ###
+###   13. SIDE SLIDERS                                                                                               ###
+###                                                                                                                  ###
+########################################################################################################################
+# napari shows a slider for each axis it doesn't display (timepoint, channel, z), as rows under the image. Here the
+# sliders other than channels' become vertical columns on the image's left (between it and the layer list), slice 0 at
+# the bottom; channel sliders stay under the image. napari has no setting for this, so its own slider rows (QtDims'
+# QtDimSliderWidgets) are moved and turned upright, not rebuilt: playing (and its speed and loop menu), typing a slice
+# or an axis name, click-to-jump and the keyboard shortcuts are napari's own and work as before.
+# This uses napari's internals (the viewer's layout, QtDims and its rows), so it is tied to the napari version the
+# installers pin (tests/test_gui.py checks it). If they aren't as expected, napari's sliders are left as they are,
+# under the image, and a line printed says why: the side sliders are never needed.
+# napari rebuilds every row when the number of axes changes (dims.events.ndim, before this group's handler, as QtDims
+# connects first), so the rows are placed again then, and whenever a layer is added or removed (which axis is a
+# channel may change: _channel_axes). napari still shows and hides each row (displayed axes, axes of one step), sizes
+# its labels, and plays; only the height it keeps for its rows under the image counts the rows left there.
+#
+# FLOW (in call order; called by main)
+#   use_side_sliders(viewer)
+#     SideSliders(viewer)                              (napari not laid out as expected: None, the reason printed)
+#     1. the canvas and an empty column side by side, where the canvas was (napari's QtViewer layout)
+#     2. QtDims' minimum height: _bottom_height in place of napari's (the rows left under the image only)
+#     3. dims ndim changed, layer added or removed -> _place()
+#     4. _place()                                      => each row in the column (upright) or under the image
+#          |- rows napari has dropped taken out of the column
+#          |- _channel_axes                               the viewer axes that are an image's channels
+#          |- _upright(row)                               its parts top to bottom, its slider vertical, 0 at the bottom
+#               |- _napari_dims_slider                       napari's minimum slider length
+#          |- _bottom_height                              QtDims kept as high as its rows under the image
+#   => the SideSliders (main keeps it), or None with napari's sliders left as they are
+
+def use_side_sliders(viewer):  # the sliders other than channels' as columns left of the image; None if napari differs
+    """
+    Returns the SideSliders (kept by main, so it isn't collected), or None with napari's sliders left under the
+    image and the reason printed (a napari other than the one the installers pin may be laid out otherwise).
+    """
+    try:
+        return SideSliders(viewer)
+    except (ValueError, AttributeError, TypeError) as error:
+        print(f"Immersa: the sliders stay under the image ({error})")
+        return None
+
+class SideSliders:  # napari's slider rows, other than channels', as vertical columns left of the image
+    def __init__(self, viewer):  # moves the canvas into a row with the column; ValueError if napari isn't as expected
+        """
+        napari's layout is checked before anything is moved, so a ValueError leaves the viewer as it was.
+        """
+        from qtpy.QtWidgets import QHBoxLayout, QWidget
+        qt_viewer = getattr(viewer.window, '_qt_viewer', None)
+        dims, canvas = getattr(qt_viewer, 'dims', None), getattr(getattr(qt_viewer, 'canvas', None), 'native', None)
+        layout = canvas.parentWidget().layout() if canvas is not None and canvas.parentWidget() else None
+        if dims is None or layout is None or layout.indexOf(canvas) < 0 or not hasattr(dims, 'slider_widgets'):
+            raise ValueError("napari's viewer isn't laid out as napari 0.10 lays it out")
+        self.viewer, self.dims = viewer, dims
+        # 1. the column and the canvas, side by side, in the canvas's place
+        self.column = QWidget()
+        column_layout = QHBoxLayout(self.column)
+        column_layout.setContentsMargins(2, 0, 2, 0)
+        column_layout.setSpacing(3)
+        holder = QWidget()
+        row = QHBoxLayout(holder)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(0)
+        index = layout.indexOf(canvas)
+        layout.removeWidget(canvas)
+        row.addWidget(self.column)
+        row.addWidget(canvas, 1)
+        layout.insertWidget(index, holder, 1)
+        # 2-3. QtDims' height for its rows under the image only; rows placed again when they change
+        dims._set_minimum_height = self._bottom_height  # (an instance attribute: napari calls it on itself)
+        viewer.dims.events.ndim.connect(self._place)
+        viewer.layers.events.inserted.connect(self._place)
+        viewer.layers.events.removed.connect(self._place)
+        self._place()
+
+    def _place(self, event=None):  # each slider row in the column (upright) or under the image (channels)
+        """
+        A row napari has dropped (it removes it from QtDims' layout only, and deletes it later) is taken out of the
+        column first, so it never shows there.
+        """
+        layout = self.column.layout()
+        for i in reversed(range(layout.count())):
+            row = layout.itemAt(i).widget()
+            if row is not None and not any(row is current for current in self.dims.slider_widgets):
+                layout.removeWidget(row)
+                row.hide()
+        channels = self._channel_axes()
+        for axis, row in enumerate(self.dims.slider_widgets):
+            if axis in channels:
+                if row.parentWidget() is not self.dims:
+                    self._upright(row, False)
+                    self.dims.layout().addWidget(row)
+            elif row.parentWidget() is not self.column:
+                self._upright(row, True)
+                self.column.layout().addWidget(row)
+        self._bottom_height()
+
+    def _channel_axes(self):  # the viewer axes that are a channel axis of an image layer (image_axes)
+        axes = set()
+        ndim = self.viewer.dims.ndim
+        for layer in self.viewer.layers:
+            if isinstance(layer, napari.layers.Image):
+                try:
+                    letters = image_axes(layer)
+                except ValueError:  # not 2D to 5D: no channel axis known
+                    continue
+                if 'C' in letters:
+                    axes.add(ndim - layer.ndim + letters.index('C'))  # layers line up on their last axes
+        return axes
+
+    @staticmethod
+    def _upright(row, upright):  # a slider row's parts top to bottom, its slider vertical (0 at the bottom), or back
+        from qtpy.QtCore import Qt
+        from qtpy.QtWidgets import QBoxLayout, QSizePolicy, QWidget
+        row.layout().setDirection(QBoxLayout.Direction.TopToBottom if upright else QBoxLayout.Direction.LeftToRight)
+        slider = row.slider
+        slider.setOrientation(Qt.Orientation.Vertical if upright else Qt.Orientation.Horizontal)
+        slider.setInvertedAppearance(upright)  # slice 0 at the bottom (napari's click-to-jump follows it)
+        slider.setInvertedControls(upright)  # the wheel and arrow keys move it the way it looks
+        # napari's minimum slider width is for a row: a column has it as its minimum height instead
+        length = getattr(_napari_dims_slider(), 'SLIDER_MINIMUM_WIDTH', 150)
+        slider.setMinimumWidth(0 if upright else length)
+        slider.setMinimumHeight(length if upright else 0)
+        separator = row.findChild(QWidget, 'slice_label_sep')
+        if separator is not None:  # the line between the slice and the total: across the column, or upright in a row
+            if upright:
+                separator.setFixedSize(14, 1)
+            else:
+                separator.setFixedSize(1, 14)
+        row.setSizePolicy(QSizePolicy.Policy.Fixed if upright else QSizePolicy.Policy.Preferred,
+                          QSizePolicy.Policy.Expanding if upright else QSizePolicy.Policy.Fixed)
+
+    def _bottom_height(self):  # QtDims' minimum height: napari's, counting only the rows shown under the image
+        self.dims._update_slider_height()
+        shown = sum(1 for row, displayed in zip(self.dims.slider_widgets, self.dims._displayed_sliders)
+                    if displayed and row.parentWidget() is self.dims)
+        self.dims.setMinimumHeight(int(shown * self.dims.SLIDERHEIGHT))
+
+def _napari_dims_slider():  # napari's slider row module (its SLIDER_MINIMUM_WIDTH); None if it has moved
+    try:
+        from napari._qt.widgets import qt_dims_slider
+        return qt_dims_slider
+    except ImportError:
+        return None
+
+
+########################################################################################################################
+###                                                                                                                  ###
+###   14. RUN                                                                                                        ###
 ###                                                                                                                  ###
 ########################################################################################################################
 # main() starts Immersa. It runs from the immersa command (installed with pip: see README.md; __main__.py reads the
@@ -2690,26 +2838,27 @@ STEP_TYPES = (  # the image steps a pipeline can have, in the order the pipeline
 #    2. use_fast_contours()                            faster contour drawing
 #    3. napari.Viewer()                                opens napari
 #    4. use_immersa_icon(viewer)                       Immersa's icon (immersa.ico) in place of napari's logo
-#    5. tiny labels layer added, removed               loads napari's labels code now rather than on the first click
-#    6. pipeline.BatchPanel(STEP_TYPES, PANEL_WIDTH,   the Batch analyse panel
+#    5. use_side_sliders(viewer)                       the z and timepoint sliders as columns left of the image
+#    6. tiny labels layer added, removed               loads napari's labels code now rather than on the first click
+#    7. pipeline.BatchPanel(STEP_TYPES, PANEL_WIDTH,   the Batch analyse panel
 #                           view_harmony_image)
-#    7. harmony.CompilePanel(on_compiled,              the Harmony compile panel. on_compiled is batch_panel.
+#    8. harmony.CompilePanel(on_compiled,              the Harmony compile panel. on_compiled is batch_panel.
 #                            view_harmony_image)       set_image_folder: a compile that writes every file makes its
 #                                                      output folder Batch analyse's image folder. Both panels' layout
 #                                                      windows add an image with View image by view_harmony_image
-#    8. panels laid out                                the three analysis panels, then Batch analyse and Harmony
+#    9. panels laid out                                the three analysis panels, then Batch analyse and Harmony
 #                                                      compile, in a scroll area, each under a header button that
 #                                                      shows or hides it (_show_panel; hidden at start), with
 #                                                      dividers between them
-#    9. events connected                               layer added -> fit_layer_units (first: before napari's own);
+#   10. events connected                               layer added -> fit_layer_units (first: before napari's own);
 #                                                      tick boxes -> the settings they enable (pipeline.
 #                                                      link_enabled); Image dropdowns -> image_changed; layers added /
 #                                                      removed / renamed -> update_dropdowns
-#   10. scroll area docked on the right                PANEL_WIDTH wide to start
-#   11. the images given opened                        each one's 'inserted' event fills the dropdowns
-#   12. on_ready queued                                called once the event loop starts, i.e. the window is drawn
+#   11. scroll area docked on the right                PANEL_WIDTH wide to start
+#   12. the images given opened                        each one's 'inserted' event fills the dropdowns
+#   13. on_ready queued                                called once the event loop starts, i.e. the window is drawn
 #                                                      (the immersa command's: closes the splash, splash.py)
-#   13. napari.run()
+#   14. napari.run()
 
 ICON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "immersa.ico")  # the app icon, 16 to 256 px
 
@@ -2743,10 +2892,11 @@ def view_harmony_image(name, data, notes, pixel_size):  # a Harmony field from a
 
 def main(images=(), on_ready=None):  # starts Immersa: napari with the panels docked, the image files given opened
     """
-    viewer, batch_panel and harmony_panel are module globals: the panels' functions use viewer (e.g. viewer.layers).
+    viewer, batch_panel and harmony_panel are module globals: the panels' functions use viewer (e.g. viewer.layers);
+    side_sliders keeps the SideSliders (or None) alive.
     on_ready(): called once everything is made and the event loop has started (the immersa command closes its splash).
     """
-    global viewer, batch_panel, harmony_panel
+    global viewer, batch_panel, harmony_panel, side_sliders
     from qtpy.QtWidgets import QWidget, QVBoxLayout, QFrame, QScrollArea, QPushButton
     from qtpy.QtCore import Qt, QTimer
 
@@ -2756,6 +2906,7 @@ def main(images=(), on_ready=None):  # starts Immersa: napari with the panels do
 
     viewer = napari.Viewer(title="Immersa")
     use_immersa_icon(viewer)
+    side_sliders = use_side_sliders(viewer)  # the z and timepoint sliders left of the image (group 13)
 
     # add and remove a tiny labels layer: napari's first labels layer loads ~0.3 s of modules, so this moves that wait
     # off the first click. Done before the events are connected, so the widgets don't see it
