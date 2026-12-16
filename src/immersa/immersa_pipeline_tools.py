@@ -903,7 +903,10 @@ def _image_count(images):  # '7 images', or '12 images from 4 files' when time s
     return text if n_files == len(images) else f"{text} from {n_files} file{'s' if n_files != 1 else ''}"
 
 class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for the magicgui panels
-    def __init__(self, step_types, panel_width):  # step_types: the image step types; panel_width: the dock's width
+    def __init__(self, step_types, panel_width, on_view=None):  # step_types: image step types; panel_width: dock width
+        """
+        on_view: the Harmony layout window's View image (immersa_harmony_tools.py's LayoutWindow; None: no such row).
+        """
         self._step_types = tuple(step_types) + DATA_STEP_TYPES
         self._panel_width = panel_width
         self._pipeline_path = None  # the chosen pipeline file (None until one is chosen)
@@ -914,7 +917,8 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
         self._running = False
 
         self.native = QWidget()
-        self._archive = harmony.ArchiveChoice(self.native, "Batch analyse", True)  # ticked: the archive and layout
+        # ticked: the archive and layout
+        self._archive = harmony.ArchiveChoice(self.native, "Batch analyse", True, on_view)
         self._archive.changed.connect(self._show_harmony)
         grid = QGridLayout(self.native)
         edit, load = QPushButton("Edit pipeline"), QPushButton("Load pipeline")

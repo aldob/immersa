@@ -10,13 +10,16 @@
 # ChannelID order; planes are always flatfield corrected with the archive's profiles. Harmony 4.x archives are not
 # read.
 #   Harmony compile panel: archive, layout, Compile!, Threads                   -> in the main window's dock
-#   Layout window:         plates (left), the selected plate's wells (right)    -> layout .csv file
+#   Layout window:         plates (left), the selected plates' wells (right)    -> layout .csv file; View image:
+#                                                                                  a field as an image in napari
 #   Summary window:        each plate and well name, with its wells and images  -> shown on layout save / load
 #   Progress window:       files written / total, time taken and left, bar, log -> OME-TIFF files and compile log
 #
 # OVERALL FLOW
 #   folder chosen in either panel --> ArchiveChoice.choose --[reading thread]--> read_archive --> the panel's archive
 #   Edit layout click             --> LayoutWindow --[Save / Load]--> layout .csv ----> the panel's layout, summary
+#   View image Add click          --> field_image --[reading thread]--> read_field --> on_view: an image layer in
+#                                     napari's viewer (immersa.py's view_harmony_image)
 #   Load layout click             --> read_layout ------------------------------------> the panel's layout, summary
 #   Batch analyse Run! (ticked)   --> HarmonySource(archive, layout) --> BatchRun, which reads each image with
 #                                     HarmonySource.read on its worker threads
@@ -72,9 +75,10 @@ import tifffile  # reads the archive's planes and writes the OME-TIFF files
 from napari.utils.notifications import show_error, show_warning
 from qtpy.QtCore import QEvent, QObject, QPointF, QRectF, Qt, QTimer, Signal
 from qtpy.QtGui import QColor, QFontDatabase, QPainter, QPalette, QPen
-from qtpy.QtWidgets import (QAbstractItemView, QApplication, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
-                            QLineEdit, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
-                            QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QToolTip, QVBoxLayout, QWidget)
+from qtpy.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
+                            QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea,
+                            QSizePolicy, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QToolTip, QVBoxLayout,
+                            QWidget)
 from superqt import QElidingLabel  # a label that shortens its text with '...' to fit (superqt comes with napari)
 
 
@@ -732,12 +736,25 @@ def read_layout(path, plates):  # layout .csv -> (Layout, warnings); LayoutError
 # timepoint, named <well name>_<plate name>_t<k>_<n>.tiff (k = 1, 2, ... in timepoint order), so each timepoint is a
 # sample of its own.
 #
+# The layout window's View image lists the fields of the selected wells by well and number, 'A1_1', 'A1_2', ... (the
+# number counting the well's own fields), short whatever the names; a field viewed is named as above (without _t<k>
+# and .tiff: it is viewed with every timepoint), or for an excluded well '<well name>_<plate name> field <k>'.
+#
 # FLOW (in call order; called by the panel at Compile! / Run!)
 #   catalogue(plates, layout, flatfield, split_timepoints)
-#     for each plate, each well not excluded, each of its fields, (split_timepoints) each timepoint:
-#       planes and time offsets looked up by (well, field, plane, channel, timepoint) => Field
+#     1. _numbered_fields(plates, layout)       => each field of each well not excluded, with its names and n
+#     2. for each, (split_timepoints) each timepoint:
+#        _field(plate, well, field, timepoints, name, profiles) => Field: planes and time offsets looked up by
+#                                                  (well, field, plane, channel, timepoint)
 #   => [Field], in plate, well, field and timepoint order
 # FLOW (separate helpers; "=>" is what each returns)
+#   viewable_fields(plates, layout, plate, wells) => [(label, image name, tooltip, excluded, well, field)] of the
+#                                                  wells' fields
+#                                                  called by the layout window's View image (group 5)
+#     |- _numbered_fields                         the names of the fields of wells not excluded
+#   field_image(plate, well, field, name, flatfield) => one Field with every timepoint, for viewing
+#                                                  called by the layout window's Add (group 5)
+#     |- _field
 #   images_in(plate, well, split_timepoints)        => the number of images a well gives
 #   layout_summary(plates, layout, split_timepoints) => [(plate name, well name, wells, images)], in catalogue order
 #                                                      called by the summary window (group 5)
@@ -762,10 +779,23 @@ def catalogue(plates, layout=None, flatfield=False, split_timepoints=False):  # 
     Batch analyse; else one Field per field with every timepoint.
     """
     layout = layout or default_layout(plates)
-    fields, counts = [], {}  # counts: (plate name, well name) -> fields named so far
-    for plate in plates:
+    fields = []
+    for plate, well, field_id, name, plate_name, n in _numbered_fields(plates, layout):
         profiles = [plate.flatfield.get(ch) for ch in plate.channel_ids] if flatfield else []
         split = split_timepoints and len(plate.time_ids) > 1
+        timepoints = [[t] for t in plate.time_ids] if split else [plate.time_ids]
+        for k, times in enumerate(timepoints, 1):
+            time_part = f"_t{k}" if split else ""
+            fields.append(_field(plate, well, field_id, times, f"{name}_{plate_name}{time_part}_{n}.tiff", profiles))
+    return fields
+
+def _numbered_fields(plates, layout):  # each field of each well not excluded -> (plate, well, FieldID, names, n)
+    """
+    Yields (plate, well, FieldID, well name, plate name, n) in plate, well and field order, n counting the fields of
+    every well with that well name and plate name so far (catalogue's numbering).
+    """
+    counts = {}  # (plate name, well name) -> fields named so far
+    for plate in plates:
         plate_name = clean_name(layout.plate_names.get(plate.guid, plate.name)) or plate.guid
         for well in plate.wells:
             if (plate.guid, well) in layout.excluded:
@@ -773,16 +803,46 @@ def catalogue(plates, layout=None, flatfield=False, split_timepoints=False):  # 
             name = well_name(layout, plate.guid, well)
             for field_id in plate.field_ids[well]:
                 n = counts[(plate_name, name)] = counts.get((plate_name, name), 0) + 1
-                timepoints = [[t] for t in plate.time_ids] if split else [plate.time_ids]
-                for k, times in enumerate(timepoints, 1):
-                    planes = [[[plate.images.get((well, field_id, plane, ch, t)) for plane in plate.plane_ids]
-                               for ch in plate.channel_ids] for t in times]
-                    offsets = [[[plate.time_offsets.get((well, field_id, plane, ch, t)) for plane in plate.plane_ids]
-                                for ch in plate.channel_ids] for t in times]
-                    time_part = f"_t{k}" if split else ""
-                    fields.append(Field(f"{name}_{plate_name}{time_part}_{n}.tiff", planes, offsets,
-                                        list(plate.channel_names), plate.voxel_size, profiles, plate.images_dir))
-    return fields
+                yield plate, well, field_id, name, plate_name, n
+
+def _field(plate, well, field_id, times, name, profiles):  # one field at these TimepointIDs -> Field
+    planes = [[[plate.images.get((well, field_id, plane, ch, t)) for plane in plate.plane_ids]
+               for ch in plate.channel_ids] for t in times]
+    offsets = [[[plate.time_offsets.get((well, field_id, plane, ch, t)) for plane in plate.plane_ids]
+                for ch in plate.channel_ids] for t in times]
+    return Field(name, planes, offsets, list(plate.channel_names), plate.voxel_size, profiles, plate.images_dir)
+
+def viewable_fields(plates, layout, plate, wells):  # View image's list -> [(label, name, tip, excluded, well, field)]
+    """
+    The fields of these wells of one plate, in well and field order: the label shown ('A1_2': the well's second
+    field), the image name a viewed field gets (its file name without .tiff, or for an excluded well '<well name>_
+    <plate name> field <k>'), its tooltip (the name, ' (excluded)' for an excluded well's, and the number of
+    timepoints of a plate with more than one), whether its well is excluded, the well and its FieldID.
+    """
+    wells = set(wells)
+    named = {(well, field_id): f"{name}_{plate_name}_{n}"
+             for p, well, field_id, name, plate_name, n in _numbered_fields(plates, layout)
+             if p is plate and well in wells}
+    plate_name = clean_name(layout.plate_names.get(plate.guid, plate.name)) or plate.guid
+    times = f", {len(plate.time_ids)} timepoints" if len(plate.time_ids) > 1 else ""
+    entries = []
+    for well in plate.wells:
+        if well not in wells:
+            continue
+        row, column = well_position(well)
+        for k, field_id in enumerate(plate.field_ids[well], 1):
+            label = f"{row_label(row)}{column}_{k}"
+            name = named.get((well, field_id))
+            if name is None:  # an excluded well: not named by catalogue
+                name = f"{well_name(layout, plate.guid, well)}_{plate_name} field {k}"
+                entries.append((label, name, f"{name} (excluded){times}", True, well, field_id))
+            else:
+                entries.append((label, name, name + times, False, well, field_id))
+    return entries
+
+def field_image(plate, well, field_id, name, flatfield=True):  # one field with every timepoint -> Field, for viewing
+    profiles = [plate.flatfield.get(ch) for ch in plate.channel_ids] if flatfield else []
+    return _field(plate, well, field_id, plate.time_ids, name, profiles)
 
 def images_in(plate, well, split_timepoints=False):  # the number of images (files, or Batch analyse images) of a well
     times = len(plate.time_ids) if split_timepoints and len(plate.time_ids) > 1 else 1
@@ -828,7 +888,7 @@ def layout_totals(plates, layout, split_timepoints=False):  # (plates, wells, im
 # The result is rounded and clipped to 0-65535 (uint16). The maps depend only on the profile and the image size, so
 # FlatfieldMaps works each out once and shares it between threads.
 #
-# FLOW (in call order; called by the panel's worker threads)
+# FLOW (in call order; called by the panels' worker threads, and the layout window's reading thread for View image)
 #   read_field(field, maps, finder)
 #     for each timepoint, channel and plane:
 #       tifffile.imread(plane file)                    => plane (not listed: noted, left blank)
@@ -946,23 +1006,36 @@ def flatfield_correction(image, maps):  # 2D plane -> flatfield corrected plane 
 ###                                                                                                                  ###
 ########################################################################################################################
 # The window that makes a layout (group 2), laid out like the pipeline window: two columns.
-#   Plates (left): a header per plate, as the pipeline window's functions, selected one at a time; a repeated name gets
-#     its measurement's start (date and time, to the minute) added, and a plate whose wells are all excluded is named
-#     in red. Under them, Plate name renames the selected plate
-#     (empty: Harmony's name). Several plates may share a name: their wells' fields are then named, and analysed,
-#     together.
-#   The selected plate (right): its wells as a grid of circles (PlateGrid), its size from the archive's index, rows
-#     A, B, ... and columns 1, 2, ..., with a box above each column, beside each row and in the corner. Clicking a
-#     well selects it; Ctrl- or Shift-click adds it to (or takes it from) the selection; dragging selects a rectangle
-#     of wells; a column or row box selects the column or row (dragging across boxes selects several), and the corner
-#     box every well. Only imaged wells can be selected: the others are drawn as outlines. Selected wells are filled in
-#     napari's theme colour for the current layer, excluded wells in red. Hovering over a well shows its name.
-#     Under the grid, Well name has NAME_PARTS boxes: each shows the part the selected wells share ('various' if they
-#     differ); typing in a box and pressing Enter (or leaving it) sets that part for every selected well, and leaves
-#     the other parts as they are. So one part can be set for a column, then another for a row. Exclude leaves the
-#     selected wells out (Include, when all of them are already out, puts them back); with no well selected, it is
-#     Exclude all (or Include all) and does the same for every imaged well of the plate. The counts say how many plates,
-#     wells and images are used (images: files for Harmony compile; for Batch analyse, each timepoint counts).
+#   Plates (left): a header per plate, as the pipeline window's functions; a repeated name gets its measurement's start
+#     (date and time, to the minute) added, and a plate whose wells are all excluded is named in red. Clicking a header
+#     selects that plate; Ctrl-click adds a plate to the selection (or takes it out, the last one staying) and Shift-
+#     click selects every plate from the one last clicked, both keeping the wells selected, so names and exclusions can
+#     be set on several plates at once. Under them, Plate name renames every selected plate (empty: each one's Harmony
+#     name; 'various' while they differ). Several plates may share a name: their wells' fields are then named, and
+#     analysed, together.
+#   The selected plates (right): their wells as one grid of circles (PlateGrid), the size of the largest plate's (from
+#     the archive's index), rows A, B, ... and columns 1, 2, ..., with a box above each column, beside each row and in
+#     the corner; a well of it stands for that well on every selected plate that imaged it. Clicking a well selects it;
+#     Ctrl- or Shift-click adds it to (or takes it from) the selection; dragging selects a rectangle of wells; a column
+#     or row box selects the column or row (dragging across boxes selects several), and the corner box every well. Only
+#     wells imaged (on any selected plate) can be selected: the others are drawn as outlines. Selected wells are filled
+#     in napari's theme colour for the current layer; excluded wells in red, or ringed in red when excluded on some of
+#     the selected plates only. Hovering over a well shows its name ('various names' if the plates' differ) and on how
+#     many plates it was imaged.
+#     Under the grid, Well name has NAME_PARTS boxes: each shows the part the selected wells share on the selected
+#     plates ('various' if they differ); typing in a box and pressing Enter (or leaving it) sets that part for every
+#     selected well on every selected plate that imaged it (_keys), and leaves the other parts as they are. So one part
+#     can be set for a column, then another for a row. Exclude leaves those wells out (Include, when all of them are
+#     already out, puts them back); with no well selected, it is Exclude all (or Include all) and does the same for
+#     every imaged well of the selected plates. The counts say how many plates, wells and images are used (images: files
+#     for Harmony compile; for Batch analyse, each timepoint counts).
+#   View image (top right, beside the title; only if the panel gave on_view) lists the selected wells' images, by well
+#     and number with each one's name as its tooltip (viewable_fields, group 3), excluded wells' too, in red, so they
+#     can be checked before being left out; one plate's only (greyed out with several selected: the labels name wells,
+#     not plates). Add reads the chosen one in a thread of its own (one at a time; the button says 'Loading...'),
+#     flatfield corrected as Batch analyse and Harmony compile read it, with every timepoint, and hands it to on_view,
+#     which immersa.py makes an image layer of. Its timer collects the read every 250 ms, so the thread never touches a
+#     widget, and napari keeps responding while planes come over the network.
 #   Load and Save (bottom right, then Close) read and write a layout file. Either makes the file the panel's layout
 #     (on_layout), as the pipeline window's Load and Save make a pipeline Batch analyse's; the panel then shows the
 #     summary window (SummaryWindow): each plate name and well name with its wells and images. Changes not saved stay
@@ -970,20 +1043,34 @@ def flatfield_correction(image, maps):  # 2D plane -> flatfield corrected plane 
 # Closing the window only hides it: the panel shows it again as it was (until another archive is chosen).
 #
 # FLOW (in call order)
-#   panel's Edit layout click   -> LayoutWindow(plates, layout, split_timepoints, on_layout, folder) (first click)
-#                                    |- _header                         a header per plate
-#                                    |- PlateGrid                       the selected plate's wells
-#   plate header click          -> _select_plate(plate)              => grid shows it, selection cleared; _refresh
-#   Plate name left / Enter     -> _rename_plate()                    => the plate's name (clean_name); _refresh
+#   panel's Edit layout click   -> LayoutWindow(plates, layout, split_timepoints, on_layout, folder, on_view)
+#                                    |- _header                         a header per plate         (first click only)
+#                                    |- PlateGrid                       the selected plates' wells
+#   plate header click          -> _select_plate(plate)              => the selected plates (Ctrl / Shift: several);
+#                                                                        selection_changed -> _refresh
+#                                    |- _index_of                       plates by position
+#                                    |- PlateGrid.set_plates            the grid shows them (wells kept: Ctrl / Shift)
+#   Plate name left / Enter     -> _rename_plate()                    => each selected plate's name (clean_name);
+#                                                                        _refresh
 #   grid clicked / dragged      -> PlateGrid mouse events            => its selection; selection_changed -> _refresh
 #                                    |- _hit                            what is under the mouse: well, row, column, all
 #                                    |- _select_to                      the selection from where the drag began
-#   Well name box left / Enter  -> _set_part(i)                       => part i of each selected well; _refresh
-#   Exclude / Include click     -> _exclude()                         => the selected wells (none: the plate's) left
-#                                                                        out or put back
+#   Well name box left / Enter  -> _set_part(i)                       => part i of the selected wells, on each
+#                                                                        selected plate that imaged them; _refresh
+#                                    |- _keys                           (GUID, well) of those wells
+#   Exclude / Include click     -> _exclude()                         => the selected wells (none: every well) of the
+#                                                                        selected plates left out or put back
+#                                    |- _keys(every=True)               (GUID, well) of those wells
 #   Close click                 -> close()                            => the window hidden, as it is
 #   any change                  -> _refresh()                         => headers, grid, name boxes, Exclude, counts
 #                                    |- layout_totals                   plates, wells and images used
+#                                    |- _refresh_view                   View image's list and Add
+#                                         |- viewable_fields               the selected wells' images: labels, names
+#   Add click                   -> _view()
+#     1. field_image(plate, well, field, name)                       => Field with every timepoint, flatfield profiles
+#     2. in a thread of its own: _read_view(field)                   => (name, array and notes, or the error), queued
+#          |- read_field(field, maps, finder)                           its planes, flatfield corrected (group 4)
+#     3. every 250 ms: _poll_view()                                   => on_view(name, array, notes); an error: message
 #   Save click                  -> _save()
 #     1. write_layout(path, layout, plates)                          => layout .csv
 #     2. on_layout(path, copy of the layout)                          => the panel's layout; the panel shows
@@ -1032,12 +1119,14 @@ def _bold(text):  # a bold label: a column's title
     label.setStyleSheet("font-weight: bold;")
     return label
 
-class PlateGrid(QWidget):  # a plate's wells as a grid of circles, with row, column and corner boxes, to select wells
+class PlateGrid(QWidget):  # plates' wells as one grid of circles, with row, column and corner boxes, to select wells
     selection_changed = Signal()  # sent whenever the selection changes
 
     def __init__(self, highlight, parent=None):  # highlight: the colour of selected wells
         super().__init__(parent)
-        self.plate, self.layout = None, None  # the plate shown, and the layout giving its names and exclusions
+        self.plates, self.layout = [], None  # the plates shown, and the layout giving their names and exclusions
+        self.rows = self.columns = 0  # the grid's size: the largest of the plates'
+        self.imaged = set()  # the wells imaged on any of the plates
         self.selection = set()  # the selected wells ('r01c01', ...): imaged ones only
         self._highlight = QColor(highlight)
         self._drag = None  # while the mouse is held: (kind, where it began, the selection before)
@@ -1047,9 +1136,15 @@ class PlateGrid(QWidget):  # a plate's wells as a grid of circles, with row, col
         self.setMinimumSize(260, 180)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
-    def set_plate(self, plate, layout):  # shows a plate, with nothing selected
-        self.plate, self.layout = plate, layout
-        self.selection = set()
+    def set_plates(self, plates, layout, keep=False):  # shows plates as one grid; keep: the selection (else none)
+        """
+        A well of the grid stands for that well on each plate that imaged it. keep: wells selected stay selected if any
+        of the plates imaged them (adding a plate to the selection keeps the wells chosen).
+        """
+        self.plates, self.layout = list(plates), layout
+        self.rows, self.columns = max(p.rows for p in plates), max(p.columns for p in plates)
+        self.imaged = set().union(*(p.field_ids for p in plates))
+        self.selection = self.selection & self.imaged if keep else set()
         self.update()
         self.selection_changed.emit()
 
@@ -1057,20 +1152,20 @@ class PlateGrid(QWidget):  # a plate's wells as a grid of circles, with row, col
         metrics = self.fontMetrics()
         x0 = metrics.horizontalAdvance("AF") + 10
         y0 = metrics.height() + 8
-        cell = min((self.width() - x0 - 2) / self.plate.columns, (self.height() - y0 - 2) / self.plate.rows)
+        cell = min((self.width() - x0 - 2) / self.columns, (self.height() - y0 - 2) / self.rows)
         return x0, y0, max(cell, 4.0)
 
     def _cell(self, point, clamp=False):  # (row, column) under a point, counted from 1; clamp: the nearest one
         x0, y0, cell = self._geometry()
         row, column = math.floor((point.y() - y0) / cell) + 1, math.floor((point.x() - x0) / cell) + 1
         if clamp:
-            row, column = min(max(row, 1), self.plate.rows), min(max(column, 1), self.plate.columns)
+            row, column = min(max(row, 1), self.rows), min(max(column, 1), self.columns)
         return row, column
 
     def _hit(self, point):  # what is under a point: ('all', None), ('row', r), ('column', c), ('well', (r, c)) or None
         x0, y0, _ = self._geometry()
         row, column = self._cell(point)
-        rows_ok, columns_ok = 1 <= row <= self.plate.rows, 1 <= column <= self.plate.columns
+        rows_ok, columns_ok = 1 <= row <= self.rows, 1 <= column <= self.columns
         if point.x() < x0 and point.y() < y0:
             return ("all", None)
         if point.y() < y0 and columns_ok:
@@ -1081,11 +1176,11 @@ class PlateGrid(QWidget):  # a plate's wells as a grid of circles, with row, col
             return ("well", (row, column))
         return None
 
-    def _imaged(self, rows, columns):  # the imaged wells in these rows and columns
-        return {well_id(r, c) for r in rows for c in columns if well_id(r, c) in self.plate.field_ids}
+    def _imaged(self, rows, columns):  # the imaged wells (on any of the plates) in these rows and columns
+        return {well_id(r, c) for r in rows for c in columns if well_id(r, c) in self.imaged}
 
     def mousePressEvent(self, event):  # a click: starts a selection from the well, box or corner under the mouse
-        if self.plate is None or event.button() != Qt.MouseButton.LeftButton:
+        if not self.plates or event.button() != Qt.MouseButton.LeftButton:
             return
         adding = bool(event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier))
         hit = self._hit(_point(event))
@@ -1113,7 +1208,7 @@ class PlateGrid(QWidget):  # a plate's wells as a grid of circles, with row, col
         A Ctrl / Shift-click (no drag) on wells that are all selected already takes them out of the selection.
         """
         kind, start, before = self._drag
-        rows, columns = range(1, self.plate.rows + 1), range(1, self.plate.columns + 1)
+        rows, columns = range(1, self.rows + 1), range(1, self.columns + 1)
         if kind == "row":
             rows = range(min(start, end), max(start, end) + 1)
         elif kind == "column":
@@ -1130,7 +1225,7 @@ class PlateGrid(QWidget):  # a plate's wells as a grid of circles, with row, col
         self.selection_changed.emit()
 
     def paintEvent(self, event):  # draws the boxes and the wells
-        if self.plate is None:
+        if not self.plates:
             return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -1144,48 +1239,61 @@ class PlateGrid(QWidget):  # a plate's wells as a grid of circles, with row, col
         painter.setBrush(box)
         painter.setPen(outline)
         painter.drawRect(QRectF(1.5, 1.5, x0 - 4, y0 - 4))  # the corner box: every well
-        for column in range(1, self.plate.columns + 1):
+        for column in range(1, self.columns + 1):
             rect = QRectF(x0 + (column - 1) * cell + 1.5, 1.5, cell - 3, y0 - 4)
             painter.setPen(outline)
             painter.drawRect(rect)
             painter.setPen(text)
             painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, str(column))
-        for row in range(1, self.plate.rows + 1):
+        for row in range(1, self.rows + 1):
             rect = QRectF(1.5, y0 + (row - 1) * cell + 1.5, x0 - 4, cell - 3)
             painter.setPen(outline)
             painter.drawRect(rect)
             painter.setPen(text)
             painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, row_label(row))
         radius = cell * 0.38
-        for row in range(1, self.plate.rows + 1):
-            for column in range(1, self.plate.columns + 1):
+        for row in range(1, self.rows + 1):
+            for column in range(1, self.columns + 1):
                 well = well_id(row, column)
                 centre = QPointF(x0 + (column - 0.5) * cell, y0 + (row - 0.5) * cell)
-                if well not in self.plate.field_ids:
+                if well not in self.imaged:
                     painter.setPen(QPen(QColor(EMPTY_COLOUR), 1))
                     painter.setBrush(Qt.BrushStyle.NoBrush)
                     painter.drawEllipse(centre, radius, radius)
                     continue
-                excluded = (self.plate.guid, well) in self.layout.excluded
+                imaging, n_out = self._excluded(well)
+                excluded = n_out == len(imaging)  # on every plate that imaged it
                 selected = well in self.selection
                 fill = QColor(FLAG_COLOUR) if excluded else self._highlight if selected else QColor(WELL_COLOUR)
-                # an excluded well that is selected keeps its red, with a ring in the selection colour
-                ring = QPen(self._highlight, max(2.0, cell * 0.08)) if excluded and selected else Qt.PenStyle.NoPen
+                # an excluded well that is selected keeps its red, with a ring in the selection colour; a well excluded
+                # on some of the plates only has a red ring
+                width = max(2.0, cell * 0.08)
+                ring = (QPen(self._highlight, width) if excluded and selected else QPen(QColor(FLAG_COLOUR), width)
+                        if n_out else Qt.PenStyle.NoPen)
                 painter.setPen(ring)
                 painter.setBrush(fill)
                 painter.drawEllipse(centre, radius, radius)
         painter.end()
 
+    def _excluded(self, well):  # (plates that imaged the well, how many of them exclude it)
+        imaging = [p for p in self.plates if well in p.field_ids]
+        return imaging, sum((p.guid, well) in self.layout.excluded for p in imaging)
+
     def event(self, event):  # hovering over a well: a tip with its name and fields
-        if event.type() == QEvent.Type.ToolTip and self.plate is not None:
+        if event.type() == QEvent.Type.ToolTip and self.plates:
             hit = self._hit(QPointF(event.pos()))
             if hit and hit[0] == "well":
                 row, column = hit[1]
                 well = well_id(row, column)
-                if well in self.plate.field_ids:
-                    out = ", excluded" if (self.plate.guid, well) in self.layout.excluded else ""
-                    tip = (f"{row_label(row)}{column} ({well}): {well_name(self.layout, self.plate.guid, well)}, "
-                           f"{_plural(len(self.plate.field_ids[well]), 'field')}{out}")
+                if well in self.imaged:
+                    imaging, n_out = self._excluded(well)
+                    names = {well_name(self.layout, p.guid, well) for p in imaging}
+                    name = names.pop() if len(names) == 1 else "various names"
+                    fields = _plural(sum(len(p.field_ids[well]) for p in imaging), "field")
+                    on = f" on {_plural(len(imaging), 'plate')}" if len(self.plates) > 1 else ""
+                    out = (", excluded" if n_out == len(imaging) else
+                           f", excluded on {n_out} of {len(imaging)} plates" if n_out else "")
+                    tip = f"{row_label(row)}{column} ({well}): {name}, {fields}{on}{out}"
                 else:
                     tip = f"{row_label(row)}{column} ({well}): not imaged"
                 QToolTip.showText(event.globalPos(), tip, self)
@@ -1194,15 +1302,20 @@ class PlateGrid(QWidget):  # a plate's wells as a grid of circles, with row, col
             return True
         return super().event(event)
 
+def _index_of(items, item):  # the position of this very object in a list (not of one equal to it)
+    return next(i for i, other in enumerate(items) if other is item)
+
 def _point(event):  # a mouse event's position (QPointF), in Qt 6 and Qt 5
     return event.position() if hasattr(event, "position") else QPointF(event.pos())
 
-class LayoutWindow(QWidget):  # the layout window: plates (left), the selected plate's wells and names (right)
+class LayoutWindow(QWidget):  # the layout window: plates (left), the selected plates' wells and names (right)
     def __init__(self, plates, layout, split_timepoints, on_layout, folder,  # on_layout(path, layout)
-                 parent=None):  # folder: where Load and Save open until a layout file is used
+                 on_view=None, parent=None):  # folder: where Load and Save open until a layout file is used
         """
         layout: the Layout to start from (the window edits its own copy). split_timepoints: count each timepoint as an
-        image (Batch analyse), not each field (Harmony compile).
+        image (Batch analyse), not each field (Harmony compile). on_view(image name, array, notes): adds a field to
+        napari's viewer, the array (channel, z, y, x), or (timepoint, channel, z, y, x) for more than one timepoint, and
+        notes the planes not found (None: no View image row).
         """
         super().__init__(parent, Qt.WindowType.Window)  # its own window; parented so it takes napari's theme
         self.setWindowTitle("Layout")
@@ -1210,7 +1323,8 @@ class LayoutWindow(QWidget):  # the layout window: plates (left), the selected p
         self._layout, self._split = layout.copy(), split_timepoints
         self._on_layout, self._folder = on_layout, folder
         self._highlight = _highlight_colour()
-        self._plate = plates[0]  # the plate shown
+        self._plates = [plates[0]]  # the selected plates, in the archive's order: the grid shows them
+        self._anchor = plates[0]  # the plate last clicked: a Shift-click selects from it
 
         # left: the plates, and the selected plate's name
         self._plate_headers = []  # (header button, Plate)
@@ -1228,8 +1342,8 @@ class LayoutWindow(QWidget):  # the layout window: plates (left), the selected p
         scroll.setWidget(plate_list)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._plate_name = QLineEdit()
-        self._plate_name.setToolTip("the selected plate's name, in its images' names (empty: Harmony's). Plates can "
-                                    "share a name: their wells' images are then named together")
+        self._plate_name.setToolTip("the selected plates' name, in their images' names (empty: each one's Harmony "
+                                    "name). Plates can share a name: their wells' images are then named together")
         self._plate_name.editingFinished.connect(self._rename_plate)
         left = QWidget()
         left_layout = QVBoxLayout(left)
@@ -1238,8 +1352,30 @@ class LayoutWindow(QWidget):  # the layout window: plates (left), the selected p
         left_layout.addWidget(QLabel("Plate name:"))
         left_layout.addWidget(self._plate_name)
 
-        # right: the plate's wells, the well name parts, Exclude, the counts, Load and Save
+        # right: the plate's title and View image, its wells, the well name parts, Exclude, the counts, Load and Save
         self._title = _bold("")
+        self._on_view = on_view
+        self._view_box, self._view_button = QComboBox(), QPushButton("Add")
+        # a fixed width, so the row doesn't move as the list changes: 'Z16_99' fits (a 1536-well plate's 'AF48_99'
+        # is cut short in the box, but not in the list)
+        self._view_box.setMinimumContentsLength(6)
+        self._view_box.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self._view_button.setToolTip("add the chosen image to napari's viewer, flatfield corrected as it is analysed "
+                                     "(every timepoint of a time series)")
+        self._view_button.clicked.connect(self._view)
+        self._view_entries = []  # viewable_fields' entries behind the dropdown's labels
+        self._viewing = None  # the image name being read; None when none
+        self._views = queue.Queue()  # (image name, (array, notes) or the error) of each read that has ended
+        self._maps, self._finder = FlatfieldMaps(), PlaneFinder()  # shared by the reads, as by a run's workers
+        self._view_timer = QTimer(self)  # runs in the main thread: collects the reads' results
+        self._view_timer.setInterval(250)
+        self._view_timer.timeout.connect(self._poll_view)
+        title_row = QHBoxLayout()
+        title_row.addWidget(self._title, 1)
+        if on_view:
+            title_row.addWidget(QLabel("View image"))
+            title_row.addWidget(self._view_box)
+            title_row.addWidget(self._view_button)
         self._grid = PlateGrid(self._highlight)
         self._grid.selection_changed.connect(self._refresh)
         self._parts = []
@@ -1275,7 +1411,7 @@ class LayoutWindow(QWidget):  # the layout window: plates (left), the selected p
         bottom.addWidget(close)
         right = QWidget()
         right_layout = QVBoxLayout(right)
-        right_layout.addWidget(self._title)
+        right_layout.addLayout(title_row)
         right_layout.addWidget(self._grid, 1)
         right_layout.addLayout(parts_row)
         right_layout.addLayout(bottom)
@@ -1287,46 +1423,71 @@ class LayoutWindow(QWidget):  # the layout window: plates (left), the selected p
         splitter.setSizes([260, 640])
         QVBoxLayout(self).addWidget(splitter)
         self.resize(940, 560)
-        self._select_plate(self._plate)
+        self._select_plate(plates[0])
 
-    def _select_plate(self, plate):  # a plate header clicked: the grid shows that plate, with nothing selected
-        self._plate = plate
-        self._grid.set_plate(plate, self._layout)  # its selection_changed refreshes the window
+    def _select_plate(self, plate):  # a plate header clicked: the plates selected (Ctrl / Shift: several), and shown
+        """
+        The plate a Shift-click selects from is the one last clicked without Shift. A Ctrl-click on the only plate
+        selected leaves it selected. A plain click clears the well selection; Ctrl and Shift keep it.
+        """
+        modifiers = QApplication.keyboardModifiers()
+        keep = bool(modifiers & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier))
+        index = _index_of(self.plates, plate)  # plates by position: a Plate (a dataclass) can't be in a set
+        if modifiers & Qt.KeyboardModifier.ShiftModifier:
+            ends = sorted((_index_of(self.plates, self._anchor), index))
+            chosen = set(range(ends[0], ends[1] + 1))
+        elif modifiers & Qt.KeyboardModifier.ControlModifier:
+            chosen = {_index_of(self.plates, p) for p in self._plates} ^ {index} or {index}
+            self._anchor = plate
+        else:
+            chosen = {index}
+            self._anchor = plate
+        self._plates = [p for i, p in enumerate(self.plates) if i in chosen]
+        self._grid.set_plates(self._plates, self._layout, keep)  # its selection_changed refreshes the window
 
     def set_layout(self, layout, path=None):  # shows this layout (a copy) in the window, from the file path if any
         self._layout = layout.copy()
         if path:
             self._set_path(path)
-        self._grid.set_plate(self._plate, self._layout)
+        self._grid.set_plates(self._plates, self._layout)
 
     def _set_path(self, path):  # the layout file last saved or loaded: in the title, and where the next dialog opens
         _folders["layout"] = os.path.dirname(path)
         self.setWindowTitle(f"Layout: {os.path.basename(path)}")
 
-    def _rename_plate(self):  # Plate name left or Enter pressed: the selected plate takes it (empty: Harmony's name)
+    def _rename_plate(self):  # Plate name left or Enter pressed: each selected plate takes it (empty: its Harmony name)
         if not self._plate_name.isModified():
             return
         self._plate_name.setModified(False)
-        self._layout.plate_names[self._plate.guid] = clean_name(self._plate_name.text()) or self._plate.name
+        for plate in self._plates:
+            self._layout.plate_names[plate.guid] = clean_name(self._plate_name.text()) or plate.name
         self._refresh()
 
-    def _set_part(self, i):  # Well name box i left or Enter pressed: part i of each selected well (a typed change only)
+    def _set_part(self, i):  # Well name box i left or Enter pressed: part i of each selected well, on each plate
         box = self._parts[i]
-        if not box.isModified() or not self._grid.selection:
+        if not box.isModified() or not self._grid.selection:  # (a typed change only)
             return
         box.setModified(False)
         part = clean_name(box.text())  # (an _ in it is kept: the file holds the joined name, read back at each _)
-        for well in self._grid.selection:
-            self._layout.parts.setdefault((self._plate.guid, well), [""] * NAME_PARTS)[i] = part
+        for key in self._keys():
+            self._layout.parts.setdefault(key, [""] * NAME_PARTS)[i] = part
         self._refresh()
 
-    def _exclude(self):  # Exclude / Include clicked: the selected wells (none: the plate's) left out, or put back
-        keys = {(self._plate.guid, well) for well in self._grid.selection or self._plate.wells}
+    def _exclude(self):  # Exclude / Include clicked: the selected wells (none: every well) of the plates out, or back
+        keys = self._keys(every=True)
         if keys <= self._layout.excluded:
             self._layout.excluded -= keys
         else:
             self._layout.excluded |= keys
         self._refresh()
+
+    def _keys(self, every=False):  # (GUID, well) of the selected wells on each selected plate that imaged them
+        """
+        every: with no well selected, every imaged well of the selected plates (as Exclude all) instead of none.
+        """
+        wells = self._grid.selection
+        return {(p.guid, well) for p in self._plates for well in (wells or (p.wells if every else ()))
+                if well in p.field_ids}
 
     def _refresh(self):  # after any change: plate headers, grid, name boxes, Exclude and counts as they are now
         names = [self._layout.plate_names.get(plate.guid, plate.name) for plate in self.plates]
@@ -1336,28 +1497,88 @@ class LayoutWindow(QWidget):  # the layout window: plates (left), the selected p
             repeated = names.count(name) > 1 and plate.measured
             # '2026-12-01T10:00:00.5+01:00' -> '2026-12-01 10:00' (the full time is in the tooltip)
             header.setText(f"{name} ({plate.measured[:16].replace('T', ' ')})" if repeated else name)
-            header.setChecked(plate is self._plate)
+            header.setChecked(any(plate is p for p in self._plates))
             header.setToolTip(f"Harmony's name: {plate.name}\nMeasurement: {plate.guid}\n"
                               + (f"Measured: {plate.measured}\n" if plate.measured else "")
                               + f"{_plural(len(plate.wells), 'well')} imaged, {plate.rows} x {plate.columns} plate")
-        plate_name = self._layout.plate_names.get(self._plate.guid, self._plate.name)
-        if not self._plate_name.hasFocus():
-            self._plate_name.setText(plate_name)
-        self._title.setText(f"{plate_name}: {_plural(len(self._plate.wells), 'well')} imaged")
+        plate_names = {self._layout.plate_names.get(p.guid, p.name) for p in self._plates}
+        if not self._plate_name.hasFocus():  # setText: not a typed change (isModified off)
+            self._plate_name.setText(next(iter(plate_names)) if len(plate_names) == 1 else "")
+            self._plate_name.setPlaceholderText("various" if len(plate_names) > 1 else "")
+        imaged = _plural(len(self._grid.imaged), "well")
+        self._title.setText(f"{next(iter(plate_names))}: {imaged} imaged" if len(self._plates) == 1
+                            else f"{len(self._plates)} plates: {imaged} imaged")
         self._grid.update()
-        selection = self._grid.selection
+        selection, keys = self._grid.selection, self._keys()
         for i, box in enumerate(self._parts):
-            values = {self._layout.parts.get((self._plate.guid, well), [""] * NAME_PARTS)[i] for well in selection}
+            values = {self._layout.parts.get(key, [""] * NAME_PARTS)[i] for key in keys}
             box.setEnabled(bool(selection))
-            box.setText(next(iter(values)) if len(values) == 1 else "")  # setText: not a typed change (isModified off)
+            box.setText(next(iter(values)) if len(values) == 1 else "")
             box.setPlaceholderText("various" if len(values) > 1 else "")
-        keys = {(self._plate.guid, well) for well in selection or self._plate.wells}
-        every = "" if selection else " all"  # no well selected: the button is for the whole plate
+        keys = self._keys(every=True)
+        every = "" if selection else " all"  # no well selected: the button is for the whole plates
         self._exclude_button.setText(("Include" if keys <= self._layout.excluded else "Exclude") + every)
         n_plates, n_wells, n_images, n_excluded = layout_totals(self.plates, self._layout, self._split)
         out = f" ({_plural(n_excluded, 'well')} excluded)" if n_excluded else ""
         self._counts.setText(f"Used: {_plural(n_plates, 'plate')}, {_plural(n_wells, 'well')}, "
                              f"{_plural(n_images, 'image')}{out}")
+        self._refresh_view()
+
+    def _refresh_view(self):  # View image: the selected wells' images listed (the one chosen kept), Add to match
+        if self._on_view is None:
+            return
+        one = len(self._plates) == 1  # the list's labels name wells, not plates: one plate's images only
+        entries = viewable_fields(self.plates, self._layout, self._plates[0], self._grid.selection) if one else []
+        self._view_box.setToolTip("the images of the selected wells, by well and number (excluded wells' too, in "
+                                  "red); hover over one in the list for its name" if one else
+                                  "select one plate to view its images")
+        labels = [label for label, *_ in entries]
+        if labels != [self._view_box.itemText(i) for i in range(self._view_box.count())]:
+            chosen = self._view_box.currentText()
+            self._view_box.clear()
+            self._view_box.addItems(labels)
+            if chosen in labels:
+                self._view_box.setCurrentIndex(labels.index(chosen))
+        red = QColor(FLAG_COLOUR)
+        for i, (_, _, tooltip, excluded, *_) in enumerate(entries):  # names and exclusions change with the layout
+            self._view_box.setItemData(i, tooltip, Qt.ItemDataRole.ToolTipRole)
+            self._view_box.setItemData(i, red if excluded else None, Qt.ItemDataRole.ForegroundRole)  # red: as the grid
+        self._view_entries = entries
+        self._view_box.setEnabled(bool(entries))
+        self._view_button.setEnabled(bool(entries) and self._viewing is None)
+        self._view_button.setText("Loading..." if self._viewing else "Add")
+
+    def _view(self):  # Add clicked: the chosen image read in a thread (one at a time); _poll_view hands it on
+        i = self._view_box.currentIndex()
+        if i < 0 or self._viewing:
+            return
+        label, name, tooltip, excluded, well, field_id = self._view_entries[i]
+        self._viewing = name
+        field = field_image(self._plates[0], well, field_id, name)
+        threading.Thread(target=self._read_view, args=(field,), daemon=True).start()
+        self._view_timer.start()
+        self._refresh_view()
+
+    def _read_view(self, field):  # reads a field (reading thread) -> queued: (name, (array, notes) or the error)
+        try:
+            result = read_field(field, self._maps, self._finder)
+        except Exception as error:  # e.g. no plane found, out of memory: shown by _poll_view
+            result = error
+        self._views.put((field.name, result))
+
+    def _poll_view(self):  # every 250 ms while reading: an ended read goes to on_view (its error to a message)
+        try:
+            name, result = self._views.get_nowait()
+        except queue.Empty:
+            return
+        self._view_timer.stop()
+        self._viewing = None
+        self._refresh_view()
+        if isinstance(result, Exception):
+            show_error(f"Layout: {name} couldn't be read ({result or type(result).__name__})")
+            return
+        data, notes = result
+        self._on_view(name, data[0] if data.shape[0] == 1 else data, notes)  # one timepoint: (channel, z, y, x)
 
     def _save(self):  # Save clicked: writes the layout to a file, which becomes the panel's layout
         path, _ = QFileDialog.getSaveFileName(self, "Save layout",
@@ -1468,13 +1689,13 @@ class SummaryWindow(QWidget):  # each plate name and well name of a layout, with
 class ArchiveChoice(QObject):  # a panel's archive: read in the background, its layout, the layout and summary windows
     changed = Signal()  # the archive, its reading or its layout changed: the panel updates its widgets
 
-    def __init__(self, owner, title, split_timepoints):  # owner: the panel's widget; title: the panel's, for messages
+    def __init__(self, owner, title, split_timepoints, on_view=None):  # owner: the panel's widget; title: for messages
         """
         split_timepoints: count each timepoint of a time series as an image (Batch analyse), not each field (Harmony
-        compile), in the layout window and summary.
+        compile), in the layout window and summary. on_view: the layout window's (see LayoutWindow).
         """
         super().__init__()
-        self._owner, self._title, self._split = owner, title, split_timepoints
+        self._owner, self._title, self._split, self._on_view = owner, title, split_timepoints, on_view
         self.folder = self.hs = None  # the archive folder and its hs folder, once a usable archive is read
         self.source = None  # the folder as chosen (archive, hs or measurement folder): what a run reads again
         self.plates, self.warnings = [], []  # its plates and their warnings, as read
@@ -1576,7 +1797,7 @@ class ArchiveChoice(QObject):  # a panel's archive: read in the background, its 
             return
         if self._window is None:
             self._window = LayoutWindow(self.plates, self.layout or default_layout(self.plates), self._split,
-                                        self._layout_chosen, self.hs, parent=self._owner.window())
+                                        self._layout_chosen, self.hs, self._on_view, parent=self._owner.window())
         self._window.show()
         self._window.raise_()
         self._window.activateWindow()
@@ -1846,13 +2067,16 @@ def _clock(seconds):  # 83 -> '1:23', 3723 -> '1:02:03'
     return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
 
 class CompilePanel:  # the Harmony compile panel; .native is its Qt widget, as for the magicgui panels
-    def __init__(self, on_compiled):  # on_compiled(folder): called after a compile that wrote every file
+    def __init__(self, on_compiled, on_view=None):  # on_compiled(folder): called after a compile that wrote every file
+        """
+        on_view: the layout window's View image (see LayoutWindow; None: no such row).
+        """
         self._on_compiled = on_compiled
         self._run_window = None  # the progress window of the last compile
         self._running = False
 
         self.native = QWidget()
-        self._archive = ArchiveChoice(self.native, "Harmony compile", False)
+        self._archive = ArchiveChoice(self.native, "Harmony compile", False, on_view)
         self._archive.changed.connect(self._show_archive)
         grid = QGridLayout(self.native)
         select = QPushButton("Select archive")
