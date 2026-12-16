@@ -146,9 +146,15 @@ plate's wells as a grid (rows A, B, ..., columns 1, 2, ...), with imaged wells f
   Harmony name (e.g. `r01c01`).
 - **Exclude** leaves the selected wells out (red); **Include** puts them back. With no well selected they act on the
   whole plate (**Exclude all** / **Include all**), and a plate with every well excluded is named in red.
-- **Plate name** (bottom left) renames the selected plate. Plates and wells can share names: wells with the same name
+- **Ctrl-click** a plate to add it to the selection (or take it out), **Shift-click** to select a run of plates: the
+  grid then shows all of them together, and well names, **Exclude** / **Include** and **Plate name** apply to every
+  selected plate (to each well on the plates that imaged it). **View image** works on one plate at a time.
+- **Plate name** (bottom left) renames the selected plates. Plates and wells can share names: wells with the same name
   on plates with the same name are one sample.
 - The window counts the plates, wells and images used.
+- **View image** (top right) lists the selected wells' images by well and number (`A1_1`, `A1_2`, ...; excluded
+  wells' too, in red; hover over one for its name); **Add** loads the chosen one into the main window as an image layer, flatfield corrected as it is analysed
+  (a time series with all its timepoints), ready for Find nuclei and the other panels.
 - **Save** writes the layout as a `.csv` file and **Load** reads one; either makes it the layout in use and shows a
   summary of each plate and sample name with its number of images. Changes that aren't saved aren't used.
   **Close** hides the window (it comes back as you left it).

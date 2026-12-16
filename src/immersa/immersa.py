@@ -2590,10 +2590,12 @@ STEP_TYPES = (  # the image steps a pipeline can have, in the order the pipeline
 #    3. napari.Viewer()                                opens napari
 #    4. use_immersa_icon(viewer)                       Immersa's icon (immersa.ico) in place of napari's logo
 #    5. tiny labels layer added, removed               loads napari's labels code now rather than on the first click
-#    6. pipeline.BatchPanel(STEP_TYPES, PANEL_WIDTH)   the Batch analyse panel
-#    7. harmony.CompilePanel(on_compiled)              the Harmony compile panel. on_compiled is batch_panel.
-#                                                      set_image_folder: a compile that writes every file makes its
-#                                                      output folder Batch analyse's image folder
+#    6. pipeline.BatchPanel(STEP_TYPES, PANEL_WIDTH,   the Batch analyse panel
+#                           view_harmony_image)
+#    7. harmony.CompilePanel(on_compiled,              the Harmony compile panel. on_compiled is batch_panel.
+#                            view_harmony_image)       set_image_folder: a compile that writes every file makes its
+#                                                      output folder Batch analyse's image folder. Both panels' layout
+#                                                      windows add an image with View image by view_harmony_image
 #    8. panels laid out                                the three analysis panels, then Batch analyse and Harmony
 #                                                      compile, in a scroll area, each under a header button that
 #                                                      shows or hides it (_show_panel; hidden at start), with
@@ -2625,6 +2627,17 @@ def use_immersa_icon(viewer):  # Immersa's icon in place of napari's logo: its w
     QApplication.instance().setWindowIcon(icon)
     viewer.window._qt_window.setWindowIcon(icon)
 
+def view_harmony_image(name, data, notes):  # a Harmony field from a layout window's View image: an image layer
+    """
+    data: (channel, z, y, x), or (timepoint, channel, z, y, x) for a time series, flatfield corrected: added as one
+    layer named name, which the panels read by its number of dimensions (image_axes), as a .tif with no axes
+    metadata. notes: the planes not found (read blank), shown as a warning.
+    """
+    if notes:
+        napari.utils.notifications.show_warning(f"{name}: {len(notes)} plane{'s' if len(notes) > 1 else ''} not "
+                                                f"found in the archive, shown blank (e.g. {notes[0]})")
+    viewer.add_image(data, name=name)
+
 def main(images=(), on_ready=None):  # starts Immersa: napari with the panels docked, the image files given opened
     """
     viewer, batch_panel and harmony_panel are module globals: the panels' functions use viewer (e.g. viewer.layers).
@@ -2649,9 +2662,9 @@ def main(images=(), on_ready=None):  # starts Immersa: napari with the panels do
     del _warm_layer
 
     # Batch analyse: .native is its Qt widget, as for the magicgui panels, so it is laid out the same way below
-    batch_panel = pipeline.BatchPanel(STEP_TYPES, PANEL_WIDTH)
+    batch_panel = pipeline.BatchPanel(STEP_TYPES, PANEL_WIDTH, view_harmony_image)
     # Harmony compile: its output folder becomes Batch analyse's image folder once every file is written
-    harmony_panel = harmony.CompilePanel(batch_panel.set_image_folder)
+    harmony_panel = harmony.CompilePanel(batch_panel.set_image_folder, view_harmony_image)
 
     # the panels, one under the other with a divider between them, in a scroll area docked on the right. Each has a
     # header button with its name: clicking it shows or hides the panel (_show_panel). All start hidden

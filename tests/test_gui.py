@@ -993,6 +993,110 @@ def test_harmony_layout_window(app, harmony_archive, tmp_path):  # the archive c
     app.state["layout"] = Dialogs.save_path
 
 
+def test_harmony_view_image(app, harmony_archive):  # View image: the selected wells' images, one added to napari
+    need(app, "layout")
+    from qtpy.QtCore import Qt
+    from immersa import immersa_harmony_tools as H
+    window, viewer, grid = app.compile._archive._window, app.viewer, app.compile._archive._window._grid
+    box, add = window._view_box, window._view_button
+    labels = lambda: [box.itemText(i) for i in range(box.count())]
+
+    def names_of(well):  # catalogue's image names of a well's fields (as compiled), from their planes' file names
+        return [f.name[:-len(".tiff")] for f in H.catalogue(window.plates, window._layout)
+                if os.path.basename(next(p for p in f.planes[0][0] if p)).startswith(well)]
+
+    def added(index, ndim):  # Add on the entry at index: waits for its layer; checks it against the field read
+        box.setCurrentIndex(index)
+        name = window._view_entries[index][1]
+        before = len(viewer.layers)
+        add.click()
+        assert wait(30, lambda: len(viewer.layers) > before), "image not added"
+        layer = viewer.layers[-1]
+        assert layer.name == name and layer.data.ndim == ndim and add.text() == "Add" and add.isEnabled()
+        return layer
+
+    window._plate_headers[0][0].click(); wait(0.1)  # Plate A, nothing selected: nothing to view
+    assert box.count() == 0 and not add.isEnabled()
+    grid_click(grid, 1, 1)
+    grid_click(grid, 2, 2, modifiers=Qt.KeyboardModifier.ControlModifier)  # and B2, excluded
+    assert labels() == ["A1_1", "A1_2", "B2_1"]  # short: well and number
+    red = box.itemData(2, Qt.ItemDataRole.ForegroundRole)
+    assert red is not None and red.name() == "#e5534b" and box.itemData(0, Qt.ItemDataRole.ForegroundRole) is None
+    tips = [box.itemData(i, Qt.ItemDataRole.ToolTipRole) for i in range(box.count())]
+    assert tips[:2] == names_of("r01c01") == ["ctrl_Plate A_1", "ctrl_Plate A_2"]  # the names, as compiled
+    assert tips[2].endswith("_Plate A field 1 (excluded)")
+    shot(window, "13b_layout_view_image")
+    layer = added(1, 4)  # (channel, z, y, x), flatfield corrected as analysed
+    plate = window.plates[0]
+    field = next(f for f in H.catalogue(window.plates, window._layout, flatfield=True)
+                 if f.name == "ctrl_Plate A_2.tiff")
+    assert np.array_equal(layer.data, H.read_field(field, H.FlatfieldMaps())[0][0])
+    assert layer.name in list(app.module.find_nuclei_widget.Image.choices)  # the panels can analyse it
+    added(2, 4)  # an excluded well's image can be viewed too
+    window._plate_headers[1][0].click(); wait(0.1)  # Plate B (named Plate A): field 2 has a plane missing
+    grid_click(grid, 2, 3)
+    assert labels() == ["B3_1", "B3_2", "B3_3"]
+    assert window._view_entries[1][1] == names_of("r02c03")[1] == "r02c03_Plate A_2"
+    app.errors.clear()
+    added(1, 4)
+    assert any("1 plane not found in the archive, shown blank" in message for _, message in app.errors)
+    window._plate_headers[2][0].click(); wait(0.1)  # Time: every timepoint, as one 5D layer
+    grid_click(grid, 3, 1)
+    assert labels() == ["C1_1"] and box.itemData(0, Qt.ItemDataRole.ToolTipRole) == "r03c01_Time_1, 2 timepoints"
+    assert added(0, 5).data.shape[0] == 2
+    for layer in list(viewer.layers)[1:]:  # as the tests before found it: the first image only
+        viewer.layers.remove(layer)
+
+
+def test_harmony_several_plates(app):  # Ctrl / Shift-click plates: one grid; names and Exclude on each plate
+    need(app, "layout")
+    from qtpy.QtCore import Qt
+    from qtpy.QtTest import QTest
+    from immersa import immersa_harmony_tools as H
+    plates = app.compile._archive.plates
+    window = H.LayoutWindow(plates, H.default_layout(plates), False, lambda *args: None, app.work,
+                            on_view=lambda *args: None)  # a window of its own: no saved layout is changed
+    window.show(); wait(0.2)
+    (head_a, a), (head_b, b), (head_t, t) = window._plate_headers
+    grid, layout = window._grid, window._layout
+    ctrl, shift = Qt.KeyboardModifier.ControlModifier, Qt.KeyboardModifier.ShiftModifier
+    QTest.mouseClick(head_b, Qt.MouseButton.LeftButton, ctrl); wait(0.1)  # Plate A was selected: now A and B
+    assert window._plates == [a, b] and head_a.isChecked() and head_b.isChecked() and not head_t.isChecked()
+    assert window._title.text() == "2 plates: 5 wells imaged" and (grid.rows, grid.columns) == (16, 24)
+    assert not window._view_button.isEnabled() and "select one plate" in window._view_box.toolTip()
+    grid_click(grid, row=2, where="row")  # row B: A's B1 and B2, and B's B3
+    assert grid.selection == {"r02c01", "r02c02", "r02c03"}
+    type_into(window._parts[0], "treated")
+    shot(window, "13c_layout_several_plates")
+    assert all(layout.parts[(p.guid, w)][0] == "treated" for p, w in ((a, "r02c01"), (a, "r02c02"), (b, "r02c03")))
+    assert (a.guid, "r02c03") not in layout.parts and layout.parts[(a.guid, "r01c01")][0] == ""  # only those
+    assert window._plate_name.text() == "" and window._plate_name.placeholderText() == "various"
+    type_into(window._plate_name, "Shared")
+    assert layout.plate_names[a.guid] == layout.plate_names[b.guid] == "Shared" != layout.plate_names[t.guid]
+    grid_click(grid, 2, 3)  # B3: only Plate B imaged it
+    window._exclude_button.click()
+    assert layout.excluded == {(b.guid, "r02c03")}
+    grid.selection = set(); grid.selection_changed.emit()  # no well selected: Exclude all, for both plates
+    assert window._exclude_button.text() == "Exclude all"
+    window._exclude_button.click()
+    assert layout.excluded == {(p.guid, w) for p in (a, b) for w in p.wells}
+    QTest.mouseClick(head_t, Qt.MouseButton.LeftButton, shift); wait(0.1)  # from B, the plate last clicked, to Time
+    assert window._plates == [b, t]
+    QTest.mouseClick(head_b, Qt.MouseButton.LeftButton, ctrl); wait(0.1)  # Ctrl-click takes one out...
+    QTest.mouseClick(head_t, Qt.MouseButton.LeftButton, ctrl); wait(0.1)  # ...but the last stays
+    assert window._plates == [t] and window._title.text() == "Time: 1 well imaged"
+    QTest.mouseClick(head_a, Qt.MouseButton.LeftButton); wait(0.1)  # a plain click: only that plate, nothing selected
+    assert window._plates == [a] and not grid.selection
+    # plates sharing wells: a well excluded on one of them only (drawn with a red ring); named differently
+    from dataclasses import replace
+    twin = replace(a, guid="twin")
+    shared = H.Layout({a.guid: "A", "twin": "A"}, {(a.guid, "r01c01"): ["ctrl", "", "", ""]}, {("twin", "r01c01")})
+    grid.set_plates([a, twin], shared)
+    assert grid._excluded("r01c01") == ([a, twin], 1) and grid._excluded("r01c02") == ([a, twin], 0)
+    grid.grab()  # drawn without error
+    window.close()
+
+
 def test_harmony_compile(app, harmony_archive, monkeypatch):  # the archive compiled with the layout, into hs
     need(app, "layout")
     warnings = iter([None, None, "memory is low (test)"])  # low from the third check on: warned once
