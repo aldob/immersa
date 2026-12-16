@@ -78,8 +78,12 @@ conda activate immersa
 immersa
 ```
 
-Add image files after the command to open them. Immersa's icon floats in the middle of the screen until the window is
-ready; the first run is slower while the analysis code compiles.
+Add image files after the command to open them. Images whose files give their pixel size (OME-TIFF, as Harmony compile
+writes, or ImageJ) open in µm, so View > Scale Bar and napari's shape measurements (Layers > Measure) are in µm; the
+analysis and its tables stay in voxels and pixels.
+
+Immersa's icon floats in the middle of the screen until the window is ready; the first run is slower while the
+analysis code compiles.
 
 ## Panels
 

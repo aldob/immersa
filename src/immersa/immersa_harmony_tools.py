@@ -1033,9 +1033,9 @@ def flatfield_correction(image, maps):  # 2D plane -> flatfield corrected plane 
 #     and number with each one's name as its tooltip (viewable_fields, group 3), excluded wells' too, in red, so they
 #     can be checked before being left out; one plate's only (greyed out with several selected: the labels name wells,
 #     not plates). Add reads the chosen one in a thread of its own (one at a time; the button says 'Loading...'),
-#     flatfield corrected as Batch analyse and Harmony compile read it, with every timepoint, and hands it to on_view,
-#     which immersa.py makes an image layer of. Its timer collects the read every 250 ms, so the thread never touches a
-#     widget, and napari keeps responding while planes come over the network.
+#     flatfield corrected as Batch analyse and Harmony compile read it, with every timepoint, and hands it, with the
+#     archive's pixel size, to on_view, which immersa.py makes an image layer of. Its timer collects the read every 250
+#     ms, so the thread never touches a widget, and napari keeps responding while planes come over the network.
 #   Load and Save (bottom right, then Close) read and write a layout file. Either makes the file the panel's layout
 #     (on_layout), as the pipeline window's Load and Save make a pipeline Batch analyse's; the panel then shows the
 #     summary window (SummaryWindow): each plate name and well name with its wells and images. Changes not saved stay
@@ -1068,9 +1068,11 @@ def flatfield_correction(image, maps):  # 2D plane -> flatfield corrected plane 
 #                                         |- viewable_fields               the selected wells' images: labels, names
 #   Add click                   -> _view()
 #     1. field_image(plate, well, field, name)                       => Field with every timepoint, flatfield profiles
-#     2. in a thread of its own: _read_view(field)                   => (name, array and notes, or the error), queued
+#     2. in a thread of its own: _read_view(field)                   => (name, array, notes and voxel size, or the
+#                                                                        error), queued
 #          |- read_field(field, maps, finder)                           its planes, flatfield corrected (group 4)
-#     3. every 250 ms: _poll_view()                                   => on_view(name, array, notes); an error: message
+#     3. every 250 ms: _poll_view()                                   => on_view(name, array, notes, pixel size); an
+#                                                                        error: message
 #   Save click                  -> _save()
 #     1. write_layout(path, layout, plates)                          => layout .csv
 #     2. on_layout(path, copy of the layout)                          => the panel's layout; the panel shows
@@ -1313,9 +1315,10 @@ class LayoutWindow(QWidget):  # the layout window: plates (left), the selected p
                  on_view=None, parent=None):  # folder: where Load and Save open until a layout file is used
         """
         layout: the Layout to start from (the window edits its own copy). split_timepoints: count each timepoint as an
-        image (Batch analyse), not each field (Harmony compile). on_view(image name, array, notes): adds a field to
-        napari's viewer, the array (channel, z, y, x), or (timepoint, channel, z, y, x) for more than one timepoint, and
-        notes the planes not found (None: no View image row).
+        image (Batch analyse), not each field (Harmony compile). on_view(image name, array, notes, pixel size): adds a
+        field to napari's viewer, the array (channel, z, y, x), or (timepoint, channel, z, y, x) for more than one
+        timepoint, notes the planes not found, and the pixel size (z, y, x) in µm, None where the archive doesn't say
+        (on_view None: no View image row).
         """
         super().__init__(parent, Qt.WindowType.Window)  # its own window; parented so it takes napari's theme
         self.setWindowTitle("Layout")
@@ -1365,7 +1368,7 @@ class LayoutWindow(QWidget):  # the layout window: plates (left), the selected p
         self._view_button.clicked.connect(self._view)
         self._view_entries = []  # viewable_fields' entries behind the dropdown's labels
         self._viewing = None  # the image name being read; None when none
-        self._views = queue.Queue()  # (image name, (array, notes) or the error) of each read that has ended
+        self._views = queue.Queue()  # (image name, (array, notes, voxel size) or the error) of each read that has ended
         self._maps, self._finder = FlatfieldMaps(), PlaneFinder()  # shared by the reads, as by a run's workers
         self._view_timer = QTimer(self)  # runs in the main thread: collects the reads' results
         self._view_timer.setInterval(250)
@@ -1559,9 +1562,9 @@ class LayoutWindow(QWidget):  # the layout window: plates (left), the selected p
         self._view_timer.start()
         self._refresh_view()
 
-    def _read_view(self, field):  # reads a field (reading thread) -> queued: (name, (array, notes) or the error)
+    def _read_view(self, field):  # reads a field (reading thread) -> queued: (name, (array, notes, voxel size) / error)
         try:
-            result = read_field(field, self._maps, self._finder)
+            result = (*read_field(field, self._maps, self._finder), field.voxel_size)
         except Exception as error:  # e.g. no plane found, out of memory: shown by _poll_view
             result = error
         self._views.put((field.name, result))
@@ -1577,8 +1580,9 @@ class LayoutWindow(QWidget):  # the layout window: plates (left), the selected p
         if isinstance(result, Exception):
             show_error(f"Layout: {name} couldn't be read ({result or type(result).__name__})")
             return
-        data, notes = result
-        self._on_view(name, data[0] if data.shape[0] == 1 else data, notes)  # one timepoint: (channel, z, y, x)
+        data, notes, voxel = result
+        self._on_view(name, data[0] if data.shape[0] == 1 else data, notes,  # one timepoint: (channel, z, y, x)
+                      tuple(reversed(voxel or (None, None, None))))  # the Field's [x, y, z] as (z, y, x)
 
     def _save(self):  # Save clicked: writes the layout to a file, which becomes the panel's layout
         path, _ = QFileDialog.getSaveFileName(self, "Save layout",
