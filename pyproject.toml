@@ -20,6 +20,7 @@ dependencies = [
     "qtpy>=2.3.1",
     "superqt>=0.7.4",
     "tifffile>=2022.7.28",
+    "imagecodecs",  # tifffile needs it for compressed planes (Harmony archives are LZW)
 ]
 
 [project.optional-dependencies]

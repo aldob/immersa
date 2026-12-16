@@ -62,7 +62,8 @@ def make_harmony_archive(root):  # writes root/archive -> (archive folder, {(GUI
                     for c in CHANNELS:
                         for z in range(1, SHAPE[0] + 1):
                             file = f"r{row:02d}c{col:02d}f{f:02d}p{z:02d}-ch{c}sk{t}fk1fl1.tiff"
-                            tifffile.imwrite(os.path.join(folder, file), stack[c - 1, z - 1])
+                            # LZW, as Harmony writes its planes: reading them needs imagecodecs
+                            tifffile.imwrite(os.path.join(folder, file), stack[c - 1, z - 1], compression="lzw")
                             n_files += 1
                             url = f"{row:02d}{col:02d}/{file}" if in_folders else file
                             offset = 60.0 * (t - 1) + 0.5 * (c - 1) + 0.1 * (z - 1)
