@@ -1182,3 +1182,51 @@ def test_slow_archive_read(app, harmony_archive, monkeypatch):  # a slow read: p
     assert wait(10, lambda: not choice.reading) and choice.folder == harmony_archive[0]
     assert choice.reading_text() == "" and not choice._timer.isActive()
 
+
+
+def test_pixel_size(app, tmp_path):  # µm: an image's pixel size as its scale; results, shapes and the scale bar too
+    need(app, "started")
+    from conftest import make_image
+    from napari._app_model.actions._file import new_shapes
+    from napari_builtins._measure_shapes import toggle_shape_measures
+    viewer, module, fn = app.viewer, app.module, app.module.find_nuclei_widget
+    first = [layer.source.path for layer in viewer.layers]  # put back at the end, as the tests before found them
+    stack = make_image(3, (6, 512, 512), 6)  # (2, z, y, x)
+    with_size, without = tmp_path / "um.ome.tif", tmp_path / "plain.tif"
+    tifffile.imwrite(with_size, stack, ome=True, photometric="minisblack",
+                     metadata={"axes": "CZYX", "PhysicalSizeX": 0.299, "PhysicalSizeY": 0.299, "PhysicalSizeZ": 1.5})
+    tifffile.imwrite(without, stack[0])
+    assert app.pipeline.pixel_size(str(with_size)) == (1.5, 0.299, 0.299)
+
+    def units(layer):  # a layer's units, as text
+        return [str(unit) for unit in layer.units]
+
+    viewer.layers.clear(); wait(0.1)
+    image = viewer.open(str(with_size))[0]
+    assert tuple(image.scale) == (1, 1.5, 0.299, 0.299) and units(image) == ["pixel"] + ["micrometer"] * 3
+    assert str(viewer.dims.units[-1]) == "micrometer"  # the scale bar (View > Scale Bar) in µm
+    fn.Image.value, fn.Channel.value, fn.Threshold.value, fn.Size.value = image.name, 0, 200, (500, 1000000)
+    fn(); wait(0.1)
+    nuclei = viewer.layers[-1]
+    assert tuple(nuclei.scale) == (1.5, 0.299, 0.299) and units(nuclei) == ["micrometer"] * 3  # as its image
+    viewer.layers.selection.active = image
+    new_shapes(viewer); wait(0.1)
+    shapes = viewer.layers[-1]
+    assert tuple(shapes.scale) == (1, 1, 1, 1) and units(shapes)[-1] == "micrometer"  # coordinates in µm
+    start, end = np.array([0, 3, 10.0, 10.0]), np.array([0, 3, 10.0, 40.0])  # a line 30 µm long, drawn on the image
+    shapes.add_lines(np.array([shapes.world_to_data(start), shapes.world_to_data(end)]))
+    toggle_shape_measures(shapes)  # napari's Layers > Measure > shape dimensions: P in µm
+    assert abs(float(shapes.features["_perimeter"].iloc[0]) - 30) < 1e-6
+    app.errors.clear()
+    plain = viewer.open(str(without))[0]  # no pixel size, among layers in µm: µm units at 1 µm per pixel
+    assert tuple(plain.scale) == (1, 1, 1) and units(plain) == ["micrometer"] * 3
+    assert any("has no pixel size: it is shown at 1 µm per pixel" in message for _, message in app.errors)
+    viewer.layers.clear(); wait(0.1)  # layers in pixels first: a pixel size then isn't used (napari can't show both)
+    viewer.open(str(without))
+    app.errors.clear()
+    image = viewer.open(str(with_size))[0]
+    assert tuple(image.scale) == (1, 1, 1, 1) and units(image) == ["pixel"] * 4
+    assert any("its pixel size isn't used" in message for _, message in app.errors)
+    viewer.layers.clear(); wait(0.1)
+    for path in first:
+        viewer.open(path)

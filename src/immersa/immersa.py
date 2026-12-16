@@ -49,6 +49,8 @@
 #   - the analysis works on 3D (z, y, x) arrays; nucleate, findfoci_combined and pad_objects also take 2D (y, x) ones,
 #     analysed as one z slice, and give back a 2D mask
 #   - "raster order" is flat index order (z, then y, then x); "runs" are stretches of voxels along x
+#   - the analysis is in voxels and pixels; the layers carry an image's pixel size, where its file (or View image)
+#     gives one, as their scale in µm, for napari's scale bar and shape measures (fit_layer_units)
 #   - each analysis runs on one thread. Batch analyse runs several images at once, one per thread, so every @njit
 #     function is nogil (it lets the other threads run while it works)
 
@@ -212,12 +214,29 @@ def _smaller(value, age, a, b):  # heap order: value, then age
 # Labels layers not made by the analysis (drawn, or opened from a file) have no 'type': Pad objects doesn't list them,
 # and get_objects checks and converts them before Find foci uses them.
 # Batch analyse neither lists nor makes layers: it reads each image from its file (group 12).
+# Pixel sizes: napari's .tif reader ignores a file's pixel size, so every layer would be in pixels. fit_layer_units,
+# run first as each layer is added, gives an image layer the pixel size of its file (OME or ImageJ metadata:
+# pipeline.pixel_size) or of View image (its metadata['pixel_size']) as its scale, its z, y and x axes in µm. napari
+# 0.10 can't show layers in µm and in pixels together, so a layer is fitted to those already open: one with no pixel
+# size joining µm layers takes µm units (shown at 1 µm per pixel, with a warning), and a pixel size isn't used among
+# layers in pixels (a warning says to close them first). An empty Shapes layer in µm gets a scale of 1, so its
+# coordinates, and napari's shape measures (P, A), are in µm. Result layers take their source's scale (_add_result).
 # An image layer's axes (image_axes) are those of the .tif it was opened from, from the file's OME or ImageJ metadata,
 # if the layer's data has the shape tifffile reads; else by its number of dimensions: 2D (y, x), 3D (z, y, x), 4D
 # (channel, z, y, x), 5D (timepoint, channel, z, y, x). So a 2D image with channels, which napari shows as a stack with
 # one slider, is still analysed by channel. The analysis panels work on one channel of one timepoint: the timepoint the
 # viewer shows.
 #
+# FLOW (in call order; called by the layer list's inserted event, before napari's own handlers)
+#   fit_layer_units(event: the layer added)
+#     1. _in_um(each layer already open)               whether the viewer is in µm, in pixels, or empty
+#     2. a layer in µm: an empty Shapes layer          => scale 1 (coordinates in µm); done
+#     3. an image: _pixel_size(layer)                  => (z, y, x) in µm: its metadata's, else pipeline.pixel_size
+#                                                         (its .tif)
+#     4. a pixel size, layers in pixels open: warning; else: _spatial_units(layer, size) => its scale and units
+#        no pixel size, layers in µm open: _spatial_units(layer, 1s) => µm units (an image: warning)
+#          |- image_axes                                  which of the layer's axes are z, y and x
+#   => the layer's scale and units (in place)
 # FLOW (separate functions, called from the WIDGETS group; "=>" is what each returns)
 #   image_axes(image layer)                          => its axes, e.g. 'CZYX' (pipeline.axes_for, once per layer)
 #   get_volume(image layer, channel)                 => (z, y, x) array of that channel at the timepoint shown ((y, x)
@@ -266,6 +285,69 @@ def layer_id(layer):  # id that survives renaming: layer.unique_id (napari 0.5+)
     return layer.metadata.setdefault('id', uuid4())
 
 _layer_axes = {}  # (layer_id, data shape) -> the axes image_axes found: each layer's file is read once
+
+UM = "micrometer"  # µm, as napari (pint) names the unit
+
+def fit_layer_units(event):  # a layer added: its scale and units fitted to the viewer's, µm or pixels (before napari)
+    """
+    Connected first to the layer list's inserted event, so it runs before napari works out the viewer's units: napari
+    0.10 can't show layers in µm and in pixels together (it raises an error), so the viewer is in one or the other.
+      an image with a pixel size     (_pixel_size: its file's, or View image's) gets it as its scale, its z, y and x
+                                     axes in µm (an axis the file gives no size for: 1 µm); unless the layers already
+                                     open are in pixels: then it stays in pixels, with a warning
+      an empty Shapes layer in µm    (e.g. one made from a µm image, which copies its scale) is given a scale of 1:
+                                     its coordinates are µm, so napari's shape measures (P, A) are in µm and µm²
+      anything else in pixels        joining layers in µm takes µm units at its scale (an image with a warning: shown
+                                     at 1 µm per pixel)
+    The analysis itself is in voxels and pixels whatever the scale.
+    """
+    layer = event.value
+    others = [other for other in viewer.layers if other is not layer]
+    in_um, in_pixels = any(_in_um(other) for other in others), any(not _in_um(other) for other in others)
+    if _in_um(layer):
+        if isinstance(layer, napari.layers.Shapes) and layer.nshapes == 0:
+            layer.scale = (1.0,) * layer.ndim
+        return
+    size = _pixel_size(layer) if isinstance(layer, napari.layers.Image) else (None, None, None)
+    if any(size):
+        if in_pixels:
+            napari.utils.notifications.show_warning(
+                f"{layer.name}: its pixel size isn't used, as the layers open are in pixels (napari can't show both). "
+                f"Close them and open it again to see it in µm")
+            return
+        scale, units = _spatial_units(layer, size)
+        layer.scale, layer.units = scale, units
+    elif in_um:
+        layer.units = _spatial_units(layer, (1.0, 1.0, 1.0))[1]
+        if isinstance(layer, napari.layers.Image):
+            napari.utils.notifications.show_warning(f"{layer.name} has no pixel size: it is shown at 1 µm per pixel")
+
+def _in_um(layer):  # whether any of a layer's axes is in µm
+    return any(str(unit) == UM for unit in layer.units)
+
+def _pixel_size(layer):  # an image layer's voxel size in µm -> (z, y, x), each None where unknown
+    if 'pixel_size' in layer.metadata:  # given with the data (View image)
+        return tuple(layer.metadata['pixel_size'])
+    path = getattr(layer.source, 'path', None)
+    if path and str(path).lower().endswith(pipeline.IMAGE_EXTENSIONS):
+        return pipeline.pixel_size(path)
+    return (None, None, None)
+
+def _spatial_units(layer, size):  # (scale, units) with size (z, y, x) on the layer's z, y and x axes, in µm
+    """
+    An image's axes are image_axes'; any other layer's last 3 (or fewer) are taken as z, y, x. Other axes (timepoint,
+    channel) keep their scale, in pixels. A size of None is 1.
+    """
+    try:
+        axes = image_axes(layer) if isinstance(layer, napari.layers.Image) else None
+    except ValueError:  # not 2D to 5D
+        axes = None
+    axes = axes or ("ZYX"[-min(layer.ndim, 3):]).rjust(layer.ndim, "-")
+    scale, units = list(layer.scale), ['pixel'] * layer.ndim
+    for i, axis in enumerate(axes):
+        if axis in "ZYX":
+            scale[i], units[i] = size["ZYX".index(axis)] or 1.0, UM
+    return scale, units
 
 def image_axes(layer):  # an image layer's axes, letters of 'TCZYX' in its data's order (e.g. 'CYX')
     """
@@ -2249,7 +2331,9 @@ def _reflect(i, n):  # index i mirrored into 0..n-1, as scipy.ndimage's 'reflect
 # options (its @magicgui arguments other than the button) are kept in a dict, FIND_NUCLEI_OPTIONS and so on, so that
 # the pipeline window can make the same widgets without the button (group 12). Each panel sits under a header button
 # (made in RUN) that shows or hides it; the fourth and fifth panels, Batch analyse and Harmony compile, are made by
-# immersa_pipeline_tools.py and immersa_harmony_tools.py.
+# immersa_pipeline_tools.py and immersa_harmony_tools.py. A result layer takes the z, y and x scale and units of the
+# layer it was made from (its image, or for Pad objects the objects layer: _mask_scale), so it lines up with it, in µm
+# where that is (see LAYER INFORMATION).
 # PANEL_WIDTH and SIZE_BOX_WIDTH below set the widths.
 #
 # FLOW (in call order)
@@ -2257,19 +2341,21 @@ def _reflect(i, n):  # index i mirrored into 0..n-1, as scipy.ndimage's 'reflect
 #     1. get_volume(image layer, channel)                            => image channel
 #     2. nucleate(image channel, settings)                           => nuclei mask
 #     3. layer_id, NucleiInfo                                        => settings record
-#     4. _add_result(mask, name, settings record)                    => 'Nuclei' labels layer
+#     4. _add_result(mask, name, settings record, image layer)       => 'Nuclei' labels layer, at the image's scale
+#          |- _mask_scale                                               the image's z, y and x scale and units
 #   Find foci click -> find_foci_widget(settings)
 #     1. get_objects(objects layer, image layer, channel)            => objects labels, warning
 #                                                                       (unusable: error shown, stops here)
 #     2. get_volume(image layer, channel)                            => image channel
 #     3. findfoci_combined(image channel, objects labels, settings)  => foci mask
 #     4. layer_id, FociInfo                                          => settings record
-#     5. _add_result(mask, name, settings record)                    => 'Foci' labels layer
+#     5. _add_result(mask, name, settings record, image layer)       => 'Foci' labels layer, at the image's scale
 #   Pad objects click -> pad_objects_widget(settings)
 #     1. pad_objects(objects labels, settings)                       => padded mask (touching objects merged with
 #                                                                       Merge objects ticked)
 #     2. layer_id, PadInfo                                           => settings record
-#     3. _add_result(mask, name, settings record)                    => 'Padded' labels layer
+#     3. _add_result(mask, name, settings record, objects layer)     => 'Padded' labels layer, at the objects'
+#                                                                       scale
 #   Image dropdown changed        -> image_changed(panel, image name) => Channel choices, Threshold and size limits
 #                                      |- image_axes                     the image's channels and voxels
 #   layer added, removed, renamed -> update_dropdowns()               => Image and Objects choices of all panels
@@ -2376,7 +2462,7 @@ def find_nuclei_widget(Image: str, Channel: str, Threshold: int = 200,  # Find n
                           remove_edges=remove_edges)
         _add_result(nuclei, name_user, 'Nuclei', 'nuclei', layer.name, c,
                     NucleiInfo(image_id=layer_id(layer), channel=c, threshold=Threshold, min_size=min_size,
-                               max_size=max_size, remove_edges=remove_edges, split=Split))
+                               max_size=max_size, remove_edges=remove_edges, split=Split), like=layer)
     finally:
         find_nuclei_widget.enabled = True  # re-enabled even if the analysis fails
 
@@ -2423,7 +2509,8 @@ def find_foci_widget(Image: str, Channel: str, Objects: str, Threshold: int = 20
                                  max_size=max_size, bgnorm=bgnorm, out_of_bounds=out_of_bounds, split=Split)
         _add_result(foci, name_user, 'Foci', 'foci', layer.name, c,
                     FociInfo(image_id=layer_id(layer), channel=c, object_id=layer_id(objects_layer), threshold=Threshold,
-                             min_size=min_size, max_size=max_size, split=Split, bgnorm=bgnorm, out_of_bounds=out_of_bounds))
+                             min_size=min_size, max_size=max_size, split=Split, bgnorm=bgnorm, out_of_bounds=out_of_bounds),
+                    like=layer)
     finally:
         find_foci_widget.enabled = True  # re-enabled even if the analysis fails
 
@@ -2455,19 +2542,33 @@ def pad_objects_widget(Objects: str, Pixels: int = 5, included: bool = True,  # 
         meta = objects_layer.metadata
         _add_result(padded, name_user, 'Padded', 'padded', meta['parent'], meta['channel'],
                     PadInfo(object_id=layer_id(objects_layer), pixels=Pixels, included=included, merge=merge,
-                            contact=Contact))
+                            contact=Contact), like=objects_layer)
     finally:
         pad_objects_widget.enabled = True  # re-enabled even if padding fails
 
-def _add_result(mask, name_user, default_name, labeltype, parent, c, analysis):  # adds a result as a labels layer
+def _add_result(mask, name_user, default_name, labeltype, parent, c, analysis,  # adds a result as a labels layer
+                like):  # like: the layer it was made from, whose z, y and x scale and units it takes
     name = name_user.strip()
     if name.lower() in ("", "auto"):
         name = default_name
+    scale, units = _mask_scale(like, mask.ndim)
     # metadata given to add_labels, so it is there when the widgets hear the layer was inserted.
     # napari makes a taken name unique: Nuclei, Nuclei [1], Nuclei [2], ...
-    label_layer = viewer.add_labels(mask, name=name, metadata={'type': labeltype, 'parent': parent, 'channel': str(c),
-                                                               'analysis': analysis})
+    label_layer = viewer.add_labels(mask, name=name, scale=scale, units=units,
+                                    metadata={'type': labeltype, 'parent': parent, 'channel': str(c),
+                                              'analysis': analysis})
     label_layer.contour = 2
+
+def _mask_scale(layer, ndim):  # (scale, units) of a layer's z, y, x axes (y, x for a 2D mask): for a mask made from it
+    if isinstance(layer, napari.layers.Image):
+        try:
+            axes = image_axes(layer)
+        except ValueError:  # not 2D to 5D (the analysis has refused it already)
+            axes = ""
+        found = [axes.index(axis) for axis in "ZYX"[3 - ndim:] if axis in axes]
+        if len(found) == ndim:
+            return [layer.scale[i] for i in found], [layer.units[i] for i in found]
+    return list(layer.scale[-ndim:]), list(layer.units[-ndim:])
 
 def image_changed(widget, image_name):  # sets a panel's Channel choices and limits for the chosen image
     if not image_name:
@@ -2600,7 +2701,8 @@ STEP_TYPES = (  # the image steps a pipeline can have, in the order the pipeline
 #                                                      compile, in a scroll area, each under a header button that
 #                                                      shows or hides it (_show_panel; hidden at start), with
 #                                                      dividers between them
-#    9. events connected                               tick boxes -> the settings they enable (pipeline.
+#    9. events connected                               layer added -> fit_layer_units (first: before napari's own);
+#                                                      tick boxes -> the settings they enable (pipeline.
 #                                                      link_enabled); Image dropdowns -> image_changed; layers added /
 #                                                      removed / renamed -> update_dropdowns
 #   10. scroll area docked on the right                PANEL_WIDTH wide to start
@@ -2627,16 +2729,17 @@ def use_immersa_icon(viewer):  # Immersa's icon in place of napari's logo: its w
     QApplication.instance().setWindowIcon(icon)
     viewer.window._qt_window.setWindowIcon(icon)
 
-def view_harmony_image(name, data, notes):  # a Harmony field from a layout window's View image: an image layer
+def view_harmony_image(name, data, notes, pixel_size):  # a Harmony field from a layout window's View image: a layer
     """
     data: (channel, z, y, x), or (timepoint, channel, z, y, x) for a time series, flatfield corrected: added as one
     layer named name, which the panels read by its number of dimensions (image_axes), as a .tif with no axes
-    metadata. notes: the planes not found (read blank), shown as a warning.
+    metadata. notes: the planes not found (read blank), shown as a warning. pixel_size: (z, y, x) in µm (None where
+    unknown), kept in the layer's metadata for fit_layer_units, which makes it the layer's scale.
     """
     if notes:
         napari.utils.notifications.show_warning(f"{name}: {len(notes)} plane{'s' if len(notes) > 1 else ''} not "
                                                 f"found in the archive, shown blank (e.g. {notes[0]})")
-    viewer.add_image(data, name=name)
+    viewer.add_image(data, name=name, metadata={'pixel_size': pixel_size})
 
 def main(images=(), on_ready=None):  # starts Immersa: napari with the panels docked, the image files given opened
     """
@@ -2692,6 +2795,10 @@ def main(images=(), on_ready=None):  # starts Immersa: napari with the panels do
     scroll_area.setWidgetResizable(True)
     scroll_area.setWidget(container)
     scroll_area.setMinimumHeight(200)
+
+    # a layer added -> its scale and units fitted to the other layers' (µm or pixels), before napari works out the
+    # viewer's units (napari can't show both: fit_layer_units)
+    viewer.layers.events.inserted.connect(fit_layer_units, position='first')
 
     # a tick box -> the settings that depend on it greyed out while it is off (Pad objects' Contact: Merge objects)
     for step_type in STEP_TYPES:

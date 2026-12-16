@@ -59,6 +59,7 @@ import queue
 import inspect
 import threading
 import traceback
+from xml.etree import ElementTree  # a .tif's OME metadata (pixel_size)
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
@@ -1178,6 +1179,8 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
 # on a Harmony archive is given read (HarmonySource.read) instead, which reads each field from its planes and notes
 # any planes not found (read blank; logged on the image's line, and counted in the summary), and notes (the archive's
 # settings and warnings), logged at the start of the run.
+# A .tif's pixel size (pixel_size, from its OME or ImageJ metadata) isn't used by the run (the analysis is in voxels):
+# immersa.py makes it an image layer's scale.
 #
 # FLOW (in call order)
 #   Select images / Run! -> list_images(folder)            => the images of the .tif / .tiff files directly in it, in
@@ -1185,6 +1188,7 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
 #                             |- _natural_key                 img2 before img10
 #                             |- timepoints(file)             its number of timepoints
 #                                  |- tif_layout              the .tif's axes and shape (its metadata's, else by dims)
+#   (separate) pixel_size(.tif) => (z, y, x) in µm, None where unknown; called by immersa.py's fit_layer_units
 #   Run!                 -> BatchRun(steps, images, threads, title, folder, suffix, on_finished, read, notes).start()
 #     0. result_layers(steps), plan_tables(steps)          => the results' channels and parents; the tables (group 5)
 #        _Output(folder, tables, images).start()           => objects tables' _incomplete files (writer thread)
@@ -1262,6 +1266,42 @@ def axes_for(path, shape):  # axes of an image file's data of this shape: the .t
     if len(shape) not in POSITIONAL_AXES:
         raise ValueError(f"the image is {len(shape)}D, not 2D to 5D")
     return POSITIONAL_AXES[len(shape)]
+
+UM_PER_UNIT = {"µm": 1.0, "um": 1.0, "micron": 1.0, "microns": 1.0, "micrometer": 1.0, "nm": 1e-3, "nanometer": 1e-3,
+               "mm": 1e3, "millimeter": 1e3, "cm": 1e4, "m": 1e6, "meter": 1e6, "Å": 1e-4}  # lengths' units, in µm
+
+def pixel_size(path):  # a .tif's voxel size in µm -> (z, y, x), each None where the file doesn't give it
+    """
+    From its OME metadata (Pixels' PhysicalSizeX / Y / Z and their units, µm if none is given: Harmony compile writes
+    them), else its ImageJ metadata (the X and Y resolution tags, in pixels per unit, with the unit and the z spacing
+    from ImageJ's description). A unit that isn't a length (e.g. 'pixel'), a value that isn't positive, or a file that
+    can't be read gives None.
+    """
+    def um(value, unit):  # a length in µm; None if it isn't one
+        unit = (unit or "µm").replace("\\u00B5", "µ").strip()
+        try:
+            value = float(value) * UM_PER_UNIT[unit]
+        except (KeyError, TypeError, ValueError):
+            return None
+        return value if value > 0 else None
+    try:
+        with tifffile.TiffFile(path) as tif:
+            if tif.ome_metadata:
+                root = ElementTree.fromstring(tif.ome_metadata)
+                pixels = next((e for e in root.iter() if e.tag.rsplit("}", 1)[-1] == "Pixels"), None)
+                if pixels is None:
+                    return (None, None, None)
+                return tuple(um(pixels.get(f"PhysicalSize{axis}"), pixels.get(f"PhysicalSize{axis}Unit"))
+                             for axis in "ZYX")
+            if tif.imagej_metadata:
+                ij, tags = tif.imagej_metadata, tif.pages[0].tags
+                unit = ij.get("unit")
+                per_unit = [tags[name].value if name in tags else None for name in ("YResolution", "XResolution")]
+                y, x = (um(r[1] / r[0], unit) if r and r[0] else None for r in per_unit)  # (pixels, units) per unit
+                return (um(ij.get("spacing"), unit), y, x)
+    except Exception:  # not a .tif tifffile can read, or metadata it can't parse: no pixel size
+        pass
+    return (None, None, None)
 
 def timepoints(path):  # a .tif's number of timepoints (1 if it has no T axis, or can't be read as a .tif)
     layout = tif_layout(path)
