@@ -1807,6 +1807,11 @@ def _ome_metadata(field):  # Field -> tifffile's OME metadata for its (timepoint
 #   compile ended          -> _compile_finished(complete)      => Compile! enabled; only if complete:
 #                                                                 on_compiled(hs folder)
 #   Stop click, or window closed while running -> CompileRun._stop() => no more files started
+# FLOW (separate helpers; "=>" is what each returns)
+#   thread_counts()          => (the computer's logical CPUs, the Threads to start at)
+#                               called by CompilePanel and immersa_pipeline_tools.py's BatchPanel
+#   memory_warning(items)    => a warning if the computer's free memory is below LOW_MEMORY of its total, else None
+#                               called by CompileRun._tick and immersa_pipeline_tools.py's BatchRun._tick
 
 LOW_MEMORY = 0.1  # a run or compile warns once the computer's free memory is below this share of its total
 
