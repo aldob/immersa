@@ -24,8 +24,37 @@ the dependency versions tested for that release. It needs internet. To update, u
 menu (or run the file again); **Uninstall Immersa** removes it. If Immersa doesn't start, its log is
 `%LOCALAPPDATA%\Immersa\immersa.log`.
 
-The installer uses [uv](https://docs.astral.sh/uv/) to install Python and Immersa. On a network that blocks
-downloads, it needs to reach github.com, raw.githubusercontent.com, api.github.com, astral.sh, pypi.org and
+### macOS and Linux, without Python
+
+Open Terminal and paste this line:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/aldob/immersa/main/installer/install.sh | bash
+```
+
+When it has finished, start Immersa from **Immersa** in your Applications folder, Launchpad or Spotlight (macOS), or
+in the applications menu or on the desktop (Linux). Its first start takes a minute or two; later starts are quicker.
+
+Like the Windows installer, it installs the latest release for your user only (no `sudo`), with its own copy of Python
+and the tested dependency versions. To update, run the same line again; to remove Immersa, run it with `uninstall`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/aldob/immersa/main/installer/install.sh | bash -s uninstall
+```
+
+If Immersa doesn't start, its log is `~/.immersa/immersa.log`.
+
+- **macOS**: needs a Mac with Apple Silicon (M1 or newer); Intel Macs aren't supported. The tested versions need macOS
+  14 or newer; on macOS 12 or 13 it installs the newest versions that support it, which aren't tested. The first time
+  Immersa opens a folder, macOS may ask whether Python may access it: click **Allow**. A second Python icon shows in
+  the Dock for a moment while Immersa starts (its splash).
+- **Linux**: the tested versions are for 64-bit Intel / AMD Linux with glibc 2.34 or newer (Ubuntu 22.04, Debian 12,
+  Fedora 35, RHEL 9 or newer); others get the newest versions that support them, which aren't tested. Immersa's windows
+  need the `libxcb-cursor` library: the installer says if it is missing (`sudo apt install libxcb-cursor0` on Ubuntu
+  and Debian).
+
+The installers use [uv](https://docs.astral.sh/uv/) to install Python and Immersa. On a network that blocks
+downloads, they need to reach github.com, raw.githubusercontent.com, api.github.com, astral.sh, pypi.org and
 files.pythonhosted.org.
 
 ### With pip or conda
@@ -179,16 +208,26 @@ Use `pytest -m "not gui"` to skip the tests that open windows.
 
 ## Releasing
 
-1. Update the dependency versions the Windows installer pins, and run the tests with them (see Tests):
+1. Update the dependency versions the installers pin (Windows, macOS with Apple Silicon and macOS 14+, Linux x86_64
+   with glibc 2.34+), and run the tests with them (see Tests):
 
    ```bash
    uv pip compile pyproject.toml --extra pyqt6 --python-platform x86_64-pc-windows-msvc --python-version 3.12 --no-header -o installer/requirements-windows.txt
    ```
 
-   Keep the comment lines at the top of the file.
+   ```bash
+   MACOSX_DEPLOYMENT_TARGET=14.0 uv pip compile pyproject.toml --extra pyqt6 --python-platform aarch64-apple-darwin --python-version 3.12 --only-binary :all: --no-header -o installer/requirements-macos.txt
+   ```
+
+   ```bash
+   uv pip compile pyproject.toml --extra pyqt6 --python-platform x86_64-manylinux_2_34 --python-version 3.12 --only-binary :all: --no-header -o installer/requirements-linux.txt
+   ```
+
+   Keep the comment lines at the top of each file. The three should pin the same versions (they differ only in
+   packages one system needs, e.g. `pywin32`).
 2. Raise the version in `pyproject.toml`, commit, and push to `main`.
 3. Tag the commit (`git tag -a v0.x.y -m "..."`, then `git push origin v0.x.y`) and publish a GitHub release for the
-   tag. The Windows installer installs the latest published release, with the versions pinned at its tag.
+   tag. The installers install the latest published release, with the versions pinned at its tag.
 
 ## Licence
 

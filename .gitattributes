@@ -1,2 +1,4 @@
 # Windows batch files are stored as they are (Windows line endings, CRLF), so that a download from GitHub keeps them
 *.bat -text
+# shell scripts always have Unix line endings (LF): bash on macOS and Linux needs them
+*.sh text eol=lf
