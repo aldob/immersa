@@ -82,6 +82,9 @@ Add image files after the command to open them. Images whose files give their pi
 writes, or ImageJ) open in µm, so View > Scale Bar and napari's shape measurements (Layers > Measure) are in µm; the
 analysis and its tables stay in voxels and pixels.
 
+The z slider (and a time series' time slider) is upright on the left of the image, slice 0 at the bottom; the
+channel slider stays under the image.
+
 Immersa's icon floats in the middle of the screen until the window is ready; the first run is slower while the
 analysis code compiles.
 
