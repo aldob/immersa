@@ -13,6 +13,7 @@ dependencies:
   - qtpy
   - superqt
   - tifffile
+  - imagecodecs
   - pip
   - pip:
       - immersa @ git+https://github.com/aldob/immersa.git
