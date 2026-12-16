@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "immersa"
-version = "0.2.1"
+version = "0.2.3"
 description = "Finds nuclei and DNA damage foci in 3D confocal images in napari"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -33,8 +33,15 @@ test = ["pytest>=7", "scikit-image>=0.20"]
 [project.scripts]
 immersa = "immersa.__main__:run"
 
+[project.gui-scripts]
+# the same app with no console window (Windows): the installer's shortcuts start it; its output goes to a log file
+immersa-app = "immersa.__main__:run_app"
+
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+immersa = ["immersa.ico", "splash.png"]  # the app icon (windows, taskbar or dock, Windows shortcuts); the splash
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -115,7 +115,7 @@ def test_foci_per_object(data):  # foci count, voxels and intensity per parent o
 
 
 @pytest.mark.parametrize("stat", ["Sum", "Median", "Mean"])
-def test_intensity(data, stat):  # Channel intensity, raw and background normalised
+def test_intensity(data, stat):  # Calculate intensity, raw and background normalised
     image, results, _, measures = data
     nuclei, foci = results["Nuclei"], results["Foci"]
     ids = measures.objects("Foci")

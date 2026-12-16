@@ -7,7 +7,8 @@
 #   Find nuclei:     large blobs above a threshold in one channel                    -> 'Nuclei' labels layer
 #   Find foci:       small blobs above a threshold inside the nuclei (or any labels) -> 'Foci' labels layer
 #                    (with Out of bounds ticked, a focus may carry on past its object's edge)
-#   Pad objects:     nuclei or foci grown by n pixels in y and x, or just the ring   -> 'Padded' labels layer
+#   Pad objects:     nuclei or foci grown by n pixels in y and x, or just the ring;  -> 'Padded' labels layer
+#                    touching objects merged (Merge objects ticked)
 #   Batch analyse:   a pipeline of the panels above, run on every image in a folder  -> .csv tables of the results
 #                    (made in a pipeline window and saved as a file, with data analysis steps that add tables: see
 #                    immersa_pipeline_tools.py, imported below), or (Harmony archive ticked) on every field of a
@@ -33,13 +34,14 @@
 #    5. FIND FOCI, STEP 1        candidate voxels: background normalisation and threshold
 #    6. FIND FOCI, STEP 2        label the candidate voxels into foci
 #    7. FIND FOCI, STEP 3        split foci that break into separate peaks at higher thresholds
-#    8. PAD OBJECTS              grow each object by n pixels in y and x, or keep only the ring around it
+#    8. PAD OBJECTS              grow each object by n pixels in y and x, or keep only the ring around it; merge
+#                                touching objects
 #    9. NUMBA WARM-UP            compiles the numba functions at start-up
 #   10. FAST LABEL CONTOURS      faster drop-in for napari's contour drawing
 #   11. WIDGETS                  the three analysis panels, their dropdowns and headers
 #   12. BATCH ANALYSE            the analysis panels as pipeline steps, for immersa_pipeline_tools.py
 #   13. RUN                      main(): starts napari with the panels (Batch analyse and Harmony compile from
-#                                their own files), opening any images given
+#                                their own files) and Immersa's icon, opening any images given
 #
 # Conventions:
 #   - functions starting with _ are internal steps; @njit functions are compiled by numba
@@ -255,6 +257,8 @@ class PadInfo:  # Pad objects settings, stored on the padded layer
     object_id: object       # layer_id() of the labels layer that was padded
     pixels: int
     included: bool          # True: objects + padding; False: padding only
+    merge: bool = False     # touching objects merged
+    contact: int = 1        # Contact (1-100): how much they must touch to merge (see merge_touching)
 
 def layer_id(layer):  # id that survives renaming: layer.unique_id (napari 0.5+), else one kept in the metadata
     if hasattr(layer, 'unique_id'):
@@ -1782,32 +1786,137 @@ def _touching_pairs(lab_box, unlabelled):  # pairs of labels (a < b) that touch,
 ########################################################################################################################
 # Grows every object by n pixels in y and x, each z slice on its own (z is not padded). Each background pixel within n
 # pixels (straight-line distance) of an object in its slice joins the nearest object, so padding never covers another
-# object or its padding: objects closer than 2n meet halfway. With Included off, the objects' own voxels are left out,
-# leaving the ring around each.
+# object or its padding: objects closer than 2n meet halfway. n can be 0 (no padding: for merging alone). With Include
+# object off, the objects' own voxels are left out, leaving the ring around each.
 # The distances are an exact Euclidean distance transform, x then y, carrying the label of each distance with it. Only
 # voxels that can be padded are visited: the background further than n from any object is never touched.
+# With Merge objects ticked, padded objects that touch are merged, so objects closer than 2n merge (with n = 0, only
+# objects that already touch). Touching is in 3D: two voxels touch if they share a face (in x, y or z). Contact (1-100)
+# sets how much two objects must touch: the faces they share as a share of the smaller one's surface (its faces
+# that meet a voxel not its own; faces on the image's edge don't count) must be at least (Contact - 1) / 99, so 1
+# merges any objects that touch and 100 only an object whose whole surface meets the other. Objects merged with the
+# same object are merged together (A with B and B with C: all three), and a merged object takes the smallest label of
+# its group, so objects not merged keep their label. Merging is worked out on the objects with their padding, before
+# the objects' own voxels are left out for the ring.
 #
 # FLOW (in call order; called by pad_objects_widget)
-#   pad_objects(labels, n, included)
-#     |- _pad_planes(labels, n, included, output of zeros), for each z slice:
+#   pad_objects(labels, n, included, merge, contact)
+#     |- _pad_planes(labels, n, included, output of zeros), for each z slice (objects included when merging):
 #     1.   along x, row by row:
 #            |- _next_object                     skips the background to the next object voxel
 #          padding within n of each object in the row   => output (the nearer object in the row), points for step 2
-#          object voxels                                => output (Included on), points for step 2 (top / bottom edges)
+#          object voxels                                => output (Include object on), points for step 2 (top / bottom
+#                                                          edges)
 #     2.   along y: _pad_y(points)               => output: the nearest object in the slice, where it differs
+#     |- only with merge: merge_touching(output, contact) => each label's new label (its group's smallest)
+#          1. _contacts(output)                  => each object's surface faces; each touching pair's shared faces
+#          2. the pairs touching enough, joined   (_union: the smallest label is the root)
+#        _relabel(output, new labels)            => output merged, in place; then (Include object off) the objects'
+#                                                   own voxels set to 0
 #   => padded label mask (same type as labels)
 
-def pad_objects(labels, n, included):  # labels -> each object padded by n pixels in y and x (nearest object wins)
+def pad_objects(labels, n, included, merge=False, contact=1):  # labels -> padded (nearest object wins), merged
     """
     Returns a new label mask in which each background voxel within n pixels of an object in the same z slice (straight-
-    line distance in y and x) gets the label of the nearest object. With included False the objects' own voxels are 0.
+    line distance in y and x) gets the label of the nearest object. With merge, padded objects that touch enough
+    (contact, 1-100: see merge_touching) are then merged. With included False the objects' own voxels are 0.
     2D labels are taken as one z slice, and the mask given back 2D.
     """
     if labels.ndim == 2:  # 2D: a stack of one z slice
-        return pad_objects(labels[np.newaxis], n, included)[0]
+        return pad_objects(labels[np.newaxis], n, included, merge, contact)[0]
     out = np.zeros(labels.shape, labels.dtype)  # numpy's zeros: memory is only set up where padding is written
-    _pad_planes(labels, int(n), included, out)
+    _pad_planes(labels, int(n), included or merge, out)  # merging needs the objects themselves: they touch too
+    if merge:
+        new_label = merge_touching(out, contact)
+        if (new_label != np.arange(len(new_label))).any():
+            _relabel(out, new_label)
+        if not included:  # the ring: the objects' own voxels left out after merging
+            out[labels != 0] = 0
     return out
+
+def merge_touching(labels, contact=1):  # -> new_label[label]: the smallest label of the touching group it is in
+    """
+    Two objects touch if a voxel of each shares a face (in x, y or z). They are merged if the faces they share are at
+    least (contact - 1) / 99 of the smaller one's surface (its faces meeting a voxel not its own, not counting faces on
+    the image's edge): contact 1 merges any objects that touch, 100 only one whose whole surface meets the other.
+    Objects merged with the same object are merged together. new_label[0] is 0; labels not merged map to themselves.
+    """
+    n_labels = int(labels.max(initial=0))
+    surface, a, b, shared = _contacts(labels, n_labels)
+    need = (min(max(int(contact), 1), 100) - 1) / 99
+    smaller = np.minimum(surface[a], surface[b])
+    keep = shared >= need * smaller
+    parent = np.arange(n_labels + 1, dtype=np.int64)
+    _join_pairs(parent, a[keep], b[keep])
+    return parent.astype(labels.dtype)
+
+@njit(cache=True, nogil=True)
+def _contacts(labels, n_labels):  # -> each label's surface faces; the touching pairs (a < b) and the faces they share
+    """
+    One pass over each voxel and its next neighbour in x, y and z: a face between two different labels adds to both
+    labels' surfaces (not to the background's), and, if neither is background, to the pair's shared faces.
+    """
+    z_len, y_len, x_len = labels.shape
+    surface = np.zeros(n_labels + 1, np.int64)
+    codes = np.empty(1024, np.int64)  # each shared face, as a * (n_labels + 1) + b
+    m = 0
+    for z in range(z_len):
+        for y in range(y_len):
+            for x in range(x_len):
+                a = np.int64(labels[z, y, x])
+                for step in range(3):
+                    if step == 0:
+                        if x + 1 == x_len:
+                            continue
+                        b = np.int64(labels[z, y, x + 1])
+                    elif step == 1:
+                        if y + 1 == y_len:
+                            continue
+                        b = np.int64(labels[z, y + 1, x])
+                    else:
+                        if z + 1 == z_len:
+                            continue
+                        b = np.int64(labels[z + 1, y, x])
+                    if a == b:
+                        continue
+                    if a:
+                        surface[a] += 1
+                    if b:
+                        surface[b] += 1
+                    if a and b:
+                        if m == len(codes):
+                            codes = _grow(codes)
+                        codes[m] = min(a, b) * (n_labels + 1) + max(a, b)
+                        m += 1
+    codes = np.sort(codes[:m])  # each pair's faces one after another
+    n_pairs = 0
+    for i in range(m):
+        if i == 0 or codes[i] != codes[i - 1]:
+            n_pairs += 1
+    pair_a = np.empty(n_pairs, np.int64)
+    pair_b = np.empty(n_pairs, np.int64)
+    shared = np.zeros(n_pairs, np.int64)
+    p = -1
+    for i in range(m):
+        if i == 0 or codes[i] != codes[i - 1]:  # a new pair
+            p += 1
+            pair_a[p], pair_b[p] = codes[i] // (n_labels + 1), codes[i] % (n_labels + 1)
+        shared[p] += 1
+    return surface, pair_a, pair_b, shared
+
+@njit(cache=True, nogil=True)
+def _join_pairs(parent, a, b):  # joins each pair's sets, then points every label straight at its root (smallest label)
+    for i in range(len(a)):
+        _union(parent, a[i], b[i])
+    for label in range(len(parent)):
+        parent[label] = _find(parent, label)
+
+@njit(cache=True, nogil=True)
+def _relabel(labels, new_label):  # each voxel's label replaced by new_label[label], in place (0 stays 0)
+    flat = labels.ravel()
+    for i in range(len(flat)):
+        if flat[i]:
+            flat[i] = new_label[flat[i]]
 
 @njit(cache=True, nogil=True)
 def _pad_planes(labels, n, included, out):  # pads each z slice: along x here, then along y (_pad_y)
@@ -1970,7 +2079,7 @@ def _pad_y(pt_x, pt_d, row_start, src, out, reach):  # adds y to the nearest-obj
 #     4. findfoci_combined                          bgnorm on (both rounds) and off, Out of bounds on and off, uint16
 #                                                   and uint32 objects, a focus that splits
 #     5. _group_by_label                            uint16 and uint32 labels (medians by sorting)
-#     6. pad_objects                                uint16 and uint32 labels
+#     6. pad_objects                                uint16 and uint32 labels, merging on and off
 #     7. _contours_2d                               each labels layer type
 #   => prints the time taken
 
@@ -2004,8 +2113,9 @@ def warm_up_numba():  # compiles every numba function the panels will use, on ti
     _normalised.image = None  # don't keep the tiny buffer
     for label_dtype in (np.uint16, np.uint32):  # medians by sorting: objects layers with many labels
         _group_by_label(np.ones((1, 2, 2), dtype=label_dtype))
-    for label_dtype in (np.uint16, np.uint32):  # Pad objects on nuclei or foci layers
+    for label_dtype in (np.uint16, np.uint32):  # Pad objects on nuclei or foci layers, merging touching objects or not
         pad_objects(np.eye(4, dtype=label_dtype).reshape(1, 4, 4), 2, False)
+        pad_objects(np.eye(4, dtype=label_dtype).reshape(1, 4, 4), 1, False, merge=True, contact=1)
     for label_dtype in (np.uint8, np.uint16, np.uint32, np.int32, np.int64):  # contours of labels layers of these types
         _contours_2d(np.ones((8, 8), dtype=label_dtype), 2, label_dtype(0), label_dtype(np.iinfo(label_dtype).min))
     print(f"numba warm-up done in {time.time() - t0:.1f} s")
@@ -2155,7 +2265,7 @@ def _reflect(i, n):  # index i mirrored into 0..n-1, as scipy.ndimage's 'reflect
 #     4. layer_id, FociInfo                                          => settings record
 #     5. _add_result(mask, name, settings record)                    => 'Foci' labels layer
 #   Pad objects click -> pad_objects_widget(settings)
-#     1. pad_objects(objects labels, pixels, included)               => padded mask
+#     1. pad_objects(objects labels, pixels, included, merge, contact) => padded mask (touching objects merged)
 #     2. layer_id, PadInfo                                           => settings record
 #     3. _add_result(mask, name, settings record)                    => 'Padded' labels layer
 #   Image dropdown changed        -> image_changed(panel, image name) => Channel choices, Threshold and size limits
@@ -2320,22 +2430,30 @@ PAD_OBJECTS_OPTIONS = dict(  # Pad objects panel's widget options
              "tooltip": "a layer made by Find nuclei, Find foci or Pad objects"},
     Pixels={"min": 0, "max": 1000, "step": 1, "value": 5,
             "tooltip": "how far to grow each object in y and x, in pixels (each z slice on its own). Objects "
-                       "closer than twice this meet halfway"},
-    included={"label": "Included", "widget_type": "CheckBox", "value": True,
+                       "closer than twice this meet halfway. 0: no padding (e.g. to merge touching objects only)"},
+    included={"label": "Include object", "widget_type": "CheckBox", "value": True,
               "tooltip": "on: each object plus its padding. off: the padding only (a ring around each object)"},
+    merge={"label": "Merge objects", "widget_type": "CheckBox", "value": False,
+           "tooltip": "merge padded objects that touch (in x, y or z), so objects closer than twice Pixels merge "
+                      "(with Pixels 0, objects that already touch). A merged object takes the smallest label of its "
+                      "group"},
+    Contact={"label": "Contact (1-100)", "min": 1, "max": 100, "step": 1, "value": 1,
+             "tooltip": "how much two objects must touch to merge: the faces they share as a share of the smaller "
+                        "one's surface. 1: any contact; 50: about half its surface; 100: all of it"},
     name_user={"label": "Name", "widget_type": "LineEdit", "value": "Auto"},
 )
 
 @magicgui(call_button="Pad objects", **PAD_OBJECTS_OPTIONS)
 def pad_objects_widget(Objects: str, Pixels: int = 5, included: bool = True,  # Pad objects panel
-                       name_user: str = "Auto"):
+                       merge: bool = False, Contact: int = 1, name_user: str = "Auto"):
     pad_objects_widget.enabled = False  # no second click while running
     try:
         objects_layer = viewer.layers[Objects]
-        padded = pad_objects(np.ascontiguousarray(objects_layer.data), Pixels, included)
+        padded = pad_objects(np.ascontiguousarray(objects_layer.data), Pixels, included, merge, Contact)
         meta = objects_layer.metadata
         _add_result(padded, name_user, 'Padded', 'padded', meta['parent'], meta['channel'],
-                    PadInfo(object_id=layer_id(objects_layer), pixels=Pixels, included=included))
+                    PadInfo(object_id=layer_id(objects_layer), pixels=Pixels, included=included, merge=merge,
+                            contact=Contact))
     finally:
         pad_objects_widget.enabled = True  # re-enabled even if padding fails
 
@@ -2441,7 +2559,8 @@ def _batch_find_foci(image, results, settings):  # Find foci step on one image -
                              split=settings['Split'])
 
 def _batch_pad_objects(image, results, settings):  # Pad objects step on one image -> padded mask
-    return pad_objects(np.ascontiguousarray(results[settings['Objects']]), settings['Pixels'], settings['included'])
+    return pad_objects(np.ascontiguousarray(results[settings['Objects']]), settings['Pixels'], settings['included'],
+                       settings['merge'], settings['Contact'])
 
 STEP_TYPES = (  # the image steps a pipeline can have, in the order the pipeline window lists them
     pipeline.StepType(key='find_nuclei', title='FIND NUCLEI', panel=find_nuclei_widget, options=FIND_NUCLEI_OPTIONS,
@@ -2449,7 +2568,8 @@ STEP_TYPES = (  # the image steps a pipeline can have, in the order the pipeline
     pipeline.StepType(key='find_foci', title='FIND FOCI', panel=find_foci_widget, options=FIND_FOCI_OPTIONS,
                       result_name='Foci', run=_batch_find_foci, inputs=('Objects',), parent='Objects'),
     pipeline.StepType(key='pad_objects', title='PAD OBJECTS', panel=pad_objects_widget, options=PAD_OBJECTS_OPTIONS,
-                      result_name='Padded', run=_batch_pad_objects, inputs=('Objects',), channel_from='Objects'),
+                      result_name='Padded', run=_batch_pad_objects, inputs=('Objects',), channel_from='Objects',
+                      enabled_by={'Contact': 'merge'}),
 )
 
 
@@ -2466,34 +2586,58 @@ STEP_TYPES = (  # the image steps a pipeline can have, in the order the pipeline
 #    1. warm_up_numba()                                compiles the numba functions
 #    2. use_fast_contours()                            faster contour drawing
 #    3. napari.Viewer()                                opens napari
-#    4. tiny labels layer added, removed               loads napari's labels code now rather than on the first click
-#    5. pipeline.BatchPanel(STEP_TYPES, PANEL_WIDTH)   the Batch analyse panel
-#    6. harmony.CompilePanel(on_compiled)              the Harmony compile panel. on_compiled is batch_panel.
+#    4. use_immersa_icon(viewer)                       Immersa's icon (immersa.ico) in place of napari's logo
+#    5. tiny labels layer added, removed               loads napari's labels code now rather than on the first click
+#    6. pipeline.BatchPanel(STEP_TYPES, PANEL_WIDTH)   the Batch analyse panel
+#    7. harmony.CompilePanel(on_compiled)              the Harmony compile panel. on_compiled is batch_panel.
 #                                                      set_image_folder: a compile that writes every file makes its
 #                                                      output folder Batch analyse's image folder
-#    7. panels laid out                                the three analysis panels, then Batch analyse and Harmony
+#    8. panels laid out                                the three analysis panels, then Batch analyse and Harmony
 #                                                      compile, in a scroll area, each under a header button that
 #                                                      shows or hides it (_show_panel; hidden at start), with
 #                                                      dividers between them
-#    8. events connected                               Image dropdowns -> image_changed; layers added / removed /
-#                                                      renamed -> update_dropdowns
-#    9. scroll area docked on the right                PANEL_WIDTH wide to start
-#   10. the images given opened                        each one's 'inserted' event fills the dropdowns
-#   11. napari.run()
+#    9. events connected                               tick boxes -> the settings they enable (pipeline.
+#                                                      link_enabled); Image dropdowns -> image_changed; layers added /
+#                                                      removed / renamed -> update_dropdowns
+#   10. scroll area docked on the right                PANEL_WIDTH wide to start
+#   11. the images given opened                        each one's 'inserted' event fills the dropdowns
+#   12. on_ready queued                                called once the event loop starts, i.e. the window is drawn
+#                                                      (the immersa command's: closes the splash, splash.py)
+#   13. napari.run()
 
-def main(images=()):  # starts Immersa: napari with the panels docked, the image files given opened
+ICON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "immersa.ico")  # the app icon, 16 to 256 px
+
+def use_immersa_icon(viewer):  # Immersa's icon in place of napari's logo: its windows, the taskbar or the dock
+    """
+    napari sets its logo as the Qt application's icon when it makes its window, so this runs after napari.Viewer().
+    The application's icon is used by every window without its own (the pipeline, layout and summary windows, the
+    message boxes) and, on macOS, by the dock. The main window is given it too, so it keeps Immersa's icon if napari
+    sets its logo again (as it does when napari's logo setting is changed); on Windows the taskbar shows that
+    window's icon. Nothing changes if the icon file is missing or Qt can't read it.
+    """
+    from qtpy.QtGui import QIcon
+    from qtpy.QtWidgets import QApplication
+    icon = QIcon(ICON_PATH)
+    if not os.path.isfile(ICON_PATH) or not icon.availableSizes():
+        return
+    QApplication.instance().setWindowIcon(icon)
+    viewer.window._qt_window.setWindowIcon(icon)
+
+def main(images=(), on_ready=None):  # starts Immersa: napari with the panels docked, the image files given opened
     """
     viewer, batch_panel and harmony_panel are module globals: the panels' functions use viewer (e.g. viewer.layers).
+    on_ready(): called once everything is made and the event loop has started (the immersa command closes its splash).
     """
     global viewer, batch_panel, harmony_panel
     from qtpy.QtWidgets import QWidget, QVBoxLayout, QFrame, QScrollArea, QPushButton
-    from qtpy.QtCore import Qt
+    from qtpy.QtCore import Qt, QTimer
 
     # compile the numba functions before the viewer opens (in this thread: everything runs on one thread)
     warm_up_numba()
     use_fast_contours()
 
     viewer = napari.Viewer(title="Immersa")
+    use_immersa_icon(viewer)
 
     # add and remove a tiny labels layer: napari's first labels layer loads ~0.3 s of modules, so this moves that wait
     # off the first click. Done before the events are connected, so the widgets don't see it
@@ -2534,6 +2678,10 @@ def main(images=()):  # starts Immersa: napari with the panels docked, the image
     scroll_area.setWidget(container)
     scroll_area.setMinimumHeight(200)
 
+    # a tick box -> the settings that depend on it greyed out while it is off (Pad objects' Contact: Merge objects)
+    for step_type in STEP_TYPES:
+        pipeline.link_enabled(step_type.panel, step_type.enabled_by)
+
     # Image dropdown changed -> Channel choices and limits
     find_nuclei_widget.Image.changed.connect(partial(image_changed, find_nuclei_widget))
     find_foci_widget.Image.changed.connect(partial(image_changed, find_foci_widget))
@@ -2552,6 +2700,8 @@ def main(images=()):  # starts Immersa: napari with the panels docked, the image
     for path in images:  # after the panels are docked: each image's 'inserted' event fills the dropdowns
         viewer.open(path)
 
+    if on_ready:  # a timer of 0 runs once the event loop has started: after the window is drawn
+        QTimer.singleShot(0, on_ready)
     napari.run()
 
 

@@ -106,10 +106,6 @@ def run_path(run, name):  # a file of a run by its name without the suffix -> it
     return os.path.join(folder, stem + suffix + extension)
 
 
-def column(rows, j):  # a wide table's column j, without its header and empty cells
-    return [row[j] for row in rows[1:] if j < len(row) and row[j] != ""]
-
-
 def object_sizes(labels):  # voxels of each object, in label order
     counts = np.bincount(labels.ravel())
     counts[0] = 0
@@ -148,13 +144,15 @@ def app(image_folders, tmp_path_factory):  # Immersa started on the first test i
     patch.setattr(pipeline.harmony, "QMessageBox", Messages)  # the no-layout question (also immersa.harmony)
     patch.setattr(napari, "run", lambda *args, **kwargs: None)  # main() returns; wait() runs Qt's events instead
     first_image = os.path.join(image_folders["imgs"], "img_00.tif")
-    immersa.main([first_image])
+    ready = []  # on_ready's calls (the immersa command's closes the splash)
+    immersa.main([first_image], on_ready=lambda: ready.append(True))
     errors = []
     from napari.utils.notifications import notification_manager
     notification_manager.notification_ready.connect(lambda n: errors.append((str(n.severity), n.message)))
     wait(1)
     yield SimpleNamespace(module=immersa, pipeline=pipeline, viewer=immersa.viewer, batch=immersa.batch_panel,
-                          compile=immersa.harmony_panel, errors=errors, work=str(tmp_path_factory.mktemp("pipelines")),
+                          ready=ready, compile=immersa.harmony_panel, errors=errors,
+                          work=str(tmp_path_factory.mktemp("pipelines")),
                           folders=image_folders, state={})
     immersa.viewer.close()
     patch.undo()
@@ -164,6 +162,10 @@ def app(image_folders, tmp_path_factory):  # Immersa started on the first test i
 def test_start_up(app):  # opened with the image given; main window settings for the pipeline steps to start from
     fn, ff, fp = app.module.find_nuclei_widget, app.module.find_foci_widget, app.module.pad_objects_widget
     assert app.viewer.title == "Immersa"
+    assert app.ready == [True]  # on_ready called once, after start-up (the splash closed)
+    from qtpy.QtWidgets import QApplication
+    for icon in (QApplication.instance().windowIcon(), app.viewer.window._qt_window.windowIcon()):  # not napari's
+        assert {s.width() for s in icon.availableSizes()} == {16, 24, 32, 48, 64, 128, 256}
     assert list(fn.Channel.choices) == [0, 1]  # the image given on the command line is open
     # main window settings that new pipeline steps must start from
     fn.Threshold.value = 210
@@ -173,6 +175,11 @@ def test_start_up(app):  # opened with the image given; main window settings for
     ff.Threshold.value = 190
     ff.Split.value = 90
     fp.Pixels.value = 4
+    assert fp.included.label == "Include object" and not fp.merge.value
+    assert not fp.Contact.enabled  # greyed out while Merge objects is off
+    fp.merge.value = True
+    fp.Contact.value = 30
+    assert fp.Contact.enabled
     from qtpy.QtWidgets import QPushButton
     headers = [w for w in app.batch.native.parentWidget().findChildren(QPushButton) if w.isCheckable()]
     assert len(headers) == 5
@@ -182,13 +189,16 @@ def test_start_up(app):  # opened with the image given; main window settings for
     wait(0.5)
     shot(app.viewer.window._qt_window, "01_main_window")
     assert not app.batch._run_button.isEnabled()
+    total, start = app.pipeline.harmony.thread_counts()
+    for threads in (app.batch._threads, app.compile._threads):  # both start at thread_counts' value
+        assert threads.value() == start and threads.maximum() == total
     app.state["started"] = True
 
 
 # ------------------------------------------------------------------------------------------------ pipeline window
 def test_pipeline_window_selection(app):  # choosing and unchoosing functions, and Add only with one chosen
     need(app, "started")
-    app.batch._create()
+    app.batch._edit()
     wait(0.5)
     pw = app.batch._window
     shot(pw, "02_pipeline_empty")
@@ -218,6 +228,11 @@ def test_steps_inherit_settings_and_link(app):  # new steps take the main window
     assert s1.settings["Channel"].value == 1 and s1.settings["Threshold"].value == 190
     assert s1.settings["Split"].value == 90
     assert s2.settings["Pixels"].value == 4
+    assert s2.settings["merge"].value is True and s2.settings["Contact"].value == 30 and s2.settings["Contact"].enabled
+    s2.settings["merge"].value = False; wait(0.05)  # the step's own Contact greyed out, keeping its value
+    assert not s2.settings["Contact"].enabled and s2.settings["Contact"].value == 30
+    app.module.pad_objects_widget.merge.value = False  # the main window as the later tests expect
+    assert not app.module.pad_objects_widget.Contact.enabled
     assert s1.refs["Objects"] is s0 and s1.settings["Objects"].value == "Nuclei"  # nearest result above
     assert s2.refs["Objects"] is s1 and s2.settings["Objects"].value == "Foci"
     assert list(s1.settings["Objects"].choices) == ["Nuclei"]  # only results above
@@ -339,7 +354,7 @@ def test_data_steps_in_window(app):  # data steps: their inputs, flags, saving a
     ci.arrow.click(); wait(0.05)
     assert not ci.settings.native.isHidden()
     assert not ci.settings["bgnorm"].enabled and ci.settings["bgnorm"].value is False  # Padded has no parent
-    assert ci.header.text() == "4. CHANNEL INTENSITY   →   Padded"
+    assert ci.header.text() == "4. CALCULATE INTENSITY   →   Padded"
     ci.settings["Layer"].value = "Foci"; wait(0.1)
     assert ci.refs["Layer"] is st[1] and ci.settings["bgnorm"].enabled
     ci.settings["bgnorm"].value = True
@@ -364,7 +379,7 @@ def test_data_steps_in_window(app):  # data steps: their inputs, flags, saving a
     functions["find_foci"].click(); pw._add_button.click(); wait(0.2)
     f2 = pw._steps[3]
     assert f2.name == "Foci [1]" and f2.refs["Objects"] is st[2] and pw._steps[4] is ci
-    assert ci.header.text().startswith("5. CHANNEL INTENSITY")  # numbered after every image step
+    assert ci.header.text().startswith("5. CALCULATE INTENSITY")  # numbered after every image step
     f2.settings["Objects"].value = "Nuclei"; f2.settings["Threshold"].value = 400; f2.settings["Split"].value = 0
     f2.settings["Channel"].value = 1; f2.settings["Size"].value = (20, 0); wait(0.1)
     functions["colocalisation"].click(); pw._add_button.click(); wait(0.2)
@@ -380,7 +395,7 @@ def test_data_steps_in_window(app):  # data steps: their inputs, flags, saving a
     assert bottom.type.key == "morphology" and bottom.refs["Layer"] is f2 and flag not in bottom.header.styleSheet()
     assert list(bottom.settings["Layer"].choices) == ["Nuclei", "Foci", "Padded", "Foci [1]"]  # every result
     bottom.header.click(); pw._remove_button.click(); wait(0.2)
-    ci.header.click(); pw._add_button.click(); wait(0.2)  # Morphology is still the function selected
+    ci.header.click(); pw._add_button.click(); wait(0.2)  # Calculate morphology is still the function selected
     above = pw._steps[pw._steps.index(ci) - 1]
     assert above.type.key == "morphology" and pw._steps[3] is f2
     above.header.click(); pw._remove_button.click(); wait(0.2)
@@ -462,12 +477,13 @@ def test_image_only_run(app):  # a run of the image steps on 2 threads: its file
     assert batch._run_button.isEnabled() and batch._run_button.text() == "Run!"
     assert run._bar.value() == N_IMAGES and len(run._durations) == N_IMAGES and run._n_failed == 0
     # the same analysis called directly
-    expected_sizes, expected_sums, expected_counts0 = [], [], None
+    expected_sizes, expected_sums, expected_counts0, padded_sizes = [], [], None, []
     for path in sorted(os.path.join(imgs, name) for name in os.listdir(imgs) if name.endswith(".tif")):
         image = tifffile.imread(path)
         nuclei = app.module.nucleate(image[0], **NUCLEI)
         foci = app.module.findfoci_combined(image[1], nuclei, **FOCI)
         padded = app.module.pad_objects(nuclei, 5, True)
+        padded_sizes += object_sizes(padded).tolist()
         sizes = np.bincount(nuclei.ravel())
         sums = np.bincount(nuclei.ravel(), weights=image[0].ravel().astype(float))
         expected_sizes += sizes[1:][sizes[1:] > 0].tolist()
@@ -483,9 +499,10 @@ def test_image_only_run(app):  # a run of the image steps on 2 threads: its file
     assert re.fullmatch(r"_test_pipeline_\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d( \[\d+\])?", suffix)
     assert all(n.endswith(suffix + ".csv") or n in (suffix[1:] + ".json", "run_log" + suffix + ".txt")
                for n in os.listdir(out) if suffix[1:] in n)
-    # Nuclei's properties and Foci_per_Nuclei are in Nuclei_combined, so not saved themselves (the Summary is)
-    assert run_files(run) == ["Foci_properties.csv", "Nuclei_combined.csv", "Padded_properties.csv",
-                              "Summary_Foci_per_Nuclei.csv", "run_log.txt", "test_pipeline.json"]
+    # each result's per-object tables are in per_<result>_analysis (Nuclei's: its properties and Foci_per_Nuclei), so
+    # not saved themselves (Foci_per_Nuclei's Summary is)
+    assert run_files(run) == ["Summary_Foci_per_Nuclei.csv", "per_Foci_analysis.csv", "per_Nuclei_analysis.csv",
+                              "per_Padded_analysis.csv", "run_log.txt", "test_pipeline.json"]
     as_run, _ = pipeline.read_pipeline(run_path(run, "test_pipeline.json"), batch._step_types)
     source, _ = pipeline.read_pipeline(app.state["saved"], batch._step_types)
     assert [(s.type.key, s.name, s.settings) for s in as_run] == [(s.type.key, s.name, s.settings) for s in source]
@@ -496,8 +513,8 @@ def test_image_only_run(app):  # a run of the image steps on 2 threads: its file
         os.remove(os.path.join(folder, s[1:] + ".json"))
     log_file = open(run_path(run, "run_log.txt")).read()
     assert "img_00.tif" in log_file and f"Finished: {N_IMAGES} of {N_IMAGES}" in log_file and "tables saved" in log_file
-    # the tables: Nuclei_combined holds its properties and foci per nucleus
-    combined = read_csv(run_path(run, "Nuclei_combined.csv"))
+    # the tables: per_Nuclei_analysis holds its properties and foci per nucleus
+    combined = read_csv(run_path(run, "per_Nuclei_analysis.csv"))
     assert combined[0] == ["File name", "Sample", "Object", "Nuclei size", "Nuclei sum intensity",
                            "Nuclei intensity per pixel", "Foci count", "Foci mean size", "Foci mean sum intensity"]
     assert [int(r[3]) for r in combined[1:]] == expected_sizes  # in image order
@@ -508,8 +525,13 @@ def test_image_only_run(app):  # a run of the image steps on 2 threads: its file
     assert [int(r[6]) for r in rows0] == expected_counts0 and all(r[1] == "img" for r in rows0)
     files = list(dict.fromkeys(r[0] for r in combined[1:]))
     assert files == sorted(files)
-    properties = read_csv(run_path(run, "Padded_properties.csv"))  # Padded's only per-object table: kept
-    assert properties[0] == ["Sum intensity img", "Size img", "Intensity per pixel img"]
+    padded = read_csv(run_path(run, "per_Padded_analysis.csv"))  # only its properties: rows too, no parent column
+    assert padded[0] == ["File name", "Sample", "Object", "Padded size", "Padded sum intensity",
+                         "Padded intensity per pixel"]
+    assert [int(r[3]) for r in padded[1:]] == padded_sizes
+    foci_table = read_csv(run_path(run, "per_Foci_analysis.csv"))  # a result with a parent: its object first
+    assert foci_table[0] == ["File name", "Sample", "Object", "Nuclei object", "Foci size", "Foci sum intensity",
+                             "Foci intensity per pixel"]
     summary = read_csv(run_path(run, "Summary_Foci_per_Nuclei.csv"))  # still saved: per-sample means
     counts = [int(r[6]) for r in combined[1:]]
     sizes = [float(r[7]) for r in combined[1:] if r[7] != ""]  # objects with no foci left out of the mean size
@@ -519,8 +541,9 @@ def test_image_only_run(app):  # a run of the image steps on 2 threads: its file
     app.state["image_run"] = True
 
 
-def test_images_that_fail(app):  # a channel the images haven't: each image fails, the run still ends with its tables
+def test_images_that_fail(app, monkeypatch):  # a channel the images haven't: each image fails, the run still ends
     need(app, "image_run")
+    monkeypatch.setattr(app.pipeline.harmony, "memory_warning", lambda items: f"memory is low (test, {items})")
     data = json.load(open(app.state["saved"]))
     data["steps"][1]["settings"]["Channel"] = 3
     path = os.path.join(app.work, "channel3.json")
@@ -533,9 +556,10 @@ def test_images_that_fail(app):  # a channel the images haven't: each image fail
     assert wait(120, lambda: not run._running and not run._saving)
     log = run._log.toPlainText()
     assert run._n_failed == N_IMAGES and "FAILED: the image has 2 channels, so no channel 3" in log
+    assert log.count("WARNING: memory is low (test, images)") == 1  # memory low: warned once a run
     shot(run, "10_progress_failed")
     run.close()
-    assert "Nuclei_combined.csv" in run_files(run) and "FAILED" in open(run_path(run, "run_log.txt")).read()
+    assert "per_Nuclei_analysis.csv" in run_files(run) and "FAILED" in open(run_path(run, "run_log.txt")).read()
 
 
 def test_stop_and_close(app):  # Stop, and closing the window mid-run: both keep the _incomplete tables
@@ -553,9 +577,10 @@ def test_stop_and_close(app):  # Stop, and closing the window mid-run: both keep
     assert len(run._durations) < N_IMAGES and "Stopped:" in run._log.toPlainText() and batch._run_button.isEnabled()
     shot(run, "11_progress_stopped")
     files = run_files(run)
-    assert "Padded_properties_incomplete.csv" in files and "Summary_Foci_per_Nuclei_incomplete.csv" in files
-    assert "Nuclei_combined_incomplete.csv" in files and "Nuclei_combined.csv" not in files
-    assert not any(name.startswith(("Nuclei_properties", "Foci_per_Nuclei")) for name in files)  # combined: none
+    assert "per_Padded_analysis_incomplete.csv" in files and "Summary_Foci_per_Nuclei_incomplete.csv" in files
+    assert "per_Nuclei_analysis_incomplete.csv" in files and "per_Nuclei_analysis.csv" not in files
+    assert not any(name.startswith(("Nuclei_properties", "Foci_per_Nuclei", "Padded_properties"))
+                   for name in files)  # in per_<result>_analysis: none
     # closing the window while running: stops, and closes once the images being analysed are done
     batch._run_button.click()
     run = batch._run_window
@@ -564,7 +589,7 @@ def test_stop_and_close(app):  # Stop, and closing the window mid-run: both keep
     assert run.isVisible() and run._close_when_done
     assert wait(60, lambda: not run.isVisible())
     assert batch._run_button.isEnabled()
-    assert "Nuclei_combined_incomplete.csv" in run_files(run)
+    assert "per_Nuclei_analysis_incomplete.csv" in run_files(run)
 
 
 def test_data_pipeline_run(app):  # a run with every data step on 4 threads: every table against direct calculation
@@ -581,10 +606,11 @@ def test_data_pipeline_run(app):  # a run with every data step on 4 threads: eve
     assert wait(600, lambda: not run._running and not run._saving)
     assert run._n_failed == 0 and len(run._durations) == len(SAMPLES)
     shot(run, "12_progress_data_done")
-    # Nuclei's per-object tables (properties, foci per nucleus, morphology, colocalisation) are all in Nuclei_combined,
-    # and Foci's (properties, channel intensities) in Foci_combined: not saved themselves; their Summaries are
+    # Nuclei's per-object tables (properties, foci per nucleus, morphology, colocalisation) are all in
+    # per_Nuclei_analysis, and Foci's (properties, channel intensities) in per_Foci_analysis: not saved themselves;
+    # their Summaries are
     assert run_files(run) == sorted([
-        "Nuclei_combined.csv", "Foci_combined.csv", "Padded_properties.csv", "Foci [1]_properties.csv",
+        "per_Nuclei_analysis.csv", "per_Foci_analysis.csv", "per_Padded_analysis.csv", "per_Foci [1]_analysis.csv",
         "Summary_Foci_per_Nuclei.csv", "Summary_Colocalisation_Foci [1]_with_Foci_per_Nuclei.csv",
         "Foci_thresholds_per_Nuclei.csv", "Foci_histogram_per_Nuclei.csv", "run_log.txt", "data_pipeline.json"])
     # the same analysis called directly
@@ -598,7 +624,7 @@ def test_data_pipeline_run(app):  # a run with every data step on 4 threads: eve
         nuclei = app.module.nucleate(image[0], **NUCLEI)
         direct[os.path.basename(path)] = (image, nuclei, app.module.findfoci_combined(image[1], nuclei, **FOCI),
                                           app.module.findfoci_combined(image[1], nuclei, **FOCI_1))
-    combined = read_csv(run_path(run, "Nuclei_combined.csv"))
+    combined = read_csv(run_path(run, "per_Nuclei_analysis.csv"))
     morphology_columns = ["Area", "Perimeter", "Equivalent diameter", "Z slices", "Circularity", "Solidity",
                           "Extent", "Max length", "Min width", "Major axis", "Minor axis", "Aspect ratio"]
     assert combined[0] == (["File name", "Sample", "Object", "Nuclei size", "Nuclei sum intensity",
@@ -640,7 +666,7 @@ def test_data_pipeline_run(app):  # a run with every data step on 4 threads: eve
     coloc_summary = read_csv(run_path(run, "Summary_Colocalisation_Foci [1]_with_Foci_per_Nuclei.csv"))
     assert coloc_summary[0][:3] == ["Sample", "n images", "n objects"]
     assert [r[0] for r in coloc_summary[1:]] == ["ctrl", "drug A"]
-    foci_combined = read_csv(run_path(run, "Foci_combined.csv"))
+    foci_combined = read_csv(run_path(run, "per_Foci_analysis.csv"))
     assert foci_combined[0] == ["File name", "Sample", "Object", "Nuclei object", "Foci size", "Foci sum intensity",
                                 "Foci intensity per pixel", "Sum channel1 bgnorm", "Median channel1 bgnorm",
                                 "Mean channel1 bgnorm"]
@@ -819,14 +845,14 @@ def test_harmony_archive_options(app, harmony_archive, tmp_path):  # ticking, ch
     wait(0.1)
     assert batch._options.isEnabled() and not batch._run_button.isEnabled()
     assert batch._images_label.text() == f"{os.path.basename(previous)}: not a usable Harmony archive"
-    assert not batch._create_layout.isEnabled()  # no archive yet
+    assert not batch._edit_layout.isEnabled()  # no archive yet
     Dialogs.folder = os.path.join(archive, "hs")
     batch._select_images()
     assert batch._images_label.text().startswith("Reading hs...") and not batch._run_button.isEnabled()
     assert wait(30, lambda: not choice.reading)
     wait(0.1)
     assert batch._images_label.text() == "archive (11 images: 6 wells)" and batch._run_button.isEnabled()
-    batch._create_layout.click(); wait(0.3)
+    batch._edit_layout.click(); wait(0.3)
     window = choice._window
     edit_layout(window, (3, 5, 10))  # each timepoint counts as an image
     grid_click(window._grid, row=2, where="row")  # Plate B is shown: its row B
@@ -902,7 +928,7 @@ def test_harmony_layout_window(app, harmony_archive, tmp_path):  # the archive c
     need(app, "image_run")
     panel, choice = app.compile, app.compile._archive
     archive, _ = harmony_archive
-    assert not panel._compile_button.isEnabled() and not panel._create.isEnabled()
+    assert not panel._compile_button.isEnabled() and not panel._edit.isEnabled()
     Dialogs.folder = os.path.join(archive, "hs")  # its hs folder: the archive is still the folder above it
     app.errors.clear()
     panel._select_archive()
@@ -931,7 +957,7 @@ def test_harmony_layout_window(app, harmony_archive, tmp_path):  # the archive c
     Messages.answer = None
     assert Messages.log and Messages.log[-1][0] == "question" and "no layout" in Messages.log[-1][1]
     assert "every well of the archive will be compiled" in Messages.log[-1][2] and panel._run_window is None
-    panel._create.click(); wait(0.3)
+    panel._edit.click(); wait(0.3)
     window = choice._window
     assert window.isVisible()
     edit_layout(window, (3, 5, 9))
@@ -961,14 +987,16 @@ def test_harmony_layout_window(app, harmony_archive, tmp_path):  # the archive c
     from qtpy.QtWidgets import QPushButton
     close = [b for b in window.findChildren(QPushButton) if b.text() == "Close"]
     close[0].click(); wait(0.1)
-    assert not window.isVisible()  # Close hides it; Create layout shows it again as it was
-    panel._create.click(); wait(0.2)
+    assert not window.isVisible()  # Close hides it; Edit layout shows it again as it was
+    panel._edit.click(); wait(0.2)
     assert window.isVisible() and choice._window is window
     app.state["layout"] = Dialogs.save_path
 
 
-def test_harmony_compile(app, harmony_archive):  # the archive compiled with the layout, into hs, for Batch analyse
+def test_harmony_compile(app, harmony_archive, monkeypatch):  # the archive compiled with the layout, into hs
     need(app, "layout")
+    warnings = iter([None, None, "memory is low (test)"])  # low from the third check on: warned once
+    monkeypatch.setattr(app.pipeline.harmony, "memory_warning", lambda items="files": next(warnings, "memory is low"))
     panel, batch = app.compile, app.batch
     archive, stacks = harmony_archive
     hs = os.path.join(archive, "hs")
@@ -990,6 +1018,7 @@ def test_harmony_compile(app, harmony_archive):  # the archive compiled with the
     assert "Warning: Plate Plate A: 2 wells have fewer than 2 fields" in log
     assert re.search(r"r02c03_Plate A_2.tiff   [\d.]+ s   1 plane not found, written blank", log)
     assert "Finished: 9 of 9 files written, 1 with blank planes" in log
+    assert log.count("WARNING: memory is low") == 1 and "WARNING: memory is low (test)" in log
     guid_a = PLATES[0][0]  # always flatfield corrected: close to the planes as written, not the same
     compiled, raw = tifffile.imread(os.path.join(hs, "ctrl_Plate A_2.tiff")), stacks[(guid_a, "r01c01", 2, 1)]
     assert compiled.shape == raw.shape and not np.array_equal(compiled, raw)
@@ -1020,7 +1049,7 @@ def test_batch_on_compiled(app, harmony_archive):  # the pipeline run on the com
     assert [row[:2] for row in summary[1:]] == [["ctrl_24h_Plate A", "1"], ["ctrl_Plate A", "2"],  # natural order
                                                 ["drug_1uM_Plate A", "2"], ["r02c03_Plate A", "3"],
                                                 ["r03c01_Time_t1", "1"], ["r03c01_Time_t2", "1"]]
-    per = read_csv(run_path(run, "Nuclei_combined.csv"))
+    per = read_csv(run_path(run, "per_Nuclei_analysis.csv"))
     assert per[0][6] == "Foci count"
     image = tifffile.imread(os.path.join(app.state["compiled"], "r03c01_Time_1.tiff"))[1]  # its second timepoint
     nuclei = app.module.nucleate(image[0], **NUCLEI)

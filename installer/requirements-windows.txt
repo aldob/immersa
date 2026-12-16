@@ -1,0 +1,357 @@
+# The dependency versions the Windows installer (Install Immersa.bat) installs, for Python 3.12 on 64-bit Windows: the
+# installer reads this file at the release's tag, so each release installs the versions it was tested with.
+# Made from pyproject.toml (with the pyqt6 extra) by:
+#   uv pip compile pyproject.toml --extra pyqt6 --python-platform x86_64-pc-windows-msvc --python-version 3.12 --no-header -o installer/requirements-windows.txt
+# then these lines put back on top. Remake it, and run the tests with it, before each release (README: Releasing).
+annotated-doc==0.0.7
+    # via typer
+annotated-types==0.8.0
+    # via pydantic
+app-model==0.5.1
+    # via napari
+asttokens==3.0.2
+    # via stack-data
+attrs==26.1.0
+    # via
+    #   jsonschema
+    #   referencing
+build==1.6.1
+    # via npe2
+cachey==0.2.1
+    # via napari
+certifi==2026.11.20
+    # via
+    #   napari
+    #   requests
+charset-normalizer==3.5.3
+    # via requests
+click==8.5.1
+    # via dask
+cloudpickle==3.1.3
+    # via dask
+colorama==0.4.6
+    # via
+    #   build
+    #   ipython
+    #   tqdm
+    #   typer
+comm==0.2.3
+    # via ipykernel
+dask==2026.11.0
+    # via napari
+debugpy==1.8.22
+    # via ipykernel
+docstring-parser==0.18.0
+    # via magicgui
+executing==2.3.0
+    # via stack-data
+flexcache==0.3
+    # via pint
+flexparser==0.4
+    # via pint
+freetype-py==2.5.1
+    # via vispy
+fsspec==2026.9.0
+    # via dask
+heapdict==1.0.1
+    # via cachey
+hsluv==5.0.5
+    # via vispy
+idna==3.22
+    # via requests
+imagecodecs==2026.11.11
+    # via immersa (pyproject.toml)
+imageio==2.38.2
+    # via
+    #   napari
+    #   napari-svg
+    #   scikit-image
+in-n-out==0.2.1
+    # via app-model
+ipykernel==7.4.0
+    # via
+    #   napari-console
+    #   qtconsole
+ipython==9.19.1
+    # via
+    #   ipykernel
+    #   napari-console
+ipython-pygments-lexers==1.2.0
+    # via
+    #   ipython
+    #   qtconsole
+jedi==0.20.2
+    # via ipython
+jsonschema==4.26.0
+    # via napari
+jsonschema-specifications==2025.9.1
+    # via jsonschema
+jupyter-client==8.10.0
+    # via
+    #   ipykernel
+    #   qtconsole
+jupyter-core==5.9.1
+    # via
+    #   ipykernel
+    #   jupyter-client
+    #   qtconsole
+kiwisolver==1.5.1
+    # via vispy
+lazy-loader==0.6
+    # via
+    #   napari
+    #   scikit-image
+llvmlite==0.50.0
+    # via numba
+locket==1.0.0
+    # via partd
+lxml==6.2.1
+    # via napari-resources
+magicgui==0.10.2
+    # via
+    #   immersa (pyproject.toml)
+    #   napari
+markdown-it-py==4.3.0
+    # via rich
+matplotlib-inline==0.2.2
+    # via
+    #   ipykernel
+    #   ipython
+mdurl==0.1.2
+    # via markdown-it-py
+napari==0.10.0
+    # via immersa (pyproject.toml)
+napari-console==0.1.5
+    # via napari
+napari-plugin-engine==0.2.1
+    # via napari
+napari-resources==1.0.2
+    # via napari
+napari-svg==0.2.1
+    # via napari
+nest-asyncio2==1.7.4
+    # via ipykernel
+networkx==3.7
+    # via scikit-image
+npe2==0.10.2
+    # via napari
+numba==0.68.1
+    # via immersa (pyproject.toml)
+numpy==2.5.5
+    # via
+    #   immersa (pyproject.toml)
+    #   dask
+    #   imagecodecs
+    #   imageio
+    #   napari
+    #   napari-svg
+    #   numba
+    #   pandas
+    #   scikit-image
+    #   scipy
+    #   tifffile
+    #   vispy
+packaging==26.4
+    # via
+    #   build
+    #   dask
+    #   ipykernel
+    #   lazy-loader
+    #   pooch
+    #   qtconsole
+    #   qtpy
+    #   scikit-image
+    #   vispy
+pandas==3.1.2
+    # via napari
+parso==0.8.8
+    # via jedi
+partd==1.4.2
+    # via dask
+pillow==13.0.0
+    # via
+    #   imageio
+    #   napari
+    #   scikit-image
+pint==0.26.2
+    # via napari
+platformdirs==4.15.1
+    # via
+    #   jupyter-core
+    #   napari
+    #   npe2
+    #   pint
+    #   pooch
+pooch==1.9.0
+    # via scikit-image
+prompt-toolkit==3.0.53
+    # via ipython
+psutil==7.2.2
+    # via
+    #   ipython
+    #   napari
+psygnal==0.17.0
+    # via
+    #   app-model
+    #   magicgui
+    #   napari
+    #   npe2
+pure-eval==0.2.4
+    # via stack-data
+pyconify==0.3.0
+    # via superqt
+pydantic==2.14.4
+    # via
+    #   app-model
+    #   napari
+    #   npe2
+    #   pydantic-extra-types
+    #   pydantic-settings
+    #   typer
+pydantic-core==2.50.5
+    # via pydantic
+pydantic-extra-types==2.11.1
+    # via
+    #   napari
+    #   npe2
+pydantic-settings==2.16.4
+    # via napari
+pygments==2.21.0
+    # via
+    #   ipython
+    #   ipython-pygments-lexers
+    #   napari
+    #   qtconsole
+    #   rich
+    #   superqt
+pyopengl==4.0.0
+    # via napari
+pyproject-hooks==1.3.3
+    # via build
+pyqt6==6.12.1
+    # via immersa (pyproject.toml)
+pyqt6-qt6==6.12.1
+    # via pyqt6
+pyqt6-sip==13.13.1
+    # via pyqt6
+python-dateutil==4.0.0
+    # via
+    #   jupyter-client
+    #   pandas
+python-dotenv==1.2.4
+    # via pydantic-settings
+pywin32==312
+    # via napari
+pyyaml==6.0.5
+    # via
+    #   dask
+    #   napari
+    #   npe2
+pyzmq==27.3.0
+    # via
+    #   ipykernel
+    #   jupyter-client
+qtconsole==5.7.2
+    # via napari-console
+qtpy==2.4.3
+    # via
+    #   immersa (pyproject.toml)
+    #   magicgui
+    #   napari
+    #   napari-console
+    #   qtconsole
+    #   superqt
+referencing==0.37.0
+    # via
+    #   jsonschema
+    #   jsonschema-specifications
+requests==2.34.2
+    # via
+    #   pooch
+    #   pyconify
+rich==15.0.0
+    # via
+    #   npe2
+    #   typer
+rpds-py==2026.9.1
+    # via
+    #   jsonschema
+    #   referencing
+scikit-image==0.26.0
+    # via napari
+scipy==1.18.1
+    # via
+    #   immersa (pyproject.toml)
+    #   napari
+    #   scikit-image
+shellingham==1.5.4
+    # via typer
+stack-data==0.6.3
+    # via ipython
+superqt==0.9.2
+    # via
+    #   immersa (pyproject.toml)
+    #   magicgui
+    #   napari
+tifffile==2026.12.12
+    # via
+    #   immersa (pyproject.toml)
+    #   napari
+    #   scikit-image
+tomli-w==1.2.0
+    # via npe2
+toolz==1.2.0
+    # via
+    #   dask
+    #   napari
+    #   partd
+tornado==6.6.2
+    # via
+    #   ipykernel
+    #   jupyter-client
+tqdm==4.70.2
+    # via napari
+traitlets==5.16.1
+    # via
+    #   ipykernel
+    #   ipython
+    #   jupyter-client
+    #   jupyter-core
+    #   matplotlib-inline
+    #   qtconsole
+typer==0.29.3
+    # via npe2
+typing-extensions==4.16.0
+    # via
+    #   app-model
+    #   flexcache
+    #   flexparser
+    #   jupyter-client
+    #   magicgui
+    #   napari
+    #   pint
+    #   pydantic
+    #   pydantic-core
+    #   pydantic-extra-types
+    #   pydantic-settings
+    #   referencing
+    #   superqt
+    #   typing-inspection
+typing-inspection==0.4.5
+    # via
+    #   pydantic
+    #   pydantic-settings
+tzdata==2026.6
+    # via
+    #   pandas
+    #   python-dateutil
+urllib3==2.8.1
+    # via requests
+vispy==0.17.0
+    # via
+    #   napari
+    #   napari-svg
+wcwidth==0.9.6
+    # via prompt-toolkit
+wrapt==2.5.2
+    # via napari

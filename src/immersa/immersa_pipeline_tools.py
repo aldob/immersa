@@ -10,7 +10,7 @@
 #   Progress window:     images complete / total, time taken and left, bar     -> .csv tables and run log
 #
 # OVERALL FLOW
-#   Create pipeline click  --> PipelineWindow --[Save / Load]--> pipeline .json file --> BatchPanel's pipeline
+#   Edit pipeline click    --> PipelineWindow --[Save / Load]--> pipeline .json file --> BatchPanel's pipeline
 #   Load pipeline click    --> read_pipeline  -----------------------------------------> BatchPanel's pipeline
 #   Select images click    --> list_images    -----------------------------------------> BatchPanel's image folder
 #     (Harmony archive ticked) --> harmony.HarmonySource ------------------------------> BatchPanel's image folder
@@ -22,7 +22,7 @@
 #    2. PIPELINE WINDOW          the two-column window that makes and edits a pipeline
 #    3. BATCH ANALYSE PANEL      the panel in the main window's dock, with its Harmony archive options
 #    4. BATCH RUN                reading the images, running the steps in threads, the progress window
-#    5. DATA ANALYSIS            the tables every pipeline makes, the data analysis steps, the combined tables
+#    5. DATA ANALYSIS            the tables every pipeline makes, the data analysis steps, per_<result>_analysis
 #    6. MEASUREMENTS             measuring one image's results for the tables
 #    7. RESULT TABLES            the output folder, and writing the tables as the images are analysed and at the end
 #
@@ -57,7 +57,6 @@ import math
 import time
 import queue
 import inspect
-import itertools
 import threading
 import traceback
 from concurrent.futures import ThreadPoolExecutor
@@ -123,6 +122,8 @@ else:  # run as a script by immersa.py, which put this folder on the import path
 #                                         called by BatchRun
 #   unique_name(name, names taken)     => name, or name [1], name [2], ...
 #                                         called by PipelineWindow._add and _rename
+#   link_enabled(settings, enabled_by) => each setting greyed out while its tick box is off (e.g. Contact: Merge
+#                                         objects); called by _PipelineStep and immersa.py's main
 
 FILE_KEY = "immersa_pipeline"  # marks a pipeline file; its value is the file format's version
 OLD_FILE_KEYS = ("napari_scipy_pipeline",)  # the marker before the Immersa name: such files are read too
@@ -148,6 +149,7 @@ class StepType:  # an image analysis panel (made by immersa.py, group 12) or a d
     needs_parent: tuple = ()  # data steps: the inputs that only take a result with a parent (a Find foci result)
     parent_only: dict = None  # data steps: setting -> input; the setting (a tick box) can only be on if the input's
                               # result has a parent
+    enabled_by: dict = None   # setting -> tick box: the setting is greyed out while the tick box is off (link_enabled)
     check: object = None      # data steps: check(settings) -> problems with the other settings, e.g. nothing ticked
     tables: object = None     # data steps: tables(step, results) -> the _Tables it adds (group 5)
     tooltip: str = ""         # what it does, shown on its header in the pipeline window
@@ -169,6 +171,17 @@ def _function(step_type):  # the function whose parameters are a step type's set
 
 def _setting_label(step_type, key):  # a setting's name as its widget shows it, e.g. 'Foci A' for Foci_A
     return step_type.options.get(key, {}).get("label", key.replace("_", " "))
+
+def link_enabled(settings, enabled_by):  # greys out each setting while its tick box is off (now and on each change)
+    """
+    settings: a magicgui panel or a pipeline step's settings; enabled_by: setting -> tick box (a StepType's enabled_by;
+    None: nothing). The setting keeps its value while greyed out (e.g. Pad objects' Contact while Merge objects is off).
+    """
+    for setting, box in (enabled_by or {}).items():
+        def update(*_, setting=setting, box=box):  # the setting enabled exactly while its tick box is on
+            settings[setting].enabled = bool(settings[box].value)
+        settings[box].changed.connect(update)
+        update()
 
 def setting_defaults(step_type):  # the step type's settings -> their defaults (Channel 0; inputs None)
     params = inspect.signature(_function(step_type)).parameters
@@ -352,10 +365,10 @@ def unique_name(name, taken):  # name if not taken, else the first of name [1], 
 #     run, makes it Batch analyse's pipeline (on_pipeline).
 # Names are kept unique as napari keeps layer names unique: a name another step has gets [1], [2], ... added. A step
 # keeps the steps whose results its inputs use as objects (_PipelineStep.refs), not as names, so renaming a step keeps
-# the steps below using it. Closing the window only hides it: Create pipeline shows it again as it was.
+# the steps below using it. Closing the window only hides it: Edit pipeline shows it again as it was.
 #
 # FLOW (in call order)
-#   Create pipeline click   -> PipelineWindow(step types, panel width, on_pipeline)   (first click only)
+#   Edit pipeline click     -> PipelineWindow(step types, panel width, on_pipeline)   (first click only)
 #                                |- _function_list                each half's headers
 #                                |- _half                         each half of the steps: its title, a hint while empty
 #   function header click   -> _select_function(header)       => that header selected, the others not; Add enabled
@@ -477,6 +490,7 @@ class _PipelineStep:  # one step in the pipeline window: a divider, its arrow an
         if step_type.result_name:
             self.settings[NAME].value = name
             self.settings[NAME].tooltip = "the name of this step's result, by which the steps below choose it"
+        link_enabled(self.settings, step_type.enabled_by)
 
     def set_expanded(self, expanded):  # shows (or hides) the settings; the arrow as the main window's: ▼ or ▶
         # the arrow is text, so it takes the theme's text colour (an icon can be drawn black on the dark theme)
@@ -826,13 +840,15 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
 ###   3. BATCH ANALYSE PANEL                                                                                         ###
 ###                                                                                                                  ###
 ########################################################################################################################
-# The panel in the main window's dock: Create pipeline (the pipeline window) and Load pipeline, with the chosen
+# The panel in the main window's dock: Edit pipeline (the pipeline window) and Load pipeline, with the chosen
 # pipeline file written underneath; Select images and the Harmony archive tick box, with the chosen folder and its
 # number of images underneath; then Run! and Threads. Run! is enabled once a pipeline that can run and a folder with
 # images are both chosen, and not while a run is going on (or an archive is read). Threads is how many images are
-# analysed at once, each on one thread, up to the computer's number of logical CPUs; it starts at half of them. More
+# analysed at once, each on one thread, up to the computer's number of logical CPUs; it starts at half of them, or,
+# with more than 8, at all but 4 (immersa_harmony_tools.py's thread_counts, as Harmony compile's Threads). More
 # threads need more memory: each holds one image and its results while it works, about 1 GB for 4 channels of 10 x 2160
-# x 2160 (measured: 0.87 GB for 2 channels).
+# x 2160 (measured: 0.87 GB for 2 channels). Nothing limits it: a run warns once if the computer's free memory runs low
+# (immersa_harmony_tools.py's memory_warning), rather than Immersa estimating what images and steps will take.
 # Harmony archive unticked, the folder's images are its .tif / .tiff files; a folder with none that looks like an
 # archive says to tick Harmony archive. Ticked, Select images chooses a Harmony 5.x archive (the archive folder, its
 # hs folder or a measurement folder), and its images are its fields, read from their planes. It is ticked by hand, not
@@ -840,7 +856,7 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
 # archive is immersa_harmony_tools.py's ArchiveChoice: reading it in the background (the label says 'Reading ...',
 # and napari keeps responding), keeping the archive chosen before when a folder can't be used, its layout, and the
 # layout and summary windows; this panel only holds the widgets, kept up to date by _show_harmony each time the
-# ArchiveChoice sends changed. The archive options (Create layout and Load layout, with the layout file underneath)
+# ArchiveChoice sends changed. The archive options (Edit layout and Load layout, with the layout file underneath)
 # are greyed out unless Harmony archive is ticked. An archive's planes are always flatfield corrected with its
 # profiles; with no layout, Run! first asks (a popup) whether to go on with every well, with Harmony's names. Ticking
 # or unticking reads the chosen folder again in the new way. The tables of a run on an archive are saved in the
@@ -849,7 +865,7 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
 # The panel takes the image step types from immersa.py and adds the data step types (group 5) to them.
 #
 # FLOW (in call order)
-#   Create pipeline click        -> _create()                   => the pipeline window shown (made on the first click)
+#   Edit pipeline click          -> _edit()                     => the pipeline window shown (made on the first click)
 #   Load pipeline click          -> _load()
 #     1. read_pipeline(path), pipeline_problems                  (an error or problem: message, nothing changed)
 #     2. set_pipeline(path, steps)                              => the file written under the buttons, Run! updated
@@ -865,7 +881,7 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
 #                                                                  images, the layout, the buttons, Run! updated
 #   Harmony archive ticked / unticked -> _harmony_toggled(ticked) => archive options greyed out or not; the chosen
 #                                                                  folder read again (choose, or _show_folder)
-#   Create layout click          -> ArchiveChoice.create_layout()
+#   Edit layout click            -> ArchiveChoice.edit_layout()
 #   Load layout click            -> ArchiveChoice.load_layout()
 #   Run! click                   -> _run()
 #     1. read_pipeline, pipeline_problems                        again: the file may have changed since
@@ -891,7 +907,7 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
         self._pipeline_path = None  # the chosen pipeline file (None until one is chosen)
         self._chosen_folder = None  # the folder last chosen with Select images, whether or not it has images
         self._image_folder = None  # the chosen folder, if it has images (ticked: the archive's, once read and usable)
-        self._window = None  # the pipeline window, made on the first Create pipeline click
+        self._window = None  # the pipeline window, made on the first Edit pipeline click
         self._run_window = None  # the progress window of the last run
         self._running = False
 
@@ -899,11 +915,11 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
         self._archive = harmony.ArchiveChoice(self.native, "Batch analyse", True)  # ticked: the archive and layout
         self._archive.changed.connect(self._show_harmony)
         grid = QGridLayout(self.native)
-        create, load = QPushButton("Create pipeline"), QPushButton("Load pipeline")
+        edit, load = QPushButton("Edit pipeline"), QPushButton("Load pipeline")
         self._select_button = QPushButton("Select images")
-        create.setToolTip("open the pipeline window, to make or change a pipeline and save it")
+        edit.setToolTip("open the pipeline window, to make or change a pipeline and save it")
         load.setToolTip("choose a saved pipeline (.json) to run")
-        create.clicked.connect(self._create)
+        edit.clicked.connect(self._edit)
         load.clicked.connect(self._load)
         self._select_button.clicked.connect(self._select_images)
         self._harmony_box = QCheckBox("Harmony archive")
@@ -920,18 +936,18 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
                                     "archive folder), their names ending in _<pipeline>_<date>_<time>, with the "
                                     "pipeline as run")
         self._run_button.clicked.connect(self._run)
-        total = (os.process_cpu_count() if hasattr(os, "process_cpu_count") else os.cpu_count()) or 1
+        total, start = harmony.thread_counts()
         self._threads = QSpinBox()
         self._threads.setRange(1, total)
-        self._threads.setValue(max(1, total // 2))
+        self._threads.setValue(start)
         self._threads.setToolTip("how many images are analysed at once, each on one thread. Each thread holds its "
                                  "image and results: about 1 GB for 4 channels of 10 x 2160 x 2160, so too many "
-                                 "threads can run out of memory")
+                                 "threads can run out of memory. The run warns if the computer's memory runs low")
         threads_row = QHBoxLayout()
         for widget in (QLabel("Threads:"), self._threads, QLabel(f"/ {total}")):
             threads_row.addWidget(widget)
         threads_row.addStretch()
-        grid.addWidget(create, 0, 0)
+        grid.addWidget(edit, 0, 0)
         grid.addWidget(load, 0, 1)
         grid.addWidget(self._pipeline_label, 1, 0, 1, 2)
         grid.addWidget(self._select_button, 2, 0, 1, 2)
@@ -946,19 +962,19 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
         self._options = QWidget()
         grid = QGridLayout(self._options)
         grid.setContentsMargins(0, 0, 0, 0)
-        self._create_layout, self._load_layout = QPushButton("Create layout"), QPushButton("Load layout")
-        self._create_layout.setToolTip("open the layout window, to name the archive's plates and wells and leave "
+        self._edit_layout, self._load_layout = QPushButton("Edit layout"), QPushButton("Load layout")
+        self._edit_layout.setToolTip("open the layout window, to name the archive's plates and wells and leave "
                                        "wells out, and save it as a layout file")
         self._load_layout.setToolTip("choose a saved layout (.csv) for the archive")
-        self._create_layout.clicked.connect(self._archive.create_layout)
+        self._edit_layout.clicked.connect(self._archive.edit_layout)
         self._load_layout.clicked.connect(self._archive.load_layout)
         self._layout_label = QElidingLabel()
-        grid.addWidget(self._create_layout, 0, 0)
+        grid.addWidget(self._edit_layout, 0, 0)
         grid.addWidget(self._load_layout, 0, 1)
         grid.addWidget(self._layout_label, 1, 0, 1, 2)
         return self._options
 
-    def _create(self):  # Create pipeline clicked: shows the pipeline window (as it was left, if made before)
+    def _edit(self):  # Edit pipeline clicked: shows the pipeline window (as it was left, if made before)
         if self._window is None:
             self._window = PipelineWindow(self._step_types, self._panel_width, self.set_pipeline,
                                           parent=self.native.window())
@@ -1032,7 +1048,7 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
         self._layout_label.setText(archive.layout_text())
         self._layout_label.setToolTip(archive.layout_path or "")
         ready = bool(archive.folder) and not archive.reading
-        self._create_layout.setEnabled(ready)
+        self._edit_layout.setEnabled(ready)
         self._load_layout.setEnabled(ready)
         if not self._harmony_box.isChecked():
             return
@@ -1178,6 +1194,7 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
 #          |- _ImageMeasures(image, results, layers)          the measurements, each worked out once (group 6)
 #          |- for each table: its measure(measurements)    => the table's columns for this image
 #     3. every 250 ms: _tick()                             => finished images logged; counts, times and bar updated
+#          |- harmony.memory_warning()                        free memory low: logged and shown, once
 #          |- _save(_Output.add, image, measurements)         kept and written to the _incomplete files (writer)
 #          |- _time_left                                      from the mean time per image so far and the images
 #                                                             still being analysed
@@ -1356,7 +1373,7 @@ def _analyse_image(path, steps, tables, layers, reader, state):  # pipeline run 
         measures = _ImageMeasures(image, results, layers)
         chunks = {}
         for table in tables:
-            if table.combined_into and not table.summary:  # not saved: the combined table measures its columns
+            if table.combined_into and not table.summary:  # not saved: per_<result>_analysis measures its columns
                 continue
             if state.stop.is_set():
                 raise _Stopped()
@@ -1396,6 +1413,7 @@ class BatchRun(QWidget):  # the progress window, which also runs the pipeline on
         self._n_ended = self._n_failed = 0  # ended: analysed, failed, stopped or never started
         self._n_noted = 0  # analysed images whose reader noted something (e.g. planes not found, read blank)
         self._errors_printed = set()  # messages of the errors whose traceback is printed (once each)
+        self._memory_warned = False  # memory_warning logged (once a run)
         self._running = self._saving = self._close_when_done = False  # saving: images ended, tables being finished
         self._executor, self._t0, self._t_end = None, 0.0, None
 
@@ -1505,6 +1523,12 @@ class BatchRun(QWidget):  # the progress window, which also runs the pipeline on
             else:
                 for message in messages:
                     self._log_line(message)
+        if self._running and not self._memory_warned:
+            warning = harmony.memory_warning("images")
+            if warning:
+                self._memory_warned = True
+                self._log_line(f"WARNING: {warning}")
+                show_warning(f"Batch analyse: {warning}")
         self._show_progress()
         if self._running and self._n_ended == len(self._images):
             self._end_images()
@@ -1609,45 +1633,46 @@ class BatchRun(QWidget):  # the progress window, which also runs the pipeline on
 ###   5. DATA ANALYSIS                                                                                               ###
 ###                                                                                                                  ###
 ########################################################################################################################
-# The tables a run saves, as a list of _Table (plan_tables): each is one .csv file (with, for some, a Summary file),
-# with a measure function that a worker runs on each image's results (group 6) and a kind that says how the writer
-# lays it out (group 7). Every pipeline saves, for every result:
-#   <result>_properties.csv       wide: Sum intensity, Size and Intensity per pixel (mean) of each object, in the
-#                                 result's channel, raw (no background subtracted)
+# The tables a run saves, as a list of _Table (plan_tables): each has a measure function that a worker runs on each
+# image's results (group 6) and a kind that says how the writer lays it out (group 7). Each result's per-object
+# measurements are saved as one table, a row per object:
+#   per_<result>_analysis.csv     objects: for a result with a parent, first the parent object each object is in;
+#                                 then the columns of each of the result's per-object tables below, side by side. A
+#                                 column measuring what an earlier one did is left out (e.g. Foci_per_<result>'s size,
+#                                 also in <result>_properties)
+# Its per-object tables ("part" tables, measured but not saved themselves: combined_into is per_<result>_analysis)
+# are, for every result:
+#   <result>_properties           Size, Sum intensity and Intensity per pixel (mean) of each object, in the result's
+#                                 channel, raw (no background subtracted)
 # and, for every result that foci are found in (the parent of one or more Find foci results):
-#   Foci_per_<objects>.csv        objects: each object's size and sum intensity, and for each foci result found in it,
-#                                 its number of foci, their mean size and their mean sum intensity (empty with no foci)
-#   Summary_Foci_per_<objects>.csv  each sample's means of those; objects with no foci count as 0 foci, and are left
-#                                 out of the mean foci size and sum intensity
+#   Foci_per_<objects>            each object's size and sum intensity, and for each foci result found in it, its
+#                                 number of foci, their mean size and their mean sum intensity (empty with no foci).
+#                                 Its Summary is saved: Summary_Foci_per_<objects>.csv, each sample's means of those;
+#                                 objects with no foci count as 0 foci, and are left out of the mean foci size and sum
+#                                 intensity
 # A focus belongs to the object holding most of its voxels (all of them, unless Out of bounds let it carry on outside
 # its object or it touches a neighbouring object; a tie goes to the lower label). Sizes are in voxels (of the whole
 # focus), intensities are sums over voxels. The data steps (DATA_STEP_TYPES), added in the pipeline window's Data
-# analysis half, save:
-#   Channel intensity  <stat>_channel<#>_per_<result>.csv, wide, one for each of Sum, Median and Mean ticked: that of
-#                      the chosen channel (numbered as in the panels' Channel) over each object. Background normalise
-#                      (results with a parent only) first subtracts the object's parent object's background, as Find
-#                      foci does: the parent object's median in that channel without the voxels of the result's
-#                      objects (with them, if it has no other voxels). The file name then ends in _bgnorm.
-#   Morphology         <result>_morphology.csv, objects: the features ticked (MORPHOLOGY_FEATURES) of each object's
-#                      outline: its y-x shape seen from above, i.e. every pixel it covers in any z slice. In pixels.
-#   Foci counts        <foci>_thresholds_per_<objects>.csv: each sample's % of objects with at least N foci, for each
-#                      N in Thresholds; <foci>_histogram_per_<objects>.csv (Histogram ticked): how many objects of
-#                      each sample have 0, 1, 2, ... foci, and as a %
-#   Colocalisation     Colocalisation_<A>_with_<B>_per_<objects>.csv, objects, with its Summary: for each object of
-#                      Foci A's parent, the number of foci of A, how many share a voxel with a focus of B, and that as
-#                      a %; and the same for B with A (B's foci counted in A's parent's objects)
-# A result with two or more per-object tables (its properties, Foci_per_<it>, and its Channel intensity, Morphology and
-# Colocalisation tables) gets them as one table instead:
-#   <result>_combined.csv         objects: those tables' columns side by side, a row per object; for a result with a
-#                                 parent, first the parent object each object is in (its Object in the parent's
-#                                 tables). A column measuring what an earlier one did is left out (e.g. Foci_per_
-#                                 <result>'s size, also in <result>_properties)
-# and those tables aren't saved themselves (combined_into: their combined table), as every value of theirs is in it;
-# their Summary files (per-sample means, not in the combined table) still are. A result with one per-object table
-# keeps it (e.g. <result>_properties.csv for a result nothing else measures).
-# Table kinds: "wide" has a column per sample (grouped by data type first, if it has several) and a row per object;
-# "objects" has a row per object, with its file name, sample and label; "thresholds" a row per sample; "histogram" a
-# row per number of foci. Means skip empty values. Names are made safe for file names, and unique (case ignored).
+# analysis half, add (the first two: part tables, in per_<result>_analysis):
+#   Calculate intensity    <stat>_channel<#>_per_<result>, one column for each of Sum, Median and Mean ticked: that
+#                          of the chosen channel (numbered as in the panels' Channel) over each object. Background
+#                          normalise (results with a parent only) first subtracts the object's parent object's
+#                          background, as Find foci does: the parent object's median in that channel without the
+#                          voxels of the result's objects (with them, if it has no other voxels). The column name
+#                          then ends in bgnorm.
+#   Calculate morphology   <result>_morphology: the features ticked (MORPHOLOGY_FEATURES) of each object's outline:
+#                          its y-x shape seen from above, i.e. every pixel it covers in any z slice. In pixels.
+#   Foci counts            <foci>_thresholds_per_<objects>.csv: each sample's % of objects with at least N foci, for
+#                          each N in Thresholds; <foci>_histogram_per_<objects>.csv (Histogram ticked): how many
+#                          objects of each sample have 0, 1, 2, ... foci, and as a %
+#   Colocalisation         Colocalisation_<A>_with_<B>_per_<objects>: for each object of Foci A's parent, the number
+#                          of foci of A, how many share a voxel with a focus of B, and that as a %; and the same for B
+#                          with A (B's foci counted in A's parent's objects). A part table of per_<objects>_analysis;
+#                          its Summary is saved (Summary_Colocalisation_<A>_with_<B>_per_<objects>.csv)
+# Table kinds: "part" is a per-object table saved only as columns of per_<result>_analysis (its measure gives a value
+# per object for each column); "objects" has a row per object, with its file name, sample and label (it is
+# per_<result>_analysis, or a part table that also has a Summary); "thresholds" a row per sample; "histogram" a row per
+# number of foci. Means skip empty values. Names are made safe for file names, and unique (case ignored).
 #
 # FLOW (separate helpers, not one chain; "=>" is what each returns)
 #   plan_tables(steps)                 => the run's _Tables, in order, with unique file names
@@ -1656,8 +1681,8 @@ class BatchRun(QWidget):  # the progress window, which also runs the pipeline on
 #     |- _default_tables(results)         each result's properties; Foci_per_<objects> for each parent
 #     |- for each data step: its type's tables(step, results) => its _Tables
 #          _channel_intensity_tables, _morphology_tables, _foci_counts_tables, _colocalisation_tables
-#     |- _combined_tables(tables, results) <result>_combined for each result with two or more per-object tables;
-#                                         those tables marked as combined into it (not saved; their Summary is)
+#     |- _combined_tables(tables, results) per_<result>_analysis for each result; its per-object tables marked as
+#                                         combined into it (not saved; their Summary is)
 #     |- _file_name                       each table's name with characters files can't have replaced
 #   check(settings) of each data step type => problems with its settings
 #                                         called by step_problems
@@ -1671,21 +1696,21 @@ class BatchRun(QWidget):  # the progress window, which also runs the pipeline on
 @dataclass
 class _Table:  # one output table: a .csv file (and, for some, its Summary file) in the run's output folder
     key: str            # file name without .csv, unique in the run (plan_tables makes it so)
-    kind: str           # 'wide', 'objects', 'thresholds' or 'histogram' (see this group's description)
-    columns: list       # wide: data types (None for one with no name); objects: data columns after Object;
+    kind: str           # 'part', 'objects', 'thresholds' or 'histogram' (see this group's description)
+    columns: list       # part: its columns (None for one with no name); objects: data columns after Object;
                         # thresholds: column names, one per N; histogram: column names (foci count, objects)
     measure: object     # measure(_ImageMeasures) -> {column: one value per object}, for one image (worker threads)
     summary: bool = False  # objects tables: also Summary_<key>.csv, each sample's means
     levels: tuple = ()  # thresholds: each N, in the order of columns
-    rows: str = None    # per-object tables (wide and objects): the result whose objects are its rows
-    combine: tuple = () # per-object tables: what each column gives <rows>_combined, as (column in measure's values,
+    rows: str = None    # per-object tables (part and objects): the result whose objects are its rows
+    combine: tuple = () # per-object tables: what each column gives per_<rows>_analysis, as (column in its values,
                         # its name there, what it measures: tables measuring the same thing give one column)
-    combined_into: object = None  # per-object tables: the _Table <rows>_combined holding all their columns (then
-                                  # this one's own file isn't saved; its Summary, if any, is)
+    combined_into: object = None  # per-object tables: the _Table per_<rows>_analysis holding all their columns
+                                  # (this one's own file isn't saved; its Summary, if any, is)
 
-PROPERTY_TYPES = ["Sum intensity", "Size", "Intensity per pixel"]  # <result>_properties.csv's data types
-INTENSITY_STATS = ("Sum", "Median", "Mean")  # Channel intensity's tick boxes
-MORPHOLOGY_FEATURES = {  # Morphology's tick boxes -> the features (columns) each adds, measured on the outline
+PROPERTY_TYPES = ["Sum intensity", "Size", "Intensity per pixel"]  # <result>_properties' columns
+INTENSITY_STATS = ("Sum", "Median", "Mean")  # Calculate intensity's tick boxes
+MORPHOLOGY_FEATURES = {  # Calculate morphology's tick boxes -> the features (columns) each adds, from the outline
     "Outline": ("Area", "Perimeter", "Equivalent diameter", "Z slices"),
     "Roundness": ("Circularity", "Solidity", "Extent"),
     "Lengths": ("Max length", "Min width", "Major axis", "Minor axis", "Aspect ratio"),
@@ -1714,7 +1739,7 @@ def _default_tables(layers):  # the tables every pipeline saves: each result's p
     for name in layers:
         combine = (("Size", f"{name} size", ("size",)), ("Sum intensity", f"{name} sum intensity", ("sum",)),
                    ("Intensity per pixel", f"{name} intensity per pixel", ("per pixel",)))
-        tables.append(_Table(f"{name}_properties", "wide", PROPERTY_TYPES, partial(_measure_properties, name),
+        tables.append(_Table(f"{name}_properties", "part", PROPERTY_TYPES, partial(_measure_properties, name),
                              rows=name, combine=combine))
     children = {}  # parent -> the foci results found in it, in pipeline order
     for layer in layers.values():
@@ -1733,17 +1758,17 @@ def _default_tables(layers):  # the tables every pipeline saves: each result's p
 def _same_names(columns):  # [(column, what it measures)] -> combine entries keeping the columns' names
     return tuple((column, column, measures) for column, measures in columns)
 
-def _combined_tables(tables, layers):  # <result>_combined for each result with two or more per-object tables
+def _combined_tables(tables, layers):  # per_<result>_analysis for each result: its per-object tables side by side
     """
     Its columns: the parent object (results with a parent), then each per-object table's columns in turn, leaving out
     those that measure what an earlier one did (e.g. Foci_per_<result>'s size, also in <result>_properties). A name
     used by an earlier column that measures something else gets [1], [2], ... added. Each source table's
-    combined_into is set to the combined table.
+    combined_into is set to it. Every result has one (its properties are always measured).
     """
     combined = []
     for name in layers:
         sources = [table for table in tables if table.rows == name]
-        if len(sources) < 2:
+        if not sources:
             continue
         parent = layers[name].parent
         columns = [f"{parent} object"] if parent else []
@@ -1759,7 +1784,7 @@ def _combined_tables(tables, layers):  # <result>_combined for each result with 
                     taken.append((column, title))
             if taken:
                 picks.append((table.measure, taken))
-        table = _Table(f"{name}_combined", "objects", columns,
+        table = _Table(f"per_{name}_analysis", "objects", columns,
                        partial(_measure_combined, name, parent, columns[0] if parent else None, picks))
         for source in sources:  # every value of theirs is in it: they aren't saved themselves
             source.combined_into = table
@@ -1770,11 +1795,11 @@ def _file_name(text):  # text made safe as a file name: characters Windows doesn
     text = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", text)
     return text.rstrip(". ") or "_"  # Windows drops a file name's trailing dots and spaces
 
-def _channel_intensity_settings(Layer: str, Channel: int = 0, Sum: bool = False,  # Channel intensity's settings
+def _channel_intensity_settings(Layer: str, Channel: int = 0, Sum: bool = False,  # Calculate intensity's settings
                                 Median: bool = False, Mean: bool = True, bgnorm: bool = False):
     pass
 
-CHANNEL_INTENSITY_OPTIONS = dict(  # Channel intensity's widget options
+CHANNEL_INTENSITY_OPTIONS = dict(  # Calculate intensity's widget options
     Layer={"widget_type": "ComboBox", "choices": [], "tooltip": "the result whose objects are measured"},
     Channel={"widget_type": "ComboBox", "choices": list(range(CHANNEL_CHOICES)),
              "tooltip": "the channel measured, numbered as in the panels' Channel"},
@@ -1787,23 +1812,23 @@ CHANNEL_INTENSITY_OPTIONS = dict(  # Channel intensity's widget options
                        "Find foci's Objects). The file names end in _bgnorm"},
 )
 
-def _check_channel_intensity(settings):  # Channel intensity: at least one of Sum, Median and Mean ticked
+def _check_channel_intensity(settings):  # Calculate intensity: at least one of Sum, Median and Mean ticked
     return [] if any(settings[stat] for stat in INTENSITY_STATS) else ["tick at least one of Sum, Median and Mean"]
 
-def _channel_intensity_tables(step, layers):  # Channel intensity: a wide table for each of Sum, Median, Mean ticked
+def _channel_intensity_tables(step, layers):  # Calculate intensity: a part table for each of Sum, Median, Mean
     settings = step.settings
     name, channel, bgnorm = settings["Layer"], settings["Channel"], settings["bgnorm"]
-    return [_Table(f"{stat.lower()}_channel{channel}_per_{name}{'_bgnorm' if bgnorm else ''}", "wide", [None],
+    return [_Table(f"{stat.lower()}_channel{channel}_per_{name}{'_bgnorm' if bgnorm else ''}", "part", [None],
                    partial(_measure_intensity, name, channel, stat, bgnorm), rows=name,
                    combine=((None, f"{stat} channel{channel}{' bgnorm' if bgnorm else ''}",
                              ("intensity", channel, stat, bgnorm)),))
             for stat in INTENSITY_STATS if settings[stat]]
 
-def _morphology_settings(Layer: str, Outline: bool = True, Roundness: bool = True,  # Morphology's settings
+def _morphology_settings(Layer: str, Outline: bool = True, Roundness: bool = True,  # Calculate morphology's settings
                          Lengths: bool = True):
     pass
 
-MORPHOLOGY_OPTIONS = dict(  # Morphology's widget options
+MORPHOLOGY_OPTIONS = dict(  # Calculate morphology's widget options
     Layer={"widget_type": "ComboBox", "choices": [], "tooltip": "the result whose objects are measured"},
     Outline={"tooltip": "Area (pixels the outline covers), Perimeter, Equivalent diameter (of a circle with that area) "
                         "and Z slices (how many the object spans)"},
@@ -1815,16 +1840,16 @@ MORPHOLOGY_OPTIONS = dict(  # Morphology's widget options
                         "moments) and Aspect ratio (major / minor axis)"},
 )
 
-def _check_morphology(settings):  # Morphology: at least one group of features ticked
+def _check_morphology(settings):  # Calculate morphology: at least one group of features ticked
     if any(settings[group] for group in MORPHOLOGY_FEATURES):
         return []
     return ["tick at least one of Outline, Roundness and Lengths"]
 
-def _morphology_tables(step, layers):  # Morphology: one objects table of the features ticked
+def _morphology_tables(step, layers):  # Calculate morphology: one part table of the features ticked
     name = step.settings["Layer"]
     columns = [feature for group, features in MORPHOLOGY_FEATURES.items() if step.settings[group]
                for feature in features]
-    return [_Table(f"{name}_morphology", "objects", columns, partial(_measure_morphology, name, columns), rows=name,
+    return [_Table(f"{name}_morphology", "part", columns, partial(_measure_morphology, name, columns), rows=name,
                    combine=_same_names((column, ("morphology", column)) for column in columns))]
 
 def _foci_counts_settings(Foci: str, Thresholds: str = "1, 5, 10", Histogram: bool = True):  # Foci counts' settings
@@ -1883,7 +1908,7 @@ def _check_colocalisation(settings):  # Colocalisation: Foci A and B not the sam
         return ["Foci A and Foci B are the same result: choose two"]
     return []
 
-def _colocalisation_tables(step, layers):  # Colocalisation: one objects table, with its Summary
+def _colocalisation_tables(step, layers):  # Colocalisation: one objects table, saved as its Summary
     a, b = step.settings["Foci_A"], step.settings["Foci_B"]
     objects = layers[a].parent
     combine = [(f"{a} count", ("count", a)), (f"{a} overlapping {b}", ("overlapping", a, b)),
@@ -1894,12 +1919,12 @@ def _colocalisation_tables(step, layers):  # Colocalisation: one objects table, 
                    combine=_same_names(combine))]
 
 DATA_STEP_TYPES = (  # the data analysis steps, in the order the pipeline window lists them
-    StepType(key="channel_intensity", title="CHANNEL INTENSITY", panel=_channel_intensity_settings,
+    StepType(key="channel_intensity", title="CALCULATE INTENSITY", panel=_channel_intensity_settings,
              options=CHANNEL_INTENSITY_OPTIONS, inputs=("Layer",), parent_only={"bgnorm": "Layer"},
              check=_check_channel_intensity, tables=_channel_intensity_tables,
              tooltip="the sum, median and / or mean of a channel in each object of a result: a table for each, with "
                      "a column per sample"),
-    StepType(key="morphology", title="MORPHOLOGY", panel=_morphology_settings, options=MORPHOLOGY_OPTIONS,
+    StepType(key="morphology", title="CALCULATE MORPHOLOGY", panel=_morphology_settings, options=MORPHOLOGY_OPTIONS,
              inputs=("Layer",), check=_check_morphology, tables=_morphology_tables,
              tooltip="the shape of each object of a result, from its outline seen from above (every pixel it covers "
                      "in any z slice): a row per object"),
@@ -1957,7 +1982,7 @@ def _measure_colocalisation(a, b, objects, measures):  # Colocalisation_<A>_with
             chunk[f"% {one} overlapping {other}"] = 100 * both[ids] / count[ids]
     return chunk
 
-def _measure_combined(name, parent, parent_column, picks, measures):  # <result>_combined columns of one image
+def _measure_combined(name, parent, parent_column, picks, measures):  # per_<result>_analysis columns of one image
     ids = measures.objects(name)
     chunk = {"Object": ids}
     if parent:  # the parent object holding most of each object's voxels; empty if none
@@ -1995,14 +2020,14 @@ def sample_name(path):  # image -> (sample name, image number; None if it has no
 # by label, 0 (background) unused. The loops over every voxel are numba functions (nogil, as the analysis steps) that
 # make no copy of the image: one pass each (medians: two), ~0.03 s for 10 x 2160 x 2160. They are compiled the first
 # time a run measures (about 10 s, once: numba keeps them in its disk cache), so the first run's first images are slow.
-# Morphology measures each object's outline: every pixel (y, x) it covers in any z slice, built from its own bounding
-# box, so objects that overlap seen from above are measured apart. Area, Perimeter (scikit-image's estimate, from the
-# border pixels and how their border neighbours lie), Extent, the axes (4 x the square roots of the eigenvalues of the
-# pixels' covariance) and Equivalent diameter equal scikit-image's regionprops; they are worked out here in numba, as
-# regionprops' Python takes ~0.5 ms an object (seconds for an image's foci). The convex hull is that of the pixel
-# centres, and its area the number of pixel centres in or on it (Pick's theorem), so Solidity is 1 for any outline
-# with no dents (regionprops' hull is slightly larger). Max length and Min width are measured on the hull of the
-# pixels' corners (as ImageJ's Feret measures the pixel edges), so one pixel is 1 wide and √2 long.
+# Calculate morphology measures each object's outline: every pixel (y, x) it covers in any z slice, built from its own
+# bounding box, so objects that overlap seen from above are measured apart. Area, Perimeter (scikit-image's estimate,
+# from the border pixels and how their border neighbours lie), Extent, the axes (4 x the square roots of the
+# eigenvalues of the pixels' covariance) and Equivalent diameter equal scikit-image's regionprops; they are worked out
+# here in numba, as regionprops' Python takes ~0.5 ms an object (seconds for an image's foci). The convex hull is that
+# of the pixel centres, and its area the number of pixel centres in or on it (Pick's theorem), so Solidity is 1 for
+# any outline with no dents (regionprops' hull is slightly larger). Max length and Min width are measured on the hull
+# of the pixels' corners (as ImageJ's Feret measures the pixel edges), so one pixel is 1 wide and √2 long.
 #
 # FLOW (separate methods of _ImageMeasures, each called by the _measure_ functions of group 5; "=>" is what each
 # returns, worked out once per image)
@@ -2412,12 +2437,11 @@ def _ferets(corners):  # (largest, smallest) calliper width of a convex polygon 
 #                                             setting missing from the pipeline file is there with the default used)
 #   run_log_<pipeline>_<date>_<time>.txt      the progress window's lines, written as they appear
 #   <table>_<pipeline>_<date>_<time>.csv      each table (Summary_<table>_..., for a Summary)
-# A table combined into another (combined_into, group 5) isn't written at all, only its Summary at the end.
-# The tables are written as the images are analysed, to files whose names end in _incomplete (after the run's
+# A table combined into per_<result>_analysis (combined_into, group 5) isn't written at all, only its Summary at the
+# end. The tables are written as the images are analysed, to files whose names end in _incomplete (after the run's
 # suffix: <table>_<pipeline>_<date>_<time>_incomplete.csv), so a crash or a quit loses at most the last images: the
-# per-object tables ("objects") have each image's rows added as it ends; the wide tables are rewritten in full (their
-# rows hold every sample, so they can't be added to), after the first image and then at most every WIDE_REWRITE_SECONDS.
-# The per-sample tables (Summary, thresholds, histogram) are only written at the end. When every image has ended, every
+# per-object tables (per_<result>_analysis) have each image's rows added as it ends. The per-sample tables (Summary,
+# thresholds, histogram) are only written at the end. When every image has ended, every
 # table is written in full, its rows in image order (the images end in any order), the summaries added, and the
 # _incomplete files removed. A stopped run's tables are written the same way but keep _incomplete in their names, as
 # they hold only the images analysed before Stop. Failed images are left out (the run log says which). A file that can't
@@ -2437,17 +2461,14 @@ def _ferets(corners):  # (largest, smallest) calliper width of a convex polygon 
 #   each image analysed    -> _Output.add(image, its columns)
 #     1. kept, for the finished tables
 #     2. _append_csv(objects table's _incomplete file, _object_rows) for each objects table
-#     3. first image, or WIDE_REWRITE_SECONDS since the last time:
-#        _write_csv(wide table's _incomplete file, _wide) for each wide table
 #   every image ended      -> _Output.finish(complete)
 #     1. for each table, _files(table)  => its files' header and rows:
-#          wide: _wide; objects: _object_rows, and _summary; thresholds: _thresholds; histogram: _histogram;
-#          combined into another: only its _summary (if any)
+#          objects: _object_rows, and _summary; thresholds: _thresholds; histogram: _histogram;
+#          combined into per_<result>_analysis: only its _summary (if any)
 #        _write_csv(each file), named _incomplete if the run was stopped
 #     2. only if complete: the _incomplete files of the tables written removed
 #   => .csv tables and messages for the progress window (tables saved, files that couldn't be written)
 
-WIDE_REWRITE_SECONDS = 30  # the wide tables' _incomplete files are rewritten at most this often (and at the end)
 INCOMPLETE = "_incomplete"  # ends the names of tables not finished yet, or of a stopped run
 LOG_FILE = "run_log"  # the run log's name, before the run's suffix and .txt
 
@@ -2474,7 +2495,6 @@ class _Output:  # a run's tables and run log, in its output folder (methods run 
         self._names = {path: (os.path.basename(path), sample_name(path)[0]) for path in images}  # (file, sample)
         self._samples = list(dict.fromkeys(sample for _, sample in self._names.values()))  # by their first image
         self._chunks = {}  # image path -> {table key: its columns}, for each image analysed so far
-        self._wide_written = None  # time.monotonic() when the wide _incomplete files were last rewritten
         self._unwritable = set()  # files that couldn't be written (each reported once)
 
     def _path(self, name, incomplete=""):  # the path of a table file: <name>_<pipeline>_<date>_<time>[_incomplete].csv
@@ -2503,12 +2523,6 @@ class _Output:  # a run's tables and run log, in its output folder (methods run 
                 incomplete = self._path(table.key, INCOMPLETE)
                 rows = self._object_rows(table, [path])
                 messages += self._attempt(incomplete, partial(_append_csv, incomplete, rows))
-        if self._wide_written is None or time.monotonic() - self._wide_written >= WIDE_REWRITE_SECONDS:
-            for table in self._tables:
-                if table.kind == "wide" and not table.combined_into:
-                    incomplete = self._path(table.key, INCOMPLETE)
-                    messages += self._attempt(incomplete, partial(_write_csv, incomplete, *self._wide(table)))
-            self._wide_written = time.monotonic()
         return messages
 
     def finish(self, complete):  # every table written in full, with the summaries; complete: all images ended
@@ -2557,24 +2571,14 @@ class _Output:  # a run's tables and run log, in its output folder (methods run 
 
     def _files(self, table):  # [(file name, (header, rows))] of a finished table (only its Summary if combined)
         summary = [("Summary_" + table.key, self._summary(table))] if table.summary else []
-        if table.combined_into:  # its values are in its combined table: only its Summary (if any) is saved
+        if table.combined_into:  # its values are in per_<result>_analysis: only its Summary (if any) is saved
             return summary
-        if table.kind == "wide":
-            return [(table.key, self._wide(table))]
         if table.kind == "objects":
             analysed = [path for path in self._images if path in self._chunks]
             return [(table.key, (self._object_header(table), self._object_rows(table, analysed)))] + summary
         if table.kind == "thresholds":
             return [(table.key, self._thresholds(table))]
         return [(table.key, self._histogram(table))]
-
-    def _wide(self, table):  # (header, rows): a column per sample, grouped by data type first; a row per object
-        header, columns = [], []
-        for kind in table.columns:
-            for sample, paths in self._by_sample().items():
-                header.append(sample if kind is None else f"{kind} {sample}")
-                columns.append(_texts(self._values(table, paths, kind)))
-        return header, itertools.zip_longest(*columns, fillvalue="")
 
     @staticmethod
     def _object_header(table):  # an objects table's header row

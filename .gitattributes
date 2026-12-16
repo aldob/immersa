@@ -1,0 +1,2 @@
+# Windows batch files are stored as they are (Windows line endings, CRLF), so that a download from GitHub keeps them
+*.bat -text

@@ -16,7 +16,7 @@
 #
 # OVERALL FLOW
 #   folder chosen in either panel --> ArchiveChoice.choose --[reading thread]--> read_archive --> the panel's archive
-#   Create layout click           --> LayoutWindow --[Save / Load]--> layout .csv ----> the panel's layout, summary
+#   Edit layout click             --> LayoutWindow --[Save / Load]--> layout .csv ----> the panel's layout, summary
 #   Load layout click             --> read_layout ------------------------------------> the panel's layout, summary
 #   Batch analyse Run! (ticked)   --> HarmonySource(archive, layout) --> BatchRun, which reads each image with
 #                                     HarmonySource.read on its worker threads
@@ -44,8 +44,8 @@
 #     ChannelID order, as Immersa numbers channels
 #   - lengths are in µm and times in seconds
 #   - functions starting with _ are internal; immersa.py only uses CompilePanel; immersa_pipeline_tools.py uses
-#     ArchiveChoice (for the Batch analyse panel's archive widgets), HarmonySource, ArchiveError, LayoutError and
-#     looks_like_archive
+#     ArchiveChoice (for the Batch analyse panel's archive widgets), HarmonySource, ArchiveError, LayoutError,
+#     looks_like_archive, thread_counts (the Threads both panels start at) and memory_warning (both progress windows')
 #   - widgets are only touched in the main (Qt) thread; the reading thread only reads an archive's metadata, and the
 #     worker threads (Batch analyse's and the compile's) only read planes and write files
 #   - this file imports neither immersa.py nor immersa_pipeline_tools.py: the compile panel tells immersa.py where it
@@ -970,7 +970,7 @@ def flatfield_correction(image, maps):  # 2D plane -> flatfield corrected plane 
 # Closing the window only hides it: the panel shows it again as it was (until another archive is chosen).
 #
 # FLOW (in call order)
-#   panel's Create layout click -> LayoutWindow(plates, layout, split_timepoints, on_layout, folder) (first click)
+#   panel's Edit layout click   -> LayoutWindow(plates, layout, split_timepoints, on_layout, folder) (first click)
 #                                    |- _header                         a header per plate
 #                                    |- PlateGrid                       the selected plate's wells
 #   plate header click          -> _select_plate(plate)              => grid shows it, selection cleared; _refresh
@@ -1436,7 +1436,7 @@ class SummaryWindow(QWidget):  # each plate name and well name of a layout, with
 # plates and warnings are kept (the warnings shown as a napari message), and if it is another archive, the layout is
 # cleared and its windows closed (a layout is for one archive). A folder that can't be used leaves the archive chosen
 # before (if any) as it was, with an error message that gives the reasons for any measurement found but not usable.
-# The layout is a file (layout_path, with its Layout kept as layout): Create layout shows the layout window (group 5)
+# The layout is a file (layout_path, with its Layout kept as layout): Edit layout shows the layout window (group 5)
 # for the archive, made once per archive and starting from the layout in use (if any); its Save and Load, and
 # Load layout, make the file the layout, show the summary window, and send changed. Each time the archive, the reading
 # or the layout changes (and every 250 ms while reading), changed is sent, for the panel to update its labels and
@@ -1456,7 +1456,7 @@ class SummaryWindow(QWidget):  # each plate name and well name of a layout, with
 #       usable: the archive, its plates and warnings (shown); another archive: _clear_layout()
 #       not usable: refused; error with the reasons; the archive before kept
 #       => reading cleared; changed
-#   panel: Create layout  -> create_layout()               => LayoutWindow(plates, layout, ...) shown (made once)
+#   panel: Edit layout    -> edit_layout()               => LayoutWindow(plates, layout, ...) shown (made once)
 #   layout window Save / Load -> _layout_chosen(path, layout)
 #   panel: Load layout    -> load_layout()
 #     1. read_layout(path, plates)                         (LayoutError: message, nothing changed; warnings shown)
@@ -1570,7 +1570,7 @@ class ArchiveChoice(QObject):  # a panel's archive: read in the background, its 
     def totals(self):  # (plates, wells, images) the layout uses, and wells excluded (layout_totals)
         return layout_totals(self.plates, self.layout or default_layout(self.plates), self._split)
 
-    def create_layout(self):  # shows the archive's layout window (as left, if made before)
+    def edit_layout(self):  # shows the archive's layout window (as left, if made before)
         if not self.folder or self.reading:
             show_error(f"{self._title}: choose an archive first")
             return
@@ -1764,7 +1764,7 @@ def _ome_metadata(field):  # Field -> tifffile's OME metadata for its (timepoint
 ###                                                                                                                  ###
 ########################################################################################################################
 # The panel in the main window's dock, under Batch analyse: Select archive, with the archive and what it holds written
-# underneath ('Reading ...' while it is read); Create layout and Load layout, with the layout file underneath; then
+# underneath ('Reading ...' while it is read); Edit layout and Load layout, with the layout file underneath; then
 # Compile! and Threads. Each plane is always flatfield corrected with its channel's profile from the archive (a plate
 # with none is written as it is, with a warning). The archive, its reading in the background, its layout and the
 # layout and summary windows are an ArchiveChoice's (group 6): the panel holds only its widgets, kept up to date by
@@ -1774,10 +1774,13 @@ def _ome_metadata(field):  # Field -> tifffile's OME metadata for its (timepoint
 # measurements).
 # Compile! reads the archive and the layout file again (quick: an unchanged archive isn't read again; the layout file
 # may have changed), lists the fields (group 3) and opens the progress window (CompileRun), which writes them on
-# Threads worker threads, a field at a time each. Threads start at half the computer's logical CPUs; each holds one
-# field while it works (about 0.4 GB for 4 channels of 10 x 2160 x 2160 planes). The window shows the files written
-# (or failed) out of the total, the time taken and an estimate of the time left, a bar with the percentage, and a line
-# per file (with the planes not found, written blank), also written to a compile log in the hs folder:
+# Threads worker threads, a field at a time each. Threads start at half the computer's logical CPUs, or, with more than
+# 8, all but 4 (thread_counts, Batch analyse's too); each holds one field while it works (about 0.4 GB for 4 channels
+# of 10 x 2160 x 2160 planes). Nothing limits the memory the threads take: if the computer's free memory falls below
+# LOW_MEMORY of its total while files are written, the window warns once (memory_warning, Batch analyse's too) that
+# fewer threads may be needed. The window shows the files written (or failed) out of the total, the time taken and an
+# estimate of the time left, a bar with the percentage, and a line per file (with the planes not found, written
+# blank), also written to a compile log in the hs folder:
 #   harmony_compile_log_<date>_<time>.txt     the archive, layout and settings, the archive's and the layout's
 #                                             warnings, a line per file, and a summary
 # Its timer collects the finished files from a queue every 250 ms, so the workers never touch a widget. A file that
@@ -1788,7 +1791,7 @@ def _ome_metadata(field):  # Field -> tifffile's OME metadata for its (timepoint
 # FLOW (in call order)
 #   Select archive click   -> _select_archive()            => ArchiveChoice.choose(folder): read in the background
 #   ArchiveChoice changed  -> _show_archive()              => archive (or 'Reading ...'), layout, buttons as they are
-#   Create layout click    -> ArchiveChoice.create_layout()
+#   Edit layout click      -> ArchiveChoice.edit_layout()
 #   Load layout click      -> ArchiveChoice.load_layout()
 #   Compile! click         -> _compile()
 #     0. ArchiveChoice.confirm_layout('compiled')             (no layout: a popup; Cancel: nothing done)
@@ -1799,10 +1802,38 @@ def _ome_metadata(field):  # Field -> tifffile's OME metadata for its (timepoint
 #          for each field, queued on the thread pool:
 #            write_field(field, hs folder / field's name, maps, finder) => planes not found
 #          every 250 ms: _tick()                              => finished files logged; counts, times and bar updated
+#            |- memory_warning()                              free memory low: logged and shown, once
 #          once every file has ended: _end()                  => summary, Close button, _compile_finished
 #   compile ended          -> _compile_finished(complete)      => Compile! enabled; only if complete:
 #                                                                 on_compiled(hs folder)
 #   Stop click, or window closed while running -> CompileRun._stop() => no more files started
+
+LOW_MEMORY = 0.1  # a run or compile warns once the computer's free memory is below this share of its total
+
+def memory_warning(items="files"):  # a warning if the computer's free memory is low, else None: both progress windows
+    """
+    Free memory is what programs can still take without the computer swapping to disk (psutil's available), low below
+    LOW_MEMORY of the total. Nothing is estimated: it is the memory actually free, whatever the images and steps. None
+    if psutil (which comes with napari) can't say.
+    """
+    try:
+        import psutil
+        memory = psutil.virtual_memory()
+    except Exception:  # no psutil, or it can't read this computer's memory: no warning
+        return None
+    if memory.available >= LOW_MEMORY * memory.total:
+        return None
+    return (f"memory is low ({memory.available / 2 ** 30:.1f} GB of {memory.total / 2 ** 30:.0f} GB free). If the "
+            f"computer slows down or {items} fail with 'out of memory', use fewer threads")
+
+def thread_counts():  # (the computer's logical CPUs, the Threads to start at): both panels' Threads
+    """
+    Threads start at half the logical CPUs (at least 1) on a computer with up to 8; with more, at all but 4 (12 -> 8,
+    32 -> 28), which leaves 4 for napari and everything else. The CPUs are those this process may use, where Python
+    can tell (3.13 and later); else all of the computer's.
+    """
+    total = (os.process_cpu_count() if hasattr(os, "process_cpu_count") else os.cpu_count()) or 1
+    return total, (total - 4 if total > 8 else max(1, total // 2))
 
 def _clock(seconds):  # 83 -> '1:23', 3723 -> '1:02:03'
     minutes, seconds = divmod(int(round(seconds)), 60)
@@ -1824,11 +1855,11 @@ class CompilePanel:  # the Harmony compile panel; .native is its Qt widget, as f
                           "measurement folder")
         select.clicked.connect(self._select_archive)
         self._archive_label = QElidingLabel("No archive chosen")
-        self._create, self._load = QPushButton("Create layout"), QPushButton("Load layout")
-        self._create.setToolTip("open the layout window, to name the archive's plates and wells and leave wells out, "
+        self._edit, self._load = QPushButton("Edit layout"), QPushButton("Load layout")
+        self._edit.setToolTip("open the layout window, to name the archive's plates and wells and leave wells out, "
                                 "and save it as a layout file")
         self._load.setToolTip("choose a saved layout (.csv) for the archive")
-        self._create.clicked.connect(self._archive.create_layout)
+        self._edit.clicked.connect(self._archive.edit_layout)
         self._load.clicked.connect(self._archive.load_layout)
         self._layout_label = QElidingLabel()
         self._compile_button = QPushButton("Compile!")
@@ -1836,19 +1867,20 @@ class CompilePanel:  # the Harmony compile panel; .native is its Qt widget, as f
                                         "<plate name>_<n>.tiff, in the archive's hs folder. The folder then becomes "
                                         "Batch analyse's image folder")
         self._compile_button.clicked.connect(self._compile)
-        total = (os.process_cpu_count() if hasattr(os, "process_cpu_count") else os.cpu_count()) or 1
+        total, start = thread_counts()
         self._threads = QSpinBox()
         self._threads.setRange(1, total)
-        self._threads.setValue(max(1, total // 2))
+        self._threads.setValue(start)
         self._threads.setToolTip("how many fields are written at once, each on one thread. Each thread holds its "
-                                 "field: about 0.4 GB for 4 channels of 10 x 2160 x 2160")
+                                 "field: about 0.4 GB for 4 channels of 10 x 2160 x 2160. The compile warns if the "
+                                 "computer's memory runs low")
         threads_row = QHBoxLayout()
         for widget in (QLabel("Threads:"), self._threads, QLabel(f"/ {total}")):
             threads_row.addWidget(widget)
         threads_row.addStretch()
         grid.addWidget(select, 0, 0, 1, 2)
         grid.addWidget(self._archive_label, 1, 0, 1, 2)
-        grid.addWidget(self._create, 2, 0)
+        grid.addWidget(self._edit, 2, 0)
         grid.addWidget(self._load, 2, 1)
         grid.addWidget(self._layout_label, 3, 0, 1, 2)
         grid.addWidget(self._compile_button, 4, 0, 1, 2)
@@ -1884,7 +1916,7 @@ class CompilePanel:  # the Harmony compile panel; .native is its Qt widget, as f
         self._layout_label.setText(archive.layout_text())
         self._layout_label.setToolTip(archive.layout_path or "")
         ready = bool(archive.folder) and not archive.reading
-        self._create.setEnabled(ready)
+        self._edit.setEnabled(ready)
         self._load.setEnabled(ready)
         self._compile_button.setEnabled(ready and not self._running)
 
@@ -1944,6 +1976,7 @@ class CompileRun(QWidget):  # the progress window, which also writes the fields'
         self._durations = []  # seconds taken by each file written so far
         self._n_ended = self._n_failed = self._n_blank = 0  # ended: written, failed or never started
         self._errors_printed = set()  # messages of the errors whose traceback is printed (once each)
+        self._memory_warned = False  # memory_warning logged (once a compile)
         self._running = self._stopped = self._close_when_done = False
         self._executor, self._t0, self._t_end = None, 0.0, None
 
@@ -2037,6 +2070,12 @@ class CompileRun(QWidget):  # the progress window, which also writes the fields'
                     self._errors_printed.add(message)
                     print(f"Harmony compile: {field.name} failed (later errors with the same message aren't printed):")
                     traceback.print_exception(type(error), error, error.__traceback__)
+        if self._running and not self._memory_warned:
+            warning = memory_warning()
+            if warning:
+                self._memory_warned = True
+                self._log_line(f"WARNING: {warning}")
+                show_warning(f"Harmony compile: {warning}")
         self._show_progress()
         if self._running and self._n_ended == len(self._fields):
             self._end()

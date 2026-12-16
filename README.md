@@ -10,6 +10,26 @@ one timepoint at a time. Axes are read from OME-TIFF or ImageJ metadata, so a 2D
 
 ## Install
 
+### Windows, without Python
+
+1. Download [Install Immersa.bat](https://github.com/aldob/immersa/raw/main/installer/Install%20Immersa.bat).
+2. Double-click it. If Windows says it protected your PC, click **More info**, then **Run anyway**.
+3. Wait while it installs (the first time it downloads about 1 GB, which takes a few minutes), then press a key to
+   close the window.
+4. Start Immersa from the **Immersa** shortcut on the desktop or in the Start menu. Its first start takes a minute or
+   two; later starts are quicker.
+
+It installs the latest release, for your user only (no administrator rights needed), with its own copy of Python and
+the dependency versions tested for that release. It needs internet. To update, use **Update Immersa** in the Start
+menu (or run the file again); **Uninstall Immersa** removes it. If Immersa doesn't start, its log is
+`%LOCALAPPDATA%\Immersa\immersa.log`.
+
+The installer uses [uv](https://docs.astral.sh/uv/) to install Python and Immersa. On a network that blocks
+downloads, it needs to reach github.com, raw.githubusercontent.com, api.github.com, astral.sh, pypi.org and
+files.pythonhosted.org.
+
+### With pip or conda
+
 With pip (Python 3.10 or newer):
 
 ```bash
@@ -29,7 +49,8 @@ conda activate immersa
 immersa
 ```
 
-Add image files after the command to open them. The first run is slower while the analysis code compiles.
+Add image files after the command to open them. Immersa's icon floats in the middle of the screen until the window is
+ready; the first run is slower while the analysis code compiles.
 
 ## Panels
 
@@ -37,7 +58,7 @@ Add image files after the command to open them. The first run is slower while th
 |---|---|
 | **Find nuclei** | Finds nuclei in one channel |
 | **Find foci** | Finds foci inside nuclei (or any other objects) |
-| **Pad objects** | Grows objects outwards, or keeps only a ring around them |
+| **Pad objects** | Grows objects outwards, or keeps only a ring around them; can merge objects that touch |
 | **Batch analyse** | Runs a pipeline on a folder of images, or on a Harmony archive |
 | **Harmony compile** | Writes a Harmony archive as one `.tiff` per field, ready for Batch analyse |
 
@@ -45,7 +66,7 @@ Hover over a setting to see what it does.
 
 ## Batch analyse
 
-1. **Create pipeline**: add steps, then **Save**. Image and data analysis steps are kept in two halves of the
+1. **Edit pipeline**: add steps, then **Save**. Image and data analysis steps are kept in two halves of the
    pipeline; the arrow on a step's header shows or hides its settings (steps loaded from a file start hidden).
 2. **Load pipeline** and **Select images** (a folder of `.tif` files).
 3. Set **Threads** (images analysed at once) and click **Run!**
@@ -54,8 +75,8 @@ Data analysis steps:
 
 | Step | Measures |
 |---|---|
-| **Channel intensity** | Sum, median or mean intensity of each object |
-| **Morphology** | Shape of each object (area, roundness, lengths) |
+| **Calculate intensity** | Sum, median or mean intensity of each object |
+| **Calculate morphology** | Shape of each object (area, roundness, lengths) |
 | **Foci counts** | % of objects with at least N foci, and a histogram of foci counts |
 | **Colocalisation** | Foci that overlap foci of another result |
 
@@ -86,7 +107,7 @@ is refused with the reasons, and the archive chosen before is kept.
 
 #### Layout
 
-**Create layout** opens the layout window. **Plates** (left) lists the archive's plates; the right shows the selected
+**Edit layout** opens the layout window. **Plates** (left) lists the archive's plates; the right shows the selected
 plate's wells as a grid (rows A, B, ..., columns 1, 2, ...), with imaged wells filled in.
 
 - Select wells by clicking (Ctrl/Shift-click adds or removes), dragging across them, or clicking a row or column box
@@ -115,7 +136,7 @@ images (Harmony archive unticked). Each field becomes one OME-TIFF, `(timepoint,
 voxel size and plane times, written into the archive's `hs` folder and flatfield corrected as for Batch analyse.
 
 1. **Select archive**: chosen as for Batch analyse (above), and read in the background.
-2. Optionally a layout: **Create layout** and **Load layout** work exactly as in Batch analyse (see Layout above), with
+2. Optionally a layout: **Edit layout** and **Load layout** work exactly as in Batch analyse (see Layout above), with
    their own layout, so the two panels can use different archives. Without one, **Compile!** asks before compiling
    every well with Harmony's names.
 3. Set **Threads** (fields written at once) and click **Compile!**
@@ -134,9 +155,10 @@ Each run saves into `<image folder>/<pipeline name>/`:
 - the pipeline as run (`.json`)
 - the run log (`.txt`)
 
-Every run also saves each result's properties, and foci per nucleus with a summary per sample. When a result has
-two or more per-object tables (e.g. its properties, foci per object, morphology), they are saved as one
-`<result>_combined.csv` instead of separately; their per-sample `Summary_` tables are still saved. The sample is the
+Each result's per-object data is saved as one table, `per_<result>_analysis_<pipeline>_<date>_<time>.csv`, a row
+per object: its properties (size, sum intensity, intensity per pixel), its foci counts, and the columns of any data
+steps that measure it (e.g. intensity, morphology), with the object each one is in for a result of Find foci.
+Per-sample means are saved as `Summary_` tables (foci per object, colocalisation). The sample is the
 file name without its last number (`ctrl_1.tif` and `ctrl_2.tif` are sample `ctrl`); each timepoint of a time
 series is an image and a sample of its own (`ctrl_1.tif [t2]` is sample `ctrl_t2`). Tables end in `_incomplete`
 until the run finishes.
@@ -154,6 +176,19 @@ pytest
 ```
 
 Use `pytest -m "not gui"` to skip the tests that open windows.
+
+## Releasing
+
+1. Update the dependency versions the Windows installer pins, and run the tests with them (see Tests):
+
+   ```bash
+   uv pip compile pyproject.toml --extra pyqt6 --python-platform x86_64-pc-windows-msvc --python-version 3.12 --no-header -o installer/requirements-windows.txt
+   ```
+
+   Keep the comment lines at the top of the file.
+2. Raise the version in `pyproject.toml`, commit, and push to `main`.
+3. Tag the commit (`git tag -a v0.x.y -m "..."`, then `git push origin v0.x.y`) and publish a GitHub release for the
+   tag. The Windows installer installs the latest published release, with the versions pinned at its tag.
 
 ## Licence
 
