@@ -108,7 +108,8 @@ Hover over a setting to see what it does.
 
 1. **Edit pipeline**: add steps, then **Save**. Image and data analysis steps are kept in two halves of the
    pipeline; the arrow on a step's header shows or hides its settings (steps loaded from a file start hidden).
-2. **Load pipeline** and **Select images** (a folder of `.tif` files).
+2. **Load pipeline** and **Select images** (a folder of `.tif` files). **View images** lists the folder's images:
+   choose some (Ctrl / Shift for several, or type part of a name to filter) and click **Add** to open them in napari.
 3. Set **Threads** (images analysed at once) and click **Run!**
 
 Data analysis steps:
@@ -127,8 +128,8 @@ Harmony) without compiling it first: **Select images** then chooses the archive 
 measurement folder (one plate), or a folder above the archive whose only subfolders lead to it (e.g. `exp1` for
 `exp1/rep1/run1/hs`, if `rep1` and `run1` are the only subfolders in their folders), and each field of each well is an
 image, read from the archive's planes. Leave it unticked for a folder of `.tif` files, even one next to an archive (a
-folder that looks like an archive says to tick it). The layout buttons are greyed out until it is ticked. Harmony 4.x
-archives are not supported.
+folder that looks like an archive says to tick it). Ticking it puts the layout buttons in place of **View images**.
+Harmony 4.x archives are not supported.
 
 The archive is read in the background (the panel says `Reading archive...`, and napari keeps responding), then the
 panel shows the plates, wells and images the layout uses (hover over it for the archive's folder). It is read only once:
