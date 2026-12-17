@@ -1045,6 +1045,8 @@ def test_harmony_view_image(app, harmony_archive):  # View image: the selected w
         assert wait(30, lambda: len(viewer.layers) > before), "image not added"
         layer = viewer.layers[-1]
         assert layer.name == name and layer.data.ndim == ndim and add.text() == "Add" and add.isEnabled()
+        looks = layer.metadata["channel_looks"]["looks"]  # its channels' own looks (group 14), shown on channel 0
+        assert len(looks) == layer.data.shape[-4] and tuple(layer.contrast_limits) == looks[0].contrast_limits
         return layer
 
     window._plate_headers[0][0].click(); wait(0.1)  # Plate A, nothing selected: nothing to view
@@ -1284,6 +1286,100 @@ def test_side_sliders(app, tmp_path):  # z and timepoint sliders upright left of
     wait(0.1)
     assert gl_canvas.context() is context
     other.close(); wait(0.2)
+
+
+def test_channel_looks(app, tmp_path):  # each channel keeps its look; a new image starts at channel 0, middle z
+    need(app, "started")
+    from napari.layers._layer_actions import _duplicate_layer
+    viewer, module = app.viewer, app.module
+    rng = np.random.default_rng(3)
+    ranges = [(10, 309), (1000, 30998), (50, 2049)]  # a dim channel next to a bright one
+    data = np.stack([rng.integers(low + 20, high - 20, (5, 64, 64)).astype(np.uint16) for low, high in ranges])
+    for c, (low, high) in enumerate(ranges):
+        data[c, 0, 0, 0], data[c, 4, 0, 0] = low, high  # the channel's ends, outside its middle plane
+    path = tmp_path / "three.ome.tif"
+    tifffile.imwrite(path, data, ome=True, photometric="minisblack", metadata={"axes": "CZYX"})
+    viewer.dims.set_current_step(1, 4)  # somewhere else: the new image moves the sliders to its start
+    layer = viewer.open(str(path))[0]; wait(0.1)
+    c_axis, z_axis = viewer.dims.ndim - 4, viewer.dims.ndim - 3
+
+    def first(c):  # channel c's first look: its middle plane's ends, the slider over the channel, grey, gamma 1
+        return (float(data[c, 2].min()), float(data[c, 2].max())), (float(data[c].min()), float(data[c].max())), \
+            "gray", 1.0
+
+    def look(of=None):  # a layer's look now: limits, slider range, colour map, gamma
+        of = of or layer
+        return tuple(of.contrast_limits), tuple(of.contrast_limits_range), of.colormap.name, float(of.gamma)
+
+    def show(c):  # the channel slider moved to c
+        viewer.dims.set_current_step(c_axis, c); wait(0.05)
+
+    assert (viewer.dims.current_step[c_axis], viewer.dims.current_step[z_axis]) == (0, 2)  # channel 0, middle z
+    assert look() == first(0)
+    for c in (1, 2, 0):  # each channel's own contrast (napari's would be 10-30998 for all three)
+        show(c)
+        assert look() == first(c)
+    viewer.dims.set_current_step(z_axis, 0); wait(0.05)  # other sliders: the look stays (set once)
+    assert look() == first(0)
+    # changes kept for the channel shown, as napari's controls make them; the others untouched
+    controls = viewer.window._qt_viewer.controls.widgets[layer]
+    slider = controls._contrast_limits_control.contrast_limits_slider
+    show(1)
+    assert tuple(slider.value()) == first(1)[0]  # napari's slider follows the look
+    layer.contrast_limits_range = (0, 40000)
+    slider.setValue((2500, 12000)); wait(0.05)
+    controls._colormap_control.colormap_combobox.setCurrentText("green")
+    layer.gamma = 0.5
+    edited = look()
+    assert edited == ((2500, 12000), (0, 40000), "green", 0.5)
+    show(2)
+    assert look() == first(2) and tuple(slider.value()) == first(2)[0]
+    assert controls._colormap_control.colormap_combobox.currentText() == "gray"
+    show(1)
+    assert look() == edited
+    # continuous auto-contrast: its limits follow the plane and aren't kept; turned off, the limits shown are
+    show(0)
+    layer.auto_contrast = True; wait(0.05)
+    for c in (1, 2, 0):
+        show(c)
+    assert look()[2] == "gray"  # the colour map still follows the channel
+    layer.auto_contrast = False; wait(0.05)
+    kept = look()
+    show(1)
+    assert look() == edited  # not channel 0's or 2's limits
+    show(2)
+    assert look() == first(2)
+    show(0)
+    assert look() == kept
+    # a copy (napari's Duplicate): the original's looks, as its own
+    viewer.layers.selection = {layer}
+    _duplicate_layer(viewer.layers); wait(0.1)
+    copy = viewer.layers[-1]
+    assert copy.metadata["channel_looks"] is not layer.metadata["channel_looks"]
+    show(1)
+    assert look(copy) == edited
+    copy.colormap = "magenta"
+    show(2); show(1)
+    assert look() == edited and look(copy)[2] == "magenta"
+    viewer.layers.remove(copy)
+    # a new image whose shown channel is changed before the others are shown: they keep their own first looks
+    fresh = viewer.open(str(path))[0]; wait(0.1)
+    fresh.colormap, fresh.gamma = "magenta", 0.6
+    show(1)
+    assert look(fresh) == first(1)
+    # an image with no channels starts on its middle plane, its contrast from that plane; labels are left alone
+    zyx = tmp_path / "zyx.tif"
+    tifffile.imwrite(zyx, data[1])
+    plane_layer = viewer.open(str(zyx))[0]; wait(0.1)
+    assert module.image_axes(plane_layer) == "ZYX" and viewer.dims.current_step[z_axis] == 2
+    assert tuple(plane_layer.contrast_limits) == first(1)[0]
+    fn = app.module.find_nuclei_widget
+    fn.Image.value = layer.name
+    assert list(fn.Channel.choices) == [0, 1, 2]  # still one image layer, its channels in the panels
+    shot(viewer.window._qt_window, "02c_channel_looks")
+    for extra in (layer, fresh, plane_layer):
+        viewer.layers.remove(extra)
+    wait(0.1)
 
 
 def test_pixel_size(app, tmp_path):  # µm: an image's pixel size as its scale; results, shapes and the scale bar too

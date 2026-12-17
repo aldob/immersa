@@ -2,7 +2,7 @@
 # Immersa: finds nuclei and DNA damage foci in 3D confocal stacks in napari. Images are (z, y, x), or (channel, z, y, x)
 # with up to 4 channels, typically 10 x 2160 x 2160; 2D images are analysed as one z slice, and time series one
 # timepoint at a time (a .tif's axes are read from its metadata: see immersa_pipeline_tools.py's tif_layout). Started by
-# the immersa command, python immersa.py or napari immersa.py (main, group 14; the immersa command itself is in
+# the immersa command, python immersa.py or napari immersa.py (main, group 15; the immersa command itself is in
 # __main__.py).
 #   Find nuclei:     large blobs above a threshold in one channel                    -> 'Nuclei' labels layer
 #   Find foci:       small blobs above a threshold inside the nuclei (or any labels) -> 'Foci' labels layer
@@ -41,7 +41,9 @@
 #   11. WIDGETS                  the three analysis panels, their dropdowns and headers
 #   12. BATCH ANALYSE            the analysis panels as pipeline steps, for immersa_pipeline_tools.py
 #   13. SIDE SLIDERS             the z and timepoint sliders as vertical columns left of the image
-#   14. RUN                      main(): starts napari with the panels (Batch analyse and Harmony compile from
+#   14. CHANNEL LOOKS            each channel's contrast, colour map and gamma, kept as the channel slider moves; an
+#                                image's start: channel 0, middle z plane, first timepoint
+#   15. RUN                      main(): starts napari with the panels (Batch analyse and Harmony compile from
 #                                their own files) and Immersa's icon, opening any images given
 #
 # Conventions:
@@ -229,7 +231,7 @@ def _smaller(value, age, a, b):  # heap order: value, then age
 # if the layer's data has the shape tifffile reads; else by its number of dimensions: 2D (y, x), 3D (z, y, x), 4D
 # (channel, z, y, x), 5D (timepoint, channel, z, y, x). So a 2D image with channels, which napari shows as a stack with
 # one slider, is still analysed by channel. The analysis panels work on one channel of one timepoint: the timepoint the
-# viewer shows.
+# viewer shows. Each channel's look (contrast, colour map, gamma) is kept on its layer too (group 14).
 #
 # FLOW (in call order; called by main)
 #   fit_units_on_insert(viewer)                      the layer list's insert replaced on this viewer
@@ -249,7 +251,7 @@ def _smaller(value, age, a, b):  # heap order: value, then age
 #   image_axes(image layer)                          => its axes, e.g. 'CZYX' (pipeline.axes_for, once per layer)
 #   get_volume(image layer, channel)                 => (z, y, x) array of that channel at the timepoint shown ((y, x)
 #                                                       for a 2D image)
-#     |- image_axes, _shown_timepoint, _take           the axes; the viewer's timepoint; that channel and timepoint
+#     |- image_axes, _shown_step, _take                the axes; the viewer's timepoint; that channel and timepoint
 #   get_objects(labels layer, image layer, channel)  => uint16 / uint32 labels matching the channel, warning or None
 #     1. get_volume                                     the channel, to check the labels' size against
 #     2. size and type checked, labels converted       (ValueError if they can't be used)
@@ -382,10 +384,10 @@ def image_axes(layer):  # an image layer's axes, letters of 'TCZYX' in its data'
         _layer_axes[key] = pipeline.axes_for(getattr(layer.source, 'path', None), layer.data.shape)
     return _layer_axes[key]
 
-def _shown_timepoint(layer, axes):  # the timepoint the viewer shows for an image layer (0 if it has no T axis)
-    if 'T' not in axes:
+def _shown_step(layer, axes, letter):  # the step the viewer shows on an image layer's axis 'T' or 'C' (0 if none)
+    if letter not in axes:
         return 0
-    i = axes.index('T')
+    i = axes.index(letter)
     position = layer.world_to_data(viewer.dims.point)  # the viewer's position, in the layer's data coordinates
     return int(np.clip(round(float(position[i])), 0, layer.data.shape[i] - 1))
 
@@ -398,7 +400,7 @@ def get_volume(layer, channel):  # one channel of an image layer: (z, y, x), or 
     shows. Raises ValueError for an image that isn't 2D to 5D.
     """
     axes = image_axes(layer)
-    return _take(layer.data, axes, channel, _shown_timepoint(layer, axes))
+    return _take(layer.data, axes, channel, _shown_step(layer, axes, 'T'))
 
 def get_objects(objects_layer, image_layer, channel):  # labels layer -> checked uint16/uint32 labels for Find foci
     """
@@ -417,7 +419,7 @@ def get_objects(objects_layer, image_layer, channel):  # labels layer -> checked
     size = lambda shape: ' x '.join(map(str, shape))
     if data.ndim > len(volume_shape) and tuple(data.shape) == tuple(image_layer.data.shape):
         axes = image_axes(image_layer)  # only the selected channel's (and timepoint's) labels
-        data = _take(data, axes, channel, _shown_timepoint(image_layer, axes))
+        data = _take(data, axes, channel, _shown_step(image_layer, axes, 'T'))
     elif data.ndim > len(volume_shape) and data.ndim == image_layer.data.ndim:
         raise ValueError(f"'{objects_layer.name}' ({size(data.shape)}) is not the same size as '{image_layer.name}' "
                          f"({size(image_layer.data.shape)}). Choose objects made for this image.")
@@ -2851,7 +2853,162 @@ def _napari_dims_slider():  # napari's slider row module (its SLIDER_MINIMUM_WID
 
 ########################################################################################################################
 ###                                                                                                                  ###
-###   14. RUN                                                                                                        ###
+###   14. CHANNEL LOOKS                                                                                              ###
+###                                                                                                                  ###
+########################################################################################################################
+# napari gives an image layer one look: contrast limits, the contrast slider's range, colour map and gamma. A
+# multichannel image is one layer (the panels read its channels from it: group 2), shown a channel at a time with the
+# channel slider, so here each channel keeps a look of its own, put on the layer whenever the slider shows that channel:
+#   layer.metadata['channel_looks'] = {'shown': the channel whose look the layer has (None until one is put on),
+#                                      'looks': {channel: ChannelLook}}   (an image with no channels: channel 0 only)
+# A new image (an image layer added without looks: opened, View image) starts on its channel 0, its middle z plane and
+# its first timepoint; the sliders are the viewer's, so the images already open move with them. Each channel's first
+# look is made from that plane: contrast limits from its lowest to its highest value there (auto-contrast once), the
+# slider's range the channel's range (napari's estimate), napari's colour map and gamma (grey, 1). All are made when the
+# image is added (about 6 ms a channel for 10 x 2160 x 2160), so no channel takes a look edited on another. A change to
+# the look (napari's layer controls, or its contrast popup) is kept for the channel shown. With napari's continuous
+# auto-contrast on, the limits follow the plane shown and aren't kept (napari slices the new channel before the slider's
+# handler here runs, so they would be kept for the channel before); turning it off keeps the limits shown. A layer added
+# with looks (napari's Duplicate copies the metadata dict, not the records in it) gets its own record of them, so its
+# changes don't reach the original. A look put on sets only what differs (about 4 ms for the contrast, 9 ms with colour
+# map and gamma, beside napari's own time to show the next channel: ~100 ms measured without a graphics card). RGB and
+# non-image layers are left alone.
+#
+# FLOW (in call order; called by main)
+#   use_channel_looks(viewer)
+#   image layer added      -> _looks_added(event)
+#     1. image_axes(layer)                             (RGB, or not 2D to 5D: left alone)
+#     2. looks brought for as many channels: its own record of them; else, a new image:
+#          _start_position(layer, axes)                => its data position at channel 0, middle z, first timepoint
+#          _first_look(layer, axes, position, channel) => a ChannelLook for each channel, from its plane there
+#          the viewer's sliders moved to the position
+#     3. its look's events connected                   -> _remember_look
+#     4. _show_look(layer)                             => the look of the channel shown put on the layer
+#          |- _shown_step(layer, axes, 'C')               the channel the viewer shows (group 2)
+#   channel (or any) slider moved -> _show_looks()     => _show_look for each layer with looks
+#   look changed (contrast, slider range, colour map, gamma, auto-contrast) -> _remember_look(event)
+#                                                      => kept for the channel shown (not while _show_look puts one on)
+
+@dataclass(frozen=True)
+class ChannelLook:  # one channel's look, as napari's layer controls set it
+    contrast_limits: tuple
+    contrast_limits_range: tuple  # the contrast slider's ends
+    colormap: object              # napari Colormap
+    gamma: float
+
+_putting_look = False  # True while _show_look puts a look on a layer: the layer's events then aren't changes to keep
+
+def use_channel_looks(viewer):  # each channel of an image keeps its own look; a new image starts at channel 0, middle z
+    viewer.layers.events.inserted.connect(_looks_added)
+    viewer.dims.events.current_step.connect(_show_looks)
+
+def _looks_added(event):  # an image layer added: its channels' looks (a new image: its start and first looks)
+    layer = event.value
+    if not isinstance(layer, napari.layers.Image) or layer.rgb:
+        return
+    try:
+        axes = image_axes(layer)
+    except ValueError:  # not 2D to 5D
+        return
+    channels = layer.data.shape[axes.index('C')] if 'C' in axes else 1
+    brought = layer.metadata.get('channel_looks')
+    if brought is not None and len(brought['looks']) == channels:  # 2. a copy, or napari adding the layer again
+        looks = dict(brought['looks'])
+    else:  # 2. a new image (or one whose channels changed): its start
+        position = _start_position(layer, axes)
+        looks = {channel: _first_look(layer, axes, position, channel) for channel in range(channels)}
+        # the viewer's sliders moved to it (layers line up on their last axes)
+        world, offset = layer.data_to_world(position), viewer.dims.ndim - layer.ndim
+        moved = [i for i, letter in enumerate(axes) if letter in "CZT"]
+        if moved:
+            viewer.dims.set_point([offset + i for i in moved], [world[i] for i in moved])
+    layer.metadata['channel_looks'] = {'shown': None, 'looks': looks}
+    for name in ('contrast_limits', 'contrast_limits_range', 'colormap', 'gamma', 'auto_contrast'):
+        getattr(layer.events, name).connect(_remember_look)  # (connecting again, for a layer added again, does nothing)
+    _show_look(layer)
+
+def _start_position(layer, axes):  # a new image's data position: channel 0, middle z plane, first timepoint
+    position = list(layer.world_to_data(viewer.dims.point))  # the y and x it has don't matter
+    for i, letter in enumerate(axes):
+        if letter in "CT":
+            position[i] = 0
+        elif letter == "Z":
+            position[i] = (layer.data.shape[i] - 1) // 2
+    return position
+
+def _first_look(layer, axes, position, channel):  # a channel's first look, from its plane at the start position
+    """
+    Contrast limits: the plane's lowest and highest values (the channel's range if the plane is flat). Slider range:
+    the channel's range as napari estimates it (calc_data_range: every value, or for a channel of over 10 million
+    values its first, middle and last planes), widened to the limits. Colour map and gamma: the layer's, as napari made
+    it. The plane and channel are views of the data, not copies.
+    """
+    from napari.layers.utils.layer_utils import calc_data_range
+    data = layer.data
+    plane = data[tuple(channel if letter == 'C' else int(position[i]) if letter in "TZ" else slice(None)
+                       for i, letter in enumerate(axes))]
+    whole = tuple(float(value) for value in calc_data_range(data[tuple(channel if letter == 'C' else slice(None)
+                                                                       for letter in axes)]))
+    low, high = float(np.min(plane)), float(np.max(plane))
+    if high <= low:
+        low, high = whole
+    if high <= low:
+        high = low + 1
+    return ChannelLook((low, high), (min(low, whole[0]), max(high, whole[1])), layer.colormap, float(layer.gamma))
+
+def _show_looks(event=None):  # the sliders moved: each layer with looks given the look of the channel it shows
+    for layer in viewer.layers:
+        _show_look(layer)
+
+def _show_look(layer):  # the look of the channel the viewer shows put on a layer, unless it has it already
+    """
+    Only what differs from the layer's look is set, the slider's range before the limits (napari fits limits into the
+    range). With continuous auto-contrast on, napari's limits for the plane shown are left; the colour map and gamma
+    are still put on.
+    """
+    global _putting_look
+    record = layer.metadata.get('channel_looks')
+    if record is None:
+        return
+    try:
+        channel = _shown_step(layer, image_axes(layer), 'C')
+    except ValueError:  # its data no longer 2D to 5D
+        return
+    if channel == record['shown'] or channel not in record['looks']:
+        return
+    record['shown'], look = channel, record['looks'][channel]
+    _putting_look = True
+    try:
+        if not layer.auto_contrast:
+            if tuple(layer.contrast_limits_range) != look.contrast_limits_range:
+                layer.contrast_limits_range = look.contrast_limits_range
+            if tuple(layer.contrast_limits) != look.contrast_limits:
+                layer.contrast_limits = look.contrast_limits
+        if layer.colormap.name != look.colormap.name:
+            layer.colormap = look.colormap
+        if layer.gamma != look.gamma:
+            layer.gamma = look.gamma
+    finally:
+        _putting_look = False
+
+def _remember_look(event):  # a layer's look changed: kept for the channel it shows
+    """
+    Not while _show_look puts a look on. With continuous auto-contrast on, the limits and slider range aren't kept
+    (napari's, for the plane shown: the look keeps those it had); turning it off keeps the limits then shown.
+    """
+    layer = event.source
+    record = layer.metadata.get('channel_looks')
+    if _putting_look or record is None or record['shown'] not in record.get('looks', {}):
+        return
+    old = record['looks'][record['shown']]
+    limits, span = ((old.contrast_limits, old.contrast_limits_range) if layer.auto_contrast else
+                    (tuple(layer.contrast_limits), tuple(layer.contrast_limits_range)))
+    record['looks'][record['shown']] = ChannelLook(limits, span, layer.colormap, float(layer.gamma))
+
+
+########################################################################################################################
+###                                                                                                                  ###
+###   15. RUN                                                                                                        ###
 ###                                                                                                                  ###
 ########################################################################################################################
 # main() starts Immersa. It runs from the immersa command (installed with pip: see README.md; __main__.py reads the
@@ -2882,7 +3039,8 @@ def _napari_dims_slider():  # napari's slider row module (its SLIDER_MINIMUM_WID
 #   10. events connected                               layer about to be added -> fit_layer_units
 #                                                      (fit_units_on_insert); tick boxes -> the settings they enable
 #                                                      (pipeline.link_enabled); Image dropdowns -> image_changed;
-#                                                      layers added / removed / renamed -> update_dropdowns
+#                                                      layers added / removed / renamed -> update_dropdowns; image
+#                                                      added, sliders moved -> channel looks (use_channel_looks)
 #   11. scroll area docked on the right                PANEL_WIDTH wide to start
 #   12. show_window(viewer, dock)                      the finished window shown, with napari's saved size, position
 #                                                      and maximised state; the dock kept on the right; Qt's events run
@@ -3068,6 +3226,9 @@ def main(images=(), on_ready=None):  # starts Immersa: napari with the panels do
     viewer.layers.events.inserted.connect(update_dropdowns)
     viewer.layers.events.removed.connect(update_dropdowns)
     viewer.layers.events.inserted.connect(lambda event: event.value.events.name.connect(update_dropdowns))
+    # an image added -> its start (channel 0, middle z, first timepoint) and each channel's look; the channel slider
+    # moved -> that channel's look (group 14)
+    use_channel_looks(viewer)
 
     dock = viewer.window.add_dock_widget(scroll_area, area='right', name="Immersa")
     # the dock starts as wide as its contents, which is narrow with the panels hidden. resizeDocks sets a starting
