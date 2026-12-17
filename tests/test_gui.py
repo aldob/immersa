@@ -126,6 +126,32 @@ def foci_counts(foci, objects):  # each object's number of foci, a focus counted
     return out[np.flatnonzero(np.bincount(objects.ravel(), minlength=n + 1)[1:]) + 1]
 
 
+def fitted_and_shown(viewer, layer):  # checks an image opened into an empty viewer: fitted, centred, middle z, drawn
+    """
+    The view is compared with napari's own Reset view on the same canvas: within 15% of its zoom (an image whose scale
+    was set after napari fitted the view is drawn at its pixel size, e.g. 30% for 0.299 µm) and centred within 5% of
+    the image's extent. The z slider is on the middle plane, and the image isn't blank (its thumbnail).
+    """
+    wait(0.1)
+    camera = viewer.camera
+    zoom, centre = camera.zoom, np.array(camera.center)
+    viewer.reset_view()
+    assert 0.85 <= zoom / camera.zoom <= 1.15
+    extent = layer.extent.world[1] - layer.extent.world[0]
+    shown = slice(-len(centre), None)  # the axes the camera shows (its centre may have fewer than the layer's)
+    assert np.all(np.abs(centre - np.array(camera.center)) <= 0.05 * np.abs(extent[shown]) + 1e-6)
+    axes = app_axes(layer)
+    if "Z" in axes:
+        z = viewer.dims.ndim - layer.ndim + axes.index("Z")
+        assert viewer.dims.current_step[z] == (layer.data.shape[axes.index("Z")] - 1) // 2
+    assert layer.thumbnail[..., :3].max() > 0
+
+
+def app_axes(layer):  # an image layer's axes, as Immersa reads them (image_axes)
+    from immersa import immersa
+    return immersa.image_axes(layer)
+
+
 def need(app, *keys):  # skips the test if an earlier one didn't get far enough to leave these behind
     missing = [key for key in keys if key not in app.state]
     if missing:
@@ -1260,9 +1286,14 @@ def test_pixel_size(app, tmp_path):  # µm: an image's pixel size as its scale; 
         return [str(unit) for unit in layer.units]
 
     viewer.layers.clear(); wait(0.1)
+    app.errors.clear()
     image = viewer.open(str(with_size))[0]
     assert tuple(image.scale) == (1, 1.5, 0.299, 0.299) and units(image) == ["pixel"] + ["micrometer"] * 3
     assert str(viewer.dims.units[-1]) == "micrometer"  # the scale bar (View > Scale Bar) in µm
+    fitted_and_shown(viewer, image)  # the scale set before napari fits the view to the first layer
+    second = viewer.open(str(with_size))[0]  # a second µm image: units consistent throughout
+    assert units(second) == units(image)
+    viewer.layers.remove(second)
     fn.Image.value, fn.Channel.value, fn.Threshold.value, fn.Size.value = image.name, 0, 200, (500, 1000000)
     fn(); wait(0.1)
     nuclei = viewer.layers[-1]
@@ -1279,6 +1310,24 @@ def test_pixel_size(app, tmp_path):  # µm: an image's pixel size as its scale; 
     plain = viewer.open(str(without))[0]  # no pixel size, among layers in µm: µm units at 1 µm per pixel
     assert tuple(plain.scale) == (1, 1, 1) and units(plain) == ["micrometer"] * 3
     assert any("has no pixel size: it is shown at 1 µm per pixel" in message for _, message in app.errors)
+    # napari never saw layers in µm and in pixels together (its units warning)
+    assert not any("Inconsistent units" in message for _, message in app.errors)
+    # the first layer fitted and drawn however it comes: View image, Harmony compile's TCZYX .ome.tiff, 1 µm pixels
+    viewer.layers.clear(); wait(0.1)
+    module.view_harmony_image("field", stack, [], (1.5, 0.299, 0.299))
+    field = viewer.layers[-1]
+    assert tuple(field.scale) == (1, 1.5, 0.299, 0.299)
+    fitted_and_shown(viewer, field)
+    series, one_um = tmp_path / "series.ome.tiff", tmp_path / "one_um.ome.tif"
+    tifffile.imwrite(series, np.stack([stack, stack]), ome=True, photometric="minisblack",
+                     metadata={"axes": "TCZYX", "PhysicalSizeX": 0.299, "PhysicalSizeY": 0.299, "PhysicalSizeZ": 1.5})
+    tifffile.imwrite(one_um, stack, ome=True, photometric="minisblack",
+                     metadata={"axes": "CZYX", "PhysicalSizeX": 1.0, "PhysicalSizeY": 1.0, "PhysicalSizeZ": 1.0})
+    for path, scale in ((series, (1, 1, 1.5, 0.299, 0.299)), (one_um, (1, 1, 1, 1))):
+        viewer.layers.clear(); wait(0.1)
+        layer = viewer.open(str(path))[0]
+        assert tuple(layer.scale) == scale and units(layer)[-1] == "micrometer"
+        fitted_and_shown(viewer, layer)
     viewer.layers.clear(); wait(0.1)  # layers in pixels first: a pixel size then isn't used (napari can't show both)
     viewer.open(str(without))
     app.errors.clear()

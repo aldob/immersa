@@ -216,20 +216,27 @@ def _smaller(value, age, a, b):  # heap order: value, then age
 # and get_objects checks and converts them before Find foci uses them.
 # Batch analyse neither lists nor makes layers: it reads each image from its file (group 12).
 # Pixel sizes: napari's .tif reader ignores a file's pixel size, so every layer would be in pixels. fit_layer_units,
-# run first as each layer is added, gives an image layer the pixel size of its file (OME or ImageJ metadata:
-# pipeline.pixel_size) or of View image (its metadata['pixel_size']) as its scale, its z, y and x axes in µm. napari
-# 0.10 can't show layers in µm and in pixels together, so a layer is fitted to those already open: one with no pixel
-# size joining µm layers takes µm units (shown at 1 µm per pixel, with a warning), and a pixel size isn't used among
-# layers in pixels (a warning says to close them first). An empty Shapes layer in µm gets a scale of 1, so its
-# coordinates, and napari's shape measures (P, A), are in µm. Result layers take their source's scale (_add_result).
+# run on each layer just before it joins the layer list (fit_units_on_insert), gives an image layer the pixel size of
+# its file (OME or ImageJ metadata: pipeline.pixel_size) or of View image (its metadata['pixel_size']) as its scale,
+# its z, y and x axes in µm. It must run before: napari's own handlers of a new layer, which run before any other,
+# slice the first layer, fit the view to it and centre the sliders, so a scale set afterwards leaves it drawn at its
+# pixel size and blank until a slider moves. napari 0.10 can't show layers in µm and in pixels together, so a layer is
+# fitted to those already open: one with no pixel size joining µm layers takes µm units (shown at 1 µm per pixel, with
+# a warning), and a pixel size isn't used among layers in pixels (a warning says to close them first). An empty Shapes
+# layer in µm gets a scale of 1, so its coordinates, and napari's shape measures (P, A), are in µm. Result layers take
+# their source's scale (_add_result).
 # An image layer's axes (image_axes) are those of the .tif it was opened from, from the file's OME or ImageJ metadata,
 # if the layer's data has the shape tifffile reads; else by its number of dimensions: 2D (y, x), 3D (z, y, x), 4D
 # (channel, z, y, x), 5D (timepoint, channel, z, y, x). So a 2D image with channels, which napari shows as a stack with
 # one slider, is still analysed by channel. The analysis panels work on one channel of one timepoint: the timepoint the
 # viewer shows.
 #
-# FLOW (in call order; called by the layer list's inserted event, before napari's own handlers)
-#   fit_layer_units(event: the layer added)
+# FLOW (in call order; called by main)
+#   fit_units_on_insert(viewer)                      the layer list's insert replaced on this viewer
+#   layer about to be added (any way) -> insert(index, layer)
+#     1. fit_layer_units(layer)                        (failing: a warning, the layer added in pixels)
+#     2. napari's own insert                           => the layer in the list; napari's and Immersa's handlers run
+#   fit_layer_units(layer: the layer about to be added)
 #     1. _in_um(each layer already open)               whether the viewer is in µm, in pixels, or empty
 #     2. a layer in µm: an empty Shapes layer          => scale 1 (coordinates in µm); done
 #     3. an image: _pixel_size(layer)                  => (z, y, x) in µm: its metadata's, else pipeline.pixel_size
@@ -289,10 +296,26 @@ _layer_axes = {}  # (layer_id, data shape) -> the axes image_axes found: each la
 
 UM = "micrometer"  # µm, as napari (pint) names the unit
 
-def fit_layer_units(event):  # a layer added: its scale and units fitted to the viewer's, µm or pixels (before napari)
+def fit_units_on_insert(viewer):  # each layer's scale and units fitted (fit_layer_units) before it joins the list
     """
-    Connected first to the layer list's inserted event, so it runs before napari works out the viewer's units: napari
-    0.10 can't show layers in µm and in pixels together (it raises an error), so the viewer is in one or the other.
+    Every way of adding a layer (File > Open, drag and drop, add_image, append, napari's layer actions such as
+    duplicate) goes through the layer list's insert, so this replaces it on this viewer's list only. An 'inserted'
+    handler can't do the same: napari calls its own first whatever position the others are connected at (see the
+    group's description). If fitting fails, the layer is still added, in pixels, with a warning.
+    """
+    napari_insert = viewer.layers.insert
+    def insert(index, layer):  # fit_layer_units(layer), then napari's insert
+        try:
+            fit_layer_units(layer)
+        except Exception as error:  # never stops a layer being added
+            napari.utils.notifications.show_warning(f"{layer.name}: its pixel size couldn't be used ({error})")
+        napari_insert(index, layer)
+    viewer.layers.insert = insert  # (an instance attribute: napari's list calls insert on itself)
+
+def fit_layer_units(layer):  # a layer about to be added: its scale and units fitted to the viewer's, µm or pixels
+    """
+    napari 0.10 can't show layers in µm and in pixels together, so the viewer is in one or the other. Fitting a layer
+    already in µm only checks it is not an empty Shapes layer, so a layer napari inserts again is left as it is.
       an image with a pixel size     (_pixel_size: its file's, or View image's) gets it as its scale, its z, y and x
                                      axes in µm (an axis the file gives no size for: 1 µm); unless the layers already
                                      open are in pixels: then it stays in pixels, with a warning
@@ -302,7 +325,6 @@ def fit_layer_units(event):  # a layer added: its scale and units fitted to the 
                                      at 1 µm per pixel)
     The analysis itself is in voxels and pixels whatever the scale.
     """
-    layer = event.value
     others = [other for other in viewer.layers if other is not layer]
     in_um, in_pixels = any(_in_um(other) for other in others), any(not _in_um(other) for other in others)
     if _in_um(layer):
@@ -2850,7 +2872,7 @@ def _napari_dims_slider():  # napari's slider row module (its SLIDER_MINIMUM_WID
 #                                                      compile, in a scroll area, each under a header button that
 #                                                      shows or hides it (_show_panel; hidden at start), with
 #                                                      dividers between them
-#   10. events connected                               layer added -> fit_layer_units (first: before napari's own);
+#   10. events connected                               layer about to be added -> fit_layer_units (fit_units_on_insert);
 #                                                      tick boxes -> the settings they enable (pipeline.
 #                                                      link_enabled); Image dropdowns -> image_changed; layers added /
 #                                                      removed / renamed -> update_dropdowns
@@ -2947,9 +2969,9 @@ def main(images=(), on_ready=None):  # starts Immersa: napari with the panels do
     scroll_area.setWidget(container)
     scroll_area.setMinimumHeight(200)
 
-    # a layer added -> its scale and units fitted to the other layers' (µm or pixels), before napari works out the
-    # viewer's units (napari can't show both: fit_layer_units)
-    viewer.layers.events.inserted.connect(fit_layer_units, position='first')
+    # a layer about to be added -> its scale and units fitted to the other layers' (µm or pixels), before it joins the
+    # layer list, where napari fits the view to it (fit_units_on_insert)
+    fit_units_on_insert(viewer)
 
     # a tick box -> the settings that depend on it greyed out while it is off (Pad objects' Contact: Merge objects)
     for step_type in STEP_TYPES:
