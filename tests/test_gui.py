@@ -1348,6 +1348,51 @@ def test_side_sliders(app, tmp_path):  # z and timepoint sliders upright left of
     other.close(); wait(0.2)
 
 
+def test_labels_over_labels(app):  # a labels layer drawn over another (foci over nuclei): napari's depth test kept
+    need(app, "started")
+    import napari
+    from qtpy.QtWidgets import QHBoxLayout, QWidget
+    from vispy.gloo import gl
+    viewer = app.viewer
+    shown = [layer for layer in viewer.layers if layer.visible]
+    for layer in shown:
+        layer.visible = False
+    below = np.zeros((6, 512, 512), np.uint16)
+    below[:, 50:300, 50:300] = 1  # a nucleus, drawn as its outline
+    above = np.zeros_like(below)
+    above[:, 100:120, 100:120], above[:, 200:215, 150:165] = 1, 2  # foci inside it
+    low, high = viewer.add_labels(below, name="below"), viewer.add_labels(above, name="above")
+    low.contour = high.contour = 2  # as Immersa draws its results
+
+    def canvas():  # the canvas as drawn now
+        wait(0.2)
+        return viewer.screenshot(canvas_only=True, flash=False)[..., :3].astype(int)
+
+    low.visible = False
+    alone = canvas()
+    drawn = alone.max(-1) > 0
+    low.visible = True
+    both = canvas()
+    assert drawn.sum() > 0 and (np.abs(both - alone).max(-1)[drawn] == 0).all()  # every foci pixel still drawn
+    for layer in (low, high):
+        viewer.layers.remove(layer)
+    for layer in shown:
+        layer.visible = True
+    # a new OpenGL context (as when 0.2.6's side sliders moved the canvas into a window of its own): still 'lequal'
+    other = napari.Viewer(show=True); wait(0.3)
+    app.module.keep_depth_test(other)
+    gl_canvas = other.window._qt_viewer.canvas.native
+    context, layout = gl_canvas.context(), gl_canvas.parentWidget().layout()
+    index, holder = layout.indexOf(gl_canvas), QWidget()
+    layout.removeWidget(gl_canvas)
+    QHBoxLayout(holder).addWidget(gl_canvas)
+    layout.insertWidget(index, holder, 1)
+    wait(0.3)
+    gl_canvas.makeCurrent()
+    assert gl_canvas.context() is not context and gl.glGetParameter(gl.GL_DEPTH_FUNC) == gl.GL_LEQUAL
+    other.close(); wait(0.2)
+
+
 def test_channel_looks(app, tmp_path):  # each channel keeps its look; a new image starts at channel 0, middle z
     need(app, "started")
     from napari.layers._layer_actions import _duplicate_layer
