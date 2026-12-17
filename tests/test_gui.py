@@ -480,10 +480,11 @@ def test_panel_pipeline_and_images(app):  # the panel takes only a pipeline that
     os.makedirs(empty, exist_ok=True)
     Dialogs.folder = empty
     batch._select_images(); wait(0.1)
-    assert not batch._run_button.isEnabled() and "no .tif" in batch._images_label.text()
+    assert not batch._run_button.isEnabled() and batch._images_label.text() == "No .tif / .tiff images"
     Dialogs.folder = app.folders["imgs"]
     batch._select_images(); wait(0.1)
-    assert batch._images_label.text() == f"imgs ({N_IMAGES} images)" and batch._run_button.isEnabled()
+    assert batch._images_label.text() == f"{N_IMAGES} images" and batch._run_button.isEnabled()
+    assert batch._images_label.toolTip() == app.folders["imgs"]  # the folder: in the tooltip, not the label
     shot(batch.native, "08_batch_panel_ready")
     app.state["images_chosen"] = True
 
@@ -870,14 +871,17 @@ def test_harmony_archive_options(app, harmony_archive, tmp_path):  # ticking, ch
     assert wait(30, lambda: not choice.reading)
     wait(0.1)
     assert batch._options.isEnabled() and not batch._run_button.isEnabled()
-    assert batch._images_label.text() == f"{os.path.basename(previous)}: not a usable Harmony archive"
+    assert batch._images_label.text() == "Not a usable Harmony archive"
     assert not batch._edit_layout.isEnabled()  # no archive yet
     Dialogs.folder = os.path.join(archive, "hs")
     batch._select_images()
-    assert batch._images_label.text().startswith("Reading hs...") and not batch._run_button.isEnabled()
+    # the progress only (a long folder name would hide it): no folder name
+    assert batch._images_label.text().startswith("Reading archive...") and not batch._run_button.isEnabled()
+    assert "hs" not in batch._images_label.text()
     assert wait(30, lambda: not choice.reading)
     wait(0.1)
-    assert batch._images_label.text() == "archive (11 images: 6 wells)" and batch._run_button.isEnabled()
+    assert batch._images_label.text() == "3 plates, 6 wells, 11 images" and batch._run_button.isEnabled()
+    assert batch._images_label.toolTip() == archive
     batch._edit_layout.click(); wait(0.3)
     window = choice._window
     edit_layout(window, (3, 5, 10))  # each timepoint counts as an image
@@ -893,7 +897,7 @@ def test_harmony_archive_options(app, harmony_archive, tmp_path):  # ticking, ch
     rows = read_csv(Dialogs.save_path)
     assert rows[2][:4] == ["A", "ctrl", "drug", ""] and rows[3][:4] == ["B", "ctrl_24h", "", ""]
     assert batch._layout_label.text() == "Layout: layout.csv"
-    assert batch._images_label.text() == "archive (10 images: 5 wells)"
+    assert batch._images_label.text() == "3 plates, 5 wells, 10 images"  # what the layout uses
     summary = choice._summary
     shot(summary, "14_layout_summary")
     rows = [[summary.table.item(i, j).text() for j in range(4)] for i in range(summary.table.rowCount())]
@@ -902,12 +906,12 @@ def test_harmony_archive_options(app, harmony_archive, tmp_path):  # ticking, ch
     shot(batch.native, "15_batch_panel_harmony")
     # unticked, the same folder is read for .tif images (hs has none, so a hint), and the archive options greyed out
     batch._harmony_box.setChecked(False); wait(0.1)
-    assert batch._images_label.text() == "hs: a Harmony archive? Tick Harmony archive"
+    assert batch._images_label.text() == "A Harmony archive? Tick Harmony archive"
     assert not batch._run_button.isEnabled() and not batch._options.isEnabled()
     batch._harmony_box.setChecked(True)
     assert wait(30, lambda: not choice.reading)  # read again from the cache: quick
     wait(0.1)
-    assert batch._run_button.isEnabled() and batch._images_label.text() == "archive (10 images: 5 wells)"
+    assert batch._run_button.isEnabled() and batch._images_label.text() == "3 plates, 5 wells, 10 images"
     assert choice.layout_path == Dialogs.save_path  # the same archive: its layout kept
     app.state["archive_chosen"] = True
 
@@ -958,10 +962,12 @@ def test_harmony_layout_window(app, harmony_archive, tmp_path):  # the archive c
     Dialogs.folder = os.path.join(archive, "hs")  # its hs folder: the archive is still the folder above it
     app.errors.clear()
     panel._select_archive()
-    assert panel._archive_label.text().startswith("Reading hs...") or not choice.reading  # in the background
+    assert panel._archive_label.text().startswith("Reading archive...") or not choice.reading  # in the background
     assert wait(30, lambda: not choice.reading), "archive not read"
     wait(0.1)
-    assert choice.folder == archive and panel._archive_label.text() == "archive (3 plates, 6 wells, 10 fields)"
+    # what the layout uses (no layout: every well); images: the files Compile! writes, a field each
+    assert choice.folder == archive and panel._archive_label.text() == "3 plates, 6 wells, 10 images"
+    assert panel._archive_label.toolTip() == archive
     assert any("fewer than 2 fields" in message for _, message in app.errors)  # the archive's warnings
     assert panel._compile_button.isEnabled() and panel._layout_label.text() == "No layout: every well, Harmony's names"
     # a folder that isn't a usable archive: the reasons, and the archive chosen before kept
@@ -975,7 +981,7 @@ def test_harmony_layout_window(app, harmony_archive, tmp_path):  # the archive c
     wait(0.1)
     message = app.errors[-1][1]
     assert "no images/index.xml" in message and "The archive chosen before (archive) is kept" in message
-    assert choice.folder == archive and panel._archive_label.text() == "archive (3 plates, 6 wells, 10 fields)"
+    assert choice.folder == archive and panel._archive_label.text() == "3 plates, 6 wells, 10 images"
     # Compile! with no layout: the question first (Cancel: nothing compiled)
     Messages.log.clear()
     Messages.answer = Messages.StandardButton.Cancel
@@ -1155,7 +1161,7 @@ def test_harmony_compile(app, harmony_archive, monkeypatch):  # the archive comp
     assert np.abs(compiled.astype(int) - raw).max() < 30
     # hs is now Batch analyse's image folder: the time series gives an image per timepoint
     assert panel._compile_button.isEnabled() and panel._compile_button.text() == "Compile!"
-    assert batch._image_folder == hs and batch._images_label.text() == "hs (10 images from 9 files)"
+    assert batch._image_folder == hs and batch._images_label.text() == "10 images from 9 files"
     shot(app.viewer.window._qt_window, "16_harmony_panel")
     app.state["compiled"] = hs
 
@@ -1168,7 +1174,7 @@ def test_batch_on_compiled(app, harmony_archive):  # the pipeline run on the com
     batch._harmony_box.setChecked(True)
     assert wait(30, lambda: not batch._archive.reading)
     batch.set_image_folder(app.state["compiled"]); wait(0.1)
-    assert not batch._harmony_box.isChecked() and batch._images_label.text() == "hs (10 images from 9 files)"
+    assert not batch._harmony_box.isChecked() and batch._images_label.text() == "10 images from 9 files"
     Dialogs.open_path = app.state["saved"]
     batch._load(); wait(0.1)
     batch._run_button.click()
@@ -1200,7 +1206,7 @@ def test_slow_archive_read(app, harmony_archive, monkeypatch):  # a slow read: p
 
     monkeypatch.setattr(harmony, "read_archive", slow_read)
     choice = harmony.ArchiveChoice(batch.native, "Test", True)
-    choice.choose(harmony_archive[0])
+    choice.choose(os.path.join(harmony_archive[0], "hs"))  # 'archive' in the text is not the folder's name
     wait(1.0)
     assert re.fullmatch(r"Reading archive\.\.\. plate 2 of 3, 1 s", choice.reading_text()), choice.reading_text()
     assert choice.reading and not choice.folder

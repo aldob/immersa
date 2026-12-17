@@ -844,8 +844,9 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
 ###                                                                                                                  ###
 ########################################################################################################################
 # The panel in the main window's dock: Edit pipeline (the pipeline window) and Load pipeline, with the chosen
-# pipeline file written underneath; Select images and the Harmony archive tick box, with the chosen folder and its
-# number of images underneath; then Run! and Threads. Run! is enabled once a pipeline that can run and a folder with
+# pipeline file written underneath; Select images and the Harmony archive tick box, with the chosen folder's number of
+# images underneath (no folder name, which could hide the count; the folder is in the label's tooltip); then Run! and
+# Threads. Run! is enabled once a pipeline that can run and a folder with
 # images are both chosen, and not while a run is going on (or an archive is read). Threads is how many images are
 # analysed at once, each on one thread, up to the computer's number of logical CPUs; it starts at half of them, or,
 # with more than 8, at all but 4 (immersa_harmony_tools.py's thread_counts, as Harmony compile's Threads). More
@@ -853,18 +854,18 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
 # x 2160 (measured: 0.87 GB for 2 channels). Nothing limits it: a run warns once if the computer's free memory runs low
 # (immersa_harmony_tools.py's memory_warning), rather than Immersa estimating what images and steps will take.
 # Harmony archive unticked, the folder's images are its .tif / .tiff files; a folder with none that looks like an
-# archive says to tick Harmony archive. Ticked, Select images chooses a Harmony 5.x archive (the archive folder, its
-# hs folder or a measurement folder), and its images are its fields, read from their planes. It is ticked by hand, not
+# archive says to tick Harmony archive. Ticked, Select images chooses a Harmony 5.x archive (the archive folder, its hs
+# folder or a measurement folder), and its images are its fields, read from their planes. It is ticked by hand, not
 # guessed from the folder, as a folder of compiled files may sit next to (or in) an archive. Everything about the
-# archive is immersa_harmony_tools.py's ArchiveChoice: reading it in the background (the label says 'Reading ...',
-# and napari keeps responding), keeping the archive chosen before when a folder can't be used, its layout, and the
-# layout and summary windows; this panel only holds the widgets, kept up to date by _show_harmony each time the
-# ArchiveChoice sends changed. The archive options (Edit layout and Load layout, with the layout file underneath)
-# are greyed out unless Harmony archive is ticked. An archive's planes are always flatfield corrected with its
-# profiles; with no layout, Run! first asks (a popup) whether to go on with every well, with Harmony's names. Ticking
-# or unticking reads the chosen folder again in the new way. The tables of a run on an archive are saved in the
-# archive folder (next to hs), as for a folder of images; the archive's settings and warnings are written at the start
-# of the run log, and each image's planes not found (read blank) on its line.
+# archive is immersa_harmony_tools.py's ArchiveChoice: reading it in the background (the label says 'Reading
+# archive...', and napari keeps responding), keeping the archive chosen before when a folder can't be used, its layout,
+# and the layout and summary windows; this panel only holds the widgets, kept up to date by _show_harmony each time the
+# ArchiveChoice sends changed. The archive options (Edit layout and Load layout, with the layout file underneath) are
+# greyed out unless Harmony archive is ticked. An archive's planes are always flatfield corrected with its profiles;
+# with no layout, Run! first asks (a popup) whether to go on with every well, with Harmony's names. Ticking or unticking
+# reads the chosen folder again in the new way. The tables of a run on an archive are saved in the archive folder (next
+# to hs), as for a folder of images; the archive's settings and warnings are written at the start of the run log, and
+# each image's planes not found (read blank) on its line.
 # The panel takes the image step types from immersa.py and adds the data step types (group 5) to them.
 #
 # FLOW (in call order)
@@ -875,13 +876,13 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
 #   pipeline window Save / Load  -> set_pipeline(path, steps)
 #   Select images click          -> _select_images()
 #     ticked:   harmony.ArchiveChoice.choose(folder)            => read in the background; changed when read
-#     unticked: _show_folder(folder)                            => list_images(folder): the folder and its number of
-#                                                                  images (or, if it looks like an archive, a hint)
-#                                                                  written under the button, Run! updated
+#     unticked: _show_folder(folder)                            => list_images(folder): its number of images (or, if
+#                                                                  it looks like an archive, a hint) written under the
+#                                                                  button, Run! updated
 #   Harmony compile ended        -> set_image_folder(hs folder)  => Harmony archive unticked (the compiled .tif files
 #                                                                  are the images); _show_folder(folder)
-#   ArchiveChoice changed        -> _show_harmony()             => ticked: the archive (or reading_text) and its
-#                                                                  images, the layout, the buttons, Run! updated
+#   ArchiveChoice changed        -> _show_harmony()             => ticked: the archive's totals_text (or
+#                                                                  reading_text), the layout, the buttons, Run! updated
 #   Harmony archive ticked / unticked -> _harmony_toggled(ticked) => archive options greyed out or not; the chosen
 #                                                                  folder read again (choose, or _show_folder)
 #   Edit layout click            -> ArchiveChoice.edit_layout()
@@ -1037,20 +1038,19 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
         else:
             self._show_folder(folder)
 
-    def _show_folder(self, folder):  # Harmony archive unticked: the folder's .tif images, written under the button
+    def _show_folder(self, folder):  # Harmony archive unticked: the folder's number of .tif images, under the button
         images = list_images(folder) if os.path.isdir(folder) else []
-        name = os.path.basename(os.path.normpath(folder)) or folder  # a drive's root has no base name
         self._image_folder = folder if images else None
         if images:
-            self._images_label.setText(f"{name} ({_image_count(images)})")
+            self._images_label.setText(_image_count(images))
         elif harmony.looks_like_archive(folder):
-            self._images_label.setText(f"{name}: a Harmony archive? Tick Harmony archive")
+            self._images_label.setText("A Harmony archive? Tick Harmony archive")
         else:
-            self._images_label.setText(f"{name}: no .tif / .tiff images")
+            self._images_label.setText("No .tif / .tiff images")
         self._images_label.setToolTip(folder)
         self._update_run_button()
 
-    def _show_harmony(self):  # Harmony archive ticked: the archive (or 'Reading ...'), its images and the layout
+    def _show_harmony(self):  # Harmony archive ticked: the archive's totals (or 'Reading ...') and the layout
         archive = self._archive
         self._layout_label.setText(archive.layout_text())
         self._layout_label.setToolTip(archive.layout_path or "")
@@ -1065,18 +1065,13 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
             self._images_label.setToolTip(f"{archive.reading}: the layout buttons and Run! are available once it is "
                                           f"read")
         elif archive.folder:
-            _, wells, images, _ = archive.totals()
-            if images:
+            if archive.totals()[2]:  # any images
                 self._image_folder = archive.folder
-                self._images_label.setText(f"{archive.name()} ({images} image{'s' if images != 1 else ''}: "
-                                           f"{wells} well{'s' if wells != 1 else ''})")
-            else:
-                self._images_label.setText(f"{archive.name()}: every well is excluded by the layout")
+            self._images_label.setText(archive.totals_text())
             self._images_label.setToolTip(archive.folder)
         else:
             folder = archive.refused or self._chosen_folder or ""
-            name = os.path.basename(os.path.normpath(folder)) or folder
-            self._images_label.setText(f"{name}: not a usable Harmony archive" if folder else "No archive chosen")
+            self._images_label.setText("Not a usable Harmony archive" if folder else "No archive chosen")
             self._images_label.setToolTip(folder)
         self._update_run_button()
 

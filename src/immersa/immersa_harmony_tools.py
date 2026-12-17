@@ -1655,12 +1655,14 @@ class SummaryWindow(QWidget):  # each plate name and well name of a layout, with
 # What a panel needs for its archive, kept here so the panel itself only holds its widgets (ArchiveChoice). choose reads
 # the folder in a background thread, so napari keeps responding (an archive is read once: read_archive keeps each
 # measurement until its files change); meanwhile `reading` holds the folder, and the panel shows reading_text ('Reading
-# <folder>... plate 2 of 5, 12 s', updated as it goes: the first read of a big archive on a network drive can take
-# minutes) and keeps its buttons that need the archive disabled. Choosing again while a folder is read starts a new
-# read, and the old one's result is dropped when it comes. A folder with a usable measurement becomes the archive: its
-# plates and warnings are kept (the warnings shown as a napari message), and if it is another archive, the layout is
-# cleared and its windows closed (a layout is for one archive). A folder that can't be used leaves the archive chosen
-# before (if any) as it was, with an error message that gives the reasons for any measurement found but not usable.
+# archive... plate 2 of 5, 12 s', updated as it goes: the first read of a big archive on a network drive can take
+# minutes; no folder name, which could hide the progress) and keeps its buttons that need the archive disabled. Once
+# read, the panel shows totals_text ('3 plates, 6 wells, 11 images': what the layout uses). Choosing again while a
+# folder is read starts a new read, and the old one's result is dropped when it comes. A folder with a usable
+# measurement becomes the archive: its plates and warnings are kept (the warnings shown as a napari message), and if it
+# is another archive, the layout is cleared and its windows closed (a layout is for one archive). A folder that can't be
+# used leaves the archive chosen before (if any) as it was, with an error message that gives the reasons for any
+# measurement found but not usable.
 # The layout is a file (layout_path, with its Layout kept as layout): Edit layout shows the layout window (group 5)
 # for the archive, made once per archive and starting from the layout in use (if any); its Save and Load, and
 # Load layout, make the file the layout, show the summary window, and send changed. Each time the archive, the reading
@@ -1746,13 +1748,12 @@ class ArchiveChoice(QObject):  # a panel's archive: read in the background, its 
         else:
             self._timer.stop()
 
-    def reading_text(self):  # 'Reading <folder>... plate 2 of 5, 12 s' while reading; '' when not
+    def reading_text(self):  # 'Reading archive... plate 2 of 5, 12 s' while reading; '' when not
         if not self.reading:
             return ""
-        name = os.path.basename(os.path.normpath(self.reading)) or self.reading
         done, total = self._progress
         plates = f" plate {min(done + 1, total)} of {total}," if total > 1 else ""
-        return f"Reading {name}...{plates} {time.perf_counter() - self._started:.0f} s"
+        return f"Reading archive...{plates} {time.perf_counter() - self._started:.0f} s"
 
     def _finish(self, number, folder, result):  # a read has ended (main thread, from _poll): the archive, or an error
         if number != self._reads:  # another folder has been chosen since
@@ -1794,6 +1795,12 @@ class ArchiveChoice(QObject):  # a panel's archive: read in the background, its 
 
     def totals(self):  # (plates, wells, images) the layout uses, and wells excluded (layout_totals)
         return layout_totals(self.plates, self.layout or default_layout(self.plates), self._split)
+
+    def totals_text(self):  # '3 plates, 6 wells, 11 images' the layout uses, as the panel writes it under its archive
+        plates, wells, images, _ = self.totals()
+        if not images:
+            return "Every well is excluded by the layout"
+        return f"{_plural(plates, 'plate')}, {_plural(wells, 'well')}, {_plural(images, 'image')}"
 
     def edit_layout(self):  # shows the archive's layout window (as left, if made before)
         if not self.folder or self.reading:
@@ -1988,8 +1995,9 @@ def _ome_metadata(field):  # Field -> tifffile's OME metadata for its (timepoint
 ###   9. HARMONY COMPILE PANEL                                                                                       ###
 ###                                                                                                                  ###
 ########################################################################################################################
-# The panel in the main window's dock, under Batch analyse: Select archive, with the archive and what it holds written
-# underneath ('Reading ...' while it is read); Edit layout and Load layout, with the layout file underneath; then
+# The panel in the main window's dock, under Batch analyse: Select archive, with the plates, wells and images the
+# layout uses written underneath (the images: the files Compile! writes; 'Reading archive...' while it is read; the
+# folder in the label's tooltip); Edit layout and Load layout, with the layout file underneath; then
 # Compile! and Threads. Each plane is always flatfield corrected with its channel's profile from the archive (a plate
 # with none is written as it is, with a warning). The archive, its reading in the background, its layout and the
 # layout and summary windows are an ArchiveChoice's (group 6): the panel holds only its widgets, kept up to date by
@@ -2015,7 +2023,7 @@ def _ome_metadata(field):  # Field -> tifffile's OME metadata for its (timepoint
 #
 # FLOW (in call order)
 #   Select archive click   -> _select_archive()            => ArchiveChoice.choose(folder): read in the background
-#   ArchiveChoice changed  -> _show_archive()              => archive (or 'Reading ...'), layout, buttons as they are
+#   ArchiveChoice changed  -> _show_archive()              => totals (or 'Reading ...'), layout, buttons as they are
 #   Edit layout click      -> ArchiveChoice.edit_layout()
 #   Load layout click      -> ArchiveChoice.load_layout()
 #   Compile! click         -> _compile()
@@ -2128,21 +2136,17 @@ class CompilePanel:  # the Harmony compile panel; .native is its Qt widget, as f
         _folders["archive"] = folder
         self._archive.choose(folder)
 
-    def _show_archive(self):  # the archive (or 'Reading ...'), the layout and the buttons, as they are now
+    def _show_archive(self):  # the archive's totals (or 'Reading ...'), the layout and the buttons, as they are now
         archive = self._archive
         if archive.reading:
             self._archive_label.setText(archive.reading_text())  # updated every 250 ms while reading
             self._archive_label.setToolTip(f"{archive.reading}: the layout buttons and Compile! are available once it "
                                            f"is read")
         elif archive.folder:
-            wells = sum(len(plate.wells) for plate in archive.plates)
-            fields = sum(len(fields) for plate in archive.plates for fields in plate.field_ids.values())
-            self._archive_label.setText(f"{archive.name()} ({_plural(len(archive.plates), 'plate')}, "
-                                        f"{_plural(wells, 'well')}, {_plural(fields, 'field')})")
+            self._archive_label.setText(archive.totals_text())
             self._archive_label.setToolTip(archive.folder)
         elif archive.refused:
-            name = os.path.basename(os.path.normpath(archive.refused)) or archive.refused
-            self._archive_label.setText(f"{name}: no Harmony 5.x measurements")
+            self._archive_label.setText("No Harmony 5.x measurements")
             self._archive_label.setToolTip(archive.refused)
         else:
             self._archive_label.setText("No archive chosen")
