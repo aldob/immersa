@@ -126,7 +126,8 @@ image, read from the archive's planes. Leave it unticked for a folder of `.tif` 
 folder that looks like an archive says to tick it). The layout buttons are greyed out until it is ticked. Harmony 4.x
 archives are not supported.
 
-The archive is read in the background (the panel says `Reading ...`, and napari keeps responding), and only once:
+The archive is read in the background (the panel says `Reading archive...`, and napari keeps responding), then the
+panel shows the plates, wells and images the layout uses (hover over it for the archive's folder). It is read only once:
 ticking, layouts and Run! reuse what was read while its `index.xml` is unchanged. A folder that isn't a usable archive
 is refused with the reasons, and the archive chosen before is kept.
 
