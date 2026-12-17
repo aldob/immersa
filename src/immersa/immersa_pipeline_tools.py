@@ -6,6 +6,7 @@
 # after the pipeline in the image folder (or archive folder), every file's name ending in _<pipeline>_<date>_<time>,
 # with the pipeline as run.
 #   Batch analyse panel: pipeline, image folder / archive, Run!, Threads       -> in the main window's dock
+#   Images window:       the image folder's files, those chosen opened         -> image layers in napari
 #   Pipeline window:     functions (left) added as steps of a pipeline (right) -> pipeline .json file
 #   Progress window:     images complete / total, time taken and left, bar     -> .csv tables and run log
 #
@@ -13,6 +14,7 @@
 #   Edit pipeline click    --> PipelineWindow --[Save / Load]--> pipeline .json file --> BatchPanel's pipeline
 #   Load pipeline click    --> read_pipeline  -----------------------------------------> BatchPanel's pipeline
 #   Select images click    --> list_images    -----------------------------------------> BatchPanel's image folder
+#   View images click      --> ImagesWindow --[Add]--> on_open (immersa.py: viewer.open) --> image layers in napari
 #     (Harmony archive ticked) --> harmony.HarmonySource ------------------------------> BatchPanel's image folder
 #   Harmony compile ended  --> set_image_folder (called by immersa.py) ----------------> BatchPanel's image folder
 #   Run! click             --> BatchRun --[worker threads]--> _analyse_image for each image --> _Output --> .csv tables
@@ -20,7 +22,8 @@
 # CONTENTS
 #    1. PIPELINE FILES           steps, step types, reading and writing pipeline files
 #    2. PIPELINE WINDOW          the two-column window that makes and edits a pipeline
-#    3. BATCH ANALYSE PANEL      the panel in the main window's dock, with its Harmony archive options
+#    3. BATCH ANALYSE PANEL      the panel in the main window's dock, with its Harmony archive options; the images
+#                                window (View images)
 #    4. BATCH RUN                reading the images, running the steps in threads, the progress window
 #    5. DATA ANALYSIS            the tables every pipeline makes, the data analysis steps, per_<result>_analysis
 #    6. MEASUREMENTS             measuring one image's results for the tables
@@ -70,11 +73,11 @@ import tifffile  # reads a .tif's axes, and one timepoint of a time series
 from numba import njit  # compiles the measuring loops (no parallel functions: each call runs on one thread)
 from magicgui import magicgui
 from napari.utils.notifications import show_error, show_warning
-from qtpy.QtCore import Qt, QTimer
-from qtpy.QtGui import QFontDatabase
-from qtpy.QtWidgets import (QApplication, QCheckBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QLabel,
-                            QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QScrollArea, QSpinBox, QSplitter,
-                            QVBoxLayout, QWidget)
+from qtpy.QtCore import QEventLoop, Qt, QTimer
+from qtpy.QtGui import QCursor, QFontDatabase
+from qtpy.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
+                            QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QProgressBar,
+                            QPushButton, QScrollArea, QSpinBox, QSplitter, QStackedWidget, QVBoxLayout, QWidget)
 from superqt import QElidingLabel  # a label that shortens its text with '...' to fit (superqt comes with napari)
 
 if __package__:  # installed: part of the immersa package
@@ -843,16 +846,17 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
 ###   3. BATCH ANALYSE PANEL                                                                                         ###
 ###                                                                                                                  ###
 ########################################################################################################################
-# The panel in the main window's dock: Edit pipeline (the pipeline window) and Load pipeline, with the chosen
-# pipeline file written underneath; Select images and the Harmony archive tick box, with the chosen folder's number of
-# images underneath (no folder name, which could hide the count; the folder is in the label's tooltip); then Run! and
-# Threads. Run! is enabled once a pipeline that can run and a folder with
-# images are both chosen, and not while a run is going on (or an archive is read). Threads is how many images are
-# analysed at once, each on one thread, up to the computer's number of logical CPUs; it starts at half of them, or,
-# with more than 8, at all but 4 (immersa_harmony_tools.py's thread_counts, as Harmony compile's Threads). More
-# threads need more memory: each holds one image and its results while it works, about 1 GB for 4 channels of 10 x 2160
-# x 2160 (measured: 0.87 GB for 2 channels). Nothing limits it: a run warns once if the computer's free memory runs low
-# (immersa_harmony_tools.py's memory_warning), rather than Immersa estimating what images and steps will take.
+# The panel in the main window's dock: Edit pipeline (the pipeline window) and Load pipeline, with the chosen pipeline
+# file written underneath; Select images and the Harmony archive tick box side by side, with the chosen folder's number
+# of images underneath (no folder name, which could hide the count; the folder is in the label's tooltip); View images,
+# or with Harmony archive ticked the archive options in its place; then Run! and Threads. Run! is enabled once a
+# pipeline that can run and a folder with images are both chosen, and not while a run is going on (or an archive is
+# read). Threads is how many images are analysed at once, each on one thread, up to the computer's number of logical
+# CPUs; it starts at half of them, or, with more than 8, at all but 4 (immersa_harmony_tools.py's thread_counts, as
+# Harmony compile's Threads). More threads need more memory: each holds one image and its results while it works, about
+# 1 GB for 4 channels of 10 x 2160 x 2160 (measured: 0.87 GB for 2 channels). Nothing limits it: a run warns once if the
+# computer's free memory runs low (immersa_harmony_tools.py's memory_warning), rather than Immersa estimating what
+# images and steps will take.
 # Harmony archive unticked, the folder's images are its .tif / .tiff files; a folder with none that looks like an
 # archive says to tick Harmony archive. Ticked, Select images chooses a Harmony 5.x archive (the archive folder, its hs
 # folder or a measurement folder), and its images are its fields, read from their planes. It is ticked by hand, not
@@ -860,12 +864,17 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
 # archive is immersa_harmony_tools.py's ArchiveChoice: reading it in the background (the label says 'Reading
 # archive...', and napari keeps responding), keeping the archive chosen before when a folder can't be used, its layout,
 # and the layout and summary windows; this panel only holds the widgets, kept up to date by _show_harmony each time the
-# ArchiveChoice sends changed. The archive options (Edit layout and Load layout, with the layout file underneath) are
-# greyed out unless Harmony archive is ticked. An archive's planes are always flatfield corrected with its profiles;
-# with no layout, Run! first asks (a popup) whether to go on with every well, with Harmony's names. Ticking or unticking
-# reads the chosen folder again in the new way. The tables of a run on an archive are saved in the archive folder (next
-# to hs), as for a folder of images; the archive's settings and warnings are written at the start of the run log, and
-# each image's planes not found (read blank) on its line.
+# ArchiveChoice sends changed. The archive options (Edit layout and Load layout, with the layout file underneath) show
+# only while Harmony archive is ticked, in place of View images (a QStackedWidget, as tall as the options, so Run! never
+# moves and neither mode shows the other's buttons greyed out). View images (enabled once a folder with images is
+# chosen) shows the images window (ImagesWindow): the folder's .tif / .tiff files by name, one entry per file (a time
+# series is one), with a filter; Add, or a double-click, opens those chosen in napari as File > Open does (on_open,
+# immersa.py's viewer.open: their pixel size and channel looks apply), one after another in the main thread (napari
+# pauses for each: about 0.4 s for 373 MB), asking first if their data need more memory than is free. An archive's
+# planes are always flatfield corrected with its profiles; with no layout, Run! first asks (a popup) whether to go on
+# with every well, with Harmony's names. Ticking or unticking reads the chosen folder again in the new way. The tables
+# of a run on an archive are saved in the archive folder (next to hs), as for a folder of images; the archive's settings
+# and warnings are written at the start of the run log, and each image's planes not found (read blank) on its line.
 # The panel takes the image step types from immersa.py and adds the data step types (group 5) to them.
 #
 # FLOW (in call order)
@@ -883,8 +892,16 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
 #                                                                  are the images); _show_folder(folder)
 #   ArchiveChoice changed        -> _show_harmony()             => ticked: the archive's totals_text (or
 #                                                                  reading_text), the layout, the buttons, Run! updated
-#   Harmony archive ticked / unticked -> _harmony_toggled(ticked) => archive options greyed out or not; the chosen
+#   Harmony archive ticked / unticked -> _harmony_toggled(ticked) => View images or the archive options shown (the
+#                                                                  images window hidden when ticked); the chosen
 #                                                                  folder read again (choose, or _show_folder)
+#   View images click            -> _view_images()              => ImagesWindow(on_open).show_folder(image folder)
+#     |- set_folder(folder)                                        the folder's files listed (image_files: group 4);
+#                                                                  also by _show_folder, for a window left open
+#     filter typed               -> _filter_list()              => only the files whose names hold it listed
+#     Add click, double-click    -> _add(paths)
+#       1. _memory_needed(paths), _free_memory()                   (more than free: a question; No: nothing opened)
+#       2. for each path: on_open(path)                            (an error: message; the next one opened)
 #   Edit layout click            -> ArchiveChoice.edit_layout()
 #   Load layout click            -> ArchiveChoice.load_layout()
 #   Run! click                   -> _run()
@@ -905,9 +922,11 @@ def _image_count(images):  # '7 images', or '12 images from 4 files' when time s
     return text if n_files == len(images) else f"{text} from {n_files} file{'s' if n_files != 1 else ''}"
 
 class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for the magicgui panels
-    def __init__(self, step_types, panel_width, on_view=None):  # step_types: image step types; panel_width: dock width
+    def __init__(self, step_types, panel_width, on_view=None,  # step_types: image step types; panel_width: dock width
+                 on_open=None):
         """
         on_view: the Harmony layout window's View image (immersa_harmony_tools.py's LayoutWindow; None: no such row).
+        on_open(path): opens an image file in napari, for View images (None: no View images button).
         """
         self._step_types = tuple(step_types) + DATA_STEP_TYPES
         self._panel_width = panel_width
@@ -915,6 +934,8 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
         self._chosen_folder = None  # the folder last chosen with Select images, whether or not it has images
         self._image_folder = None  # the chosen folder, if it has images (ticked: the archive's, once read and usable)
         self._window = None  # the pipeline window, made on the first Edit pipeline click
+        self._images_window = None  # View images' window, made on its first click
+        self._on_open = on_open
         self._run_window = None  # the progress window of the last run
         self._running = False
 
@@ -955,18 +976,32 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
         for widget in (QLabel("Threads:"), self._threads, QLabel(f"/ {total}")):
             threads_row.addWidget(widget)
         threads_row.addStretch()
+        # View images (unticked) or the archive options (ticked), in one place as tall as the options: Run! never moves
+        self._view_button = QPushButton("View images")
+        self._view_button.setToolTip("list the folder's images, to open some in napari (as File > Open does)")
+        self._view_button.clicked.connect(self._view_images)
+        self._view_button.setEnabled(False)  # until a folder with images is chosen
+        self._view_button.setVisible(on_open is not None)
+        view_page = QWidget()
+        view_layout = QVBoxLayout(view_page)
+        view_layout.setContentsMargins(0, 0, 0, 0)
+        view_layout.addWidget(self._view_button)
+        view_layout.addStretch()
+        self._stack = QStackedWidget()
+        self._stack.addWidget(view_page)
+        self._stack.addWidget(self._harmony_options())
         grid.addWidget(edit, 0, 0)
         grid.addWidget(load, 0, 1)
         grid.addWidget(self._pipeline_label, 1, 0, 1, 2)
-        grid.addWidget(self._select_button, 2, 0, 1, 2)
-        grid.addWidget(self._harmony_box, 3, 0, 1, 2)
-        grid.addWidget(self._harmony_options(), 4, 0, 1, 2)
-        grid.addWidget(self._images_label, 5, 0, 1, 2)
-        grid.addWidget(self._run_button, 6, 0, 1, 2)
-        grid.addLayout(threads_row, 7, 0, 1, 2)
+        grid.addWidget(self._select_button, 2, 0)
+        grid.addWidget(self._harmony_box, 2, 1)
+        grid.addWidget(self._images_label, 3, 0, 1, 2)
+        grid.addWidget(self._stack, 4, 0, 1, 2)
+        grid.addWidget(self._run_button, 5, 0, 1, 2)
+        grid.addLayout(threads_row, 6, 0, 1, 2)
         self._harmony_toggled(False)
 
-    def _harmony_options(self):  # the archive options (greyed out unless Harmony archive is ticked) -> their widget
+    def _harmony_options(self):  # the archive options (shown in View images' place while ticked) -> their widget
         self._options = QWidget()
         grid = QGridLayout(self._options)
         grid.setContentsMargins(0, 0, 0, 0)
@@ -1041,6 +1076,9 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
     def _show_folder(self, folder):  # Harmony archive unticked: the folder's number of .tif images, under the button
         images = list_images(folder) if os.path.isdir(folder) else []
         self._image_folder = folder if images else None
+        self._view_button.setEnabled(bool(images))
+        if self._images_window is not None:  # an images window left open lists the new folder (none: hidden)
+            self._images_window.set_folder(self._image_folder)
         if images:
             self._images_label.setText(_image_count(images))
         elif harmony.looks_like_archive(folder):
@@ -1075,8 +1113,10 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
             self._images_label.setToolTip(folder)
         self._update_run_button()
 
-    def _harmony_toggled(self, ticked):  # Harmony archive (un)ticked: options greyed out or not, folder read again
-        self._options.setEnabled(ticked)
+    def _harmony_toggled(self, ticked):  # Harmony archive (un)ticked: View images or options shown; folder read again
+        self._stack.setCurrentIndex(int(ticked))
+        if ticked and self._images_window is not None:
+            self._images_window.hide()
         self._select_button.setToolTip(
             "choose a Harmony 5.x archive: the archive folder (which holds 'hs'), its hs folder or a measurement "
             "folder" if ticked else
@@ -1087,6 +1127,11 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
             self._archive.choose(self._chosen_folder)  # quick if read before: the archive is kept while unchanged
         else:
             self._show_folder(self._chosen_folder)
+
+    def _view_images(self):  # View images clicked: the images window, listing the chosen folder (made on first click)
+        if self._images_window is None:
+            self._images_window = ImagesWindow(self._on_open, parent=self.native.window())
+        self._images_window.show_folder(self._image_folder)
 
     def _update_run_button(self):  # Run! enabled only with a pipeline and an image folder chosen, and no run going on
         self._run_button.setEnabled(bool(self._pipeline_path and self._image_folder) and not self._running)
@@ -1142,6 +1187,124 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
         self._update_run_button()
 
 
+class ImagesWindow(QWidget):  # View images' window: a folder's images listed by file, those chosen opened in napari
+    def __init__(self, on_open, parent=None):  # on_open(path): opens an image file in napari (BatchPanel's)
+        super().__init__(parent, Qt.WindowType.Window)  # its own window; parented so it takes napari's theme
+        self._on_open = on_open
+        self.resize(380, 480)
+        self._filter = QLineEdit()
+        self._filter.setPlaceholderText("Filter by name")
+        self._filter.setClearButtonEnabled(True)
+        self._filter.textChanged.connect(self._filter_list)
+        self._list = QListWidget()
+        self._list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)  # Ctrl / Shift for several
+        self._list.itemSelectionChanged.connect(self._update_add)
+        self._list.itemDoubleClicked.connect(lambda item: self._add([item.data(Qt.ItemDataRole.UserRole)]))
+        self._status = QLabel()
+        self._add_button = QPushButton("Add")
+        self._add_button.setToolTip("open the images chosen in napari, as File > Open does (double-click: one image)")
+        self._add_button.clicked.connect(self._add_chosen)
+        close = QPushButton("Close")
+        close.clicked.connect(self.hide)
+        buttons = QHBoxLayout()
+        buttons.addWidget(self._status, 1)
+        buttons.addWidget(self._add_button)
+        buttons.addWidget(close)
+        layout = QVBoxLayout(self)
+        layout.addWidget(self._filter)
+        layout.addWidget(self._list, 1)
+        layout.addLayout(buttons)
+        self._update_add()
+
+    def show_folder(self, folder):  # lists a folder's images and shows the window in front
+        self.set_folder(folder)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def set_folder(self, folder):  # lists a folder's .tif / .tiff files (image_files); None: the window hidden
+        if not folder:
+            self.hide()
+            return
+        self.setWindowTitle(f"Images: {os.path.basename(os.path.normpath(folder)) or folder}")
+        self._list.clear()
+        for path in image_files(folder):
+            item = QListWidgetItem(os.path.basename(path))
+            item.setData(Qt.ItemDataRole.UserRole, path)
+            item.setToolTip(path)
+            self._list.addItem(item)
+        self._filter_list()
+
+    def _filter_list(self):  # lists only the files whose names hold the filter's text (any case); the count shown
+        text = self._filter.text().strip().lower()
+        for row in range(self._list.count()):
+            item = self._list.item(row)
+            item.setHidden(text not in item.text().lower())
+        shown = sum(not self._list.item(row).isHidden() for row in range(self._list.count()))
+        total = self._list.count()
+        self._status.setText(f"{shown} image{'s' if shown != 1 else ''}" if shown == total else
+                             f"{shown} of {total} images")
+        self._update_add()
+
+    def _chosen(self):  # the paths of the files chosen and listed, in list order
+        return [item.data(Qt.ItemDataRole.UserRole) for item in
+                sorted(self._list.selectedItems(), key=self._list.row) if not item.isHidden()]
+
+    def _update_add(self):  # Add enabled only with files chosen
+        self._add_button.setEnabled(bool(self._chosen()))
+
+    def _add_chosen(self):  # Add clicked: the files chosen opened
+        self._add(self._chosen())
+
+    def _add(self, paths):  # opens each file in napari, one after another (main thread: napari pauses for each)
+        """
+        Asks first if the images need more memory than is free (_memory_needed). The button reads 'Loading k of n...'
+        (repainted between files: user input waits), with a wait cursor. A file that can't be opened shows an error,
+        and the next one is opened.
+        """
+        if not paths:
+            return
+        needed, free = _memory_needed(paths), _free_memory()
+        if free is not None and needed > free:
+            answer = QMessageBox.question(
+                self, "View images", f"The {len(paths)} image{'s' if len(paths) != 1 else ''} chosen need about "
+                f"{needed / 1e9:.1f} GB of memory, and {free / 1e9:.1f} GB is free. Open them anyway?")
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        QApplication.setOverrideCursor(QCursor(Qt.CursorShape.WaitCursor))
+        try:
+            for k, path in enumerate(paths, 1):
+                self._add_button.setText(f"Loading {k} of {len(paths)}...")
+                self._add_button.setEnabled(False)
+                QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)  # the text shown
+                try:
+                    self._on_open(path)
+                except Exception as error:  # e.g. a damaged file: the next one is still opened
+                    show_error(f"View images: {os.path.basename(path)} couldn't be opened ({error})")
+        finally:
+            QApplication.restoreOverrideCursor()
+            self._add_button.setText("Add")
+            self._update_add()
+
+def _memory_needed(paths):  # bytes the images' data take in memory: from each .tif's shape and type, else its size
+    total = 0
+    for path in paths:
+        try:
+            with tifffile.TiffFile(path) as tif:
+                series = tif.series[0]
+                total += int(np.prod(series.shape)) * series.dtype.itemsize
+        except Exception:  # not a .tif tifffile can read: its file's size (its reader reports any error)
+            total += os.path.getsize(path) if os.path.isfile(path) else 0
+    return total
+
+def _free_memory():  # bytes of memory programs can still take (psutil's available); None if psutil can't say
+    try:
+        import psutil  # (comes with napari)
+        return psutil.virtual_memory().available
+    except Exception:
+        return None
+
+
 ########################################################################################################################
 ###                                                                                                                  ###
 ###   4. BATCH RUN                                                                                                   ###
@@ -1180,7 +1343,8 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
 # FLOW (in call order)
 #   Select images / Run! -> list_images(folder)            => the images of the .tif / .tiff files directly in it, in
 #                                                             natural order: one per file, or per timepoint
-#                             |- _natural_key                 img2 before img10
+#                             |- image_files(folder)          the files (also listed by View images, group 3)
+#                                  |- _natural_key            img2 before img10
 #                             |- timepoints(file)             its number of timepoints
 #                                  |- tif_layout              the .tif's axes and shape (its metadata's, else by dims)
 #   (separate) pixel_size(.tif) => (z, y, x) in µm, None where unknown; called by immersa.py's fit_layer_units
@@ -1217,15 +1381,17 @@ def list_images(folder):  # the images of the .tif / .tiff files directly in a f
     One image per file, or for a time series one per timepoint: '<file path> [t1]', '<file path> [t2]', ... (see
     timepoints). Subfolders are not looked in.
     """
-    names = [name for name in os.listdir(folder)
-             if name.lower().endswith(IMAGE_EXTENSIONS) and not name.startswith(".")  # '._x.tif': macOS's, not images
-             and os.path.isfile(os.path.join(folder, name))]
     images = []
-    for name in sorted(names, key=_natural_key):
-        path = os.path.join(folder, name)
+    for path in image_files(folder):
         n = timepoints(path)
         images += [path] if n == 1 else [f"{path} [t{k}]" for k in range(1, n + 1)]
     return images
+
+def image_files(folder):  # the .tif / .tiff files directly in a folder, in natural order (also for View images)
+    names = [name for name in os.listdir(folder)
+             if name.lower().endswith(IMAGE_EXTENSIONS) and not name.startswith(".")  # '._x.tif': macOS's, not images
+             and os.path.isfile(os.path.join(folder, name))]
+    return [os.path.join(folder, name) for name in sorted(names, key=_natural_key)]
 
 def _natural_key(name):  # sort key that orders numbers by value: 'img2' before 'img10'
     return [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", name.lower())]

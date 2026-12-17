@@ -46,7 +46,7 @@ CHILD = textwrap.dedent(r'''
     immersa.warm_up_numba = lambda: None
 
     def run():  # in place of napari.run: a second of the event loop, then the report (or the dock hidden and closed)
-        def report():
+        def report():  # the dock's state and what was recorded, printed for the test; then the loop quits
             window = immersa.viewer.window._qt_window
             dock = [d for d in window.findChildren(QDockWidget) if d.windowTitle() == "Immersa"][0]
             found["dock"] = {"visible": dock.isVisible(), "floating": dock.isFloating(), "width": dock.width(),

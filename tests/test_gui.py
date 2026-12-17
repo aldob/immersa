@@ -490,6 +490,52 @@ def test_panel_pipeline_and_images(app):  # the panel takes only a pipeline that
 
 
 # ------------------------------------------------------------------------------------------------ batch runs
+def test_view_images(app, tmp_path, monkeypatch):  # View images: the folder's files listed; those chosen opened
+    need(app, "images_chosen")
+    batch, viewer, folder = app.batch, app.viewer, app.folders["imgs"]
+    assert batch._stack.currentIndex() == 0 and batch._view_button.isEnabled()
+    assert batch._on_open == viewer.open  # opened as File > Open does: pixel size and channel looks apply
+    batch._view_button.click(); wait(0.2)
+    window = batch._images_window
+    names = [window._list.item(row).text() for row in range(window._list.count())]
+    assert window.isVisible() and names == [f"img_{k:02d}.tif" for k in range(N_IMAGES)]
+    assert window._status.text() == f"{N_IMAGES} images" and not window._add_button.isEnabled()
+    window._filter.setText("03")
+    assert [name for row, name in enumerate(names) if not window._list.item(row).isHidden()] == ["img_03.tif"]
+    assert window._status.text() == f"1 of {N_IMAGES} images"
+    window._filter.setText("")
+    before = len(viewer.layers)
+    window._list.item(1).setSelected(True)
+    window._list.item(2).setSelected(True)
+    assert window._add_button.isEnabled()
+    shot(window, "08b_images_window")
+    window._add_button.click(); wait(0.3)
+    added = list(viewer.layers)[before:]
+    assert [layer.name for layer in added] == ["img_01", "img_02"] and window._add_button.text() == "Add"
+    for layer in added:
+        assert np.array_equal(layer.data, tifffile.imread(os.path.join(folder, layer.name + ".tif")))
+    window._list.itemDoubleClicked.emit(window._list.item(3)); wait(0.3)  # a double-click: that image
+    assert viewer.layers[-1].name == "img_03" and len(viewer.layers) == before + 3
+    # a file that can't be opened: an error, and the next one still opened
+    broken = tmp_path / "broken.tif"
+    broken.write_bytes(b"not a tif")
+    app.errors.clear()
+    window._add([str(broken), os.path.join(folder, "img_04.tif")]); wait(0.3)
+    assert any("broken.tif couldn't be opened" in message for _, message in app.errors)
+    assert viewer.layers[-1].name == "img_04" and window._add_button.text() == "Add"
+    # more than the free memory: asked first; No opens nothing
+    monkeypatch.setattr(app.pipeline, "_free_memory", lambda: 1)
+    Messages.log.clear()
+    Messages.answer = Messages.StandardButton.No
+    count = len(viewer.layers)
+    window._add([os.path.join(folder, "img_05.tif")]); wait(0.1)
+    Messages.answer = None
+    assert len(viewer.layers) == count and "GB is free" in Messages.log[-1][2]
+    window.hide()
+    for layer in list(viewer.layers)[1:]:  # as the tests before found it: the first image only
+        viewer.layers.remove(layer)
+
+
 def test_image_only_run(app):  # a run of the image steps on 2 threads: its files and tables
     need(app, "images_chosen")
     batch, pipeline, imgs = app.batch, app.pipeline, app.folders["imgs"]
@@ -864,13 +910,17 @@ def test_harmony_archive_options(app, harmony_archive, tmp_path):  # ticking, ch
     archive, _ = harmony_archive
     Dialogs.open_path = app.state["saved"]
     batch._load(); wait(0.1)
-    assert not batch._options.isEnabled()  # greyed out until ticked
+    assert batch._stack.currentIndex() == 0  # View images in the archive options' place until ticked
+    batch._view_button.click(); wait(0.1)
+    assert batch._images_window.isVisible()
+    run_y = batch._run_button.y()
     previous = batch._chosen_folder  # a folder of .tif images: no archive, so Run! is disabled while ticked
     choice = batch._archive
     batch._harmony_box.setChecked(True)
     assert wait(30, lambda: not choice.reading)
     wait(0.1)
-    assert batch._options.isEnabled() and not batch._run_button.isEnabled()
+    assert batch._stack.currentIndex() == 1 and not batch._run_button.isEnabled()
+    assert not batch._images_window.isVisible() and batch._run_button.y() == run_y  # Run! where it was
     assert batch._images_label.text() == "Not a usable Harmony archive"
     assert not batch._edit_layout.isEnabled()  # no archive yet
     Dialogs.folder = os.path.join(archive, "hs")
@@ -907,7 +957,8 @@ def test_harmony_archive_options(app, harmony_archive, tmp_path):  # ticking, ch
     # unticked, the same folder is read for .tif images (hs has none, so a hint), and the archive options greyed out
     batch._harmony_box.setChecked(False); wait(0.1)
     assert batch._images_label.text() == "A Harmony archive? Tick Harmony archive"
-    assert not batch._run_button.isEnabled() and not batch._options.isEnabled()
+    assert not batch._run_button.isEnabled() and batch._stack.currentIndex() == 0
+    assert not batch._view_button.isEnabled()  # hs has no .tif images
     batch._harmony_box.setChecked(True)
     assert wait(30, lambda: not choice.reading)  # read again from the cache: quick
     wait(0.1)
