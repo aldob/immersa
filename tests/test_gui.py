@@ -493,7 +493,7 @@ def test_panel_pipeline_and_images(app):  # the panel takes only a pipeline that
 def test_view_images(app, tmp_path, monkeypatch):  # View images: the folder's files listed; those chosen opened
     need(app, "images_chosen")
     batch, viewer, folder = app.batch, app.viewer, app.folders["imgs"]
-    assert batch._stack.currentIndex() == 0 and batch._view_button.isEnabled()
+    assert batch._view_button.isVisibleTo(batch.native) and batch._view_button.isEnabled()
     assert batch._on_open == viewer.open  # opened as File > Open does: pixel size and channel looks apply
     batch._view_button.click(); wait(0.2)
     window = batch._images_window
@@ -910,17 +910,26 @@ def test_harmony_archive_options(app, harmony_archive, tmp_path):  # ticking, ch
     archive, _ = harmony_archive
     Dialogs.open_path = app.state["saved"]
     batch._load(); wait(0.1)
-    assert batch._stack.currentIndex() == 0  # View images in the archive options' place until ticked
+    # View images in the archive options' place until ticked; only one shown, Run! straight under it (no gap)
+    grid_spacing = batch.native.layout().verticalSpacing()
+
+    def straight_above_run(widget):  # widget shown, Run! the grid's spacing below it, the panel never stretched
+        # (a part that grows vertically would take a tall dock's spare height: a gap above Run!, as in 0.2.7rc1)
+        from qtpy.QtCore import Qt
+        stretches = bool(batch.native.layout().expandingDirections() & Qt.Orientation.Vertical)
+        return widget.isVisibleTo(batch.native) and not stretches and \
+            batch._run_button.y() - widget.geometry().bottom() - 1 == grid_spacing
+
+    assert straight_above_run(batch._view_button) and not batch._options.isVisibleTo(batch.native)
     batch._view_button.click(); wait(0.1)
     assert batch._images_window.isVisible()
-    run_y = batch._run_button.y()
     previous = batch._chosen_folder  # a folder of .tif images: no archive, so Run! is disabled while ticked
     choice = batch._archive
     batch._harmony_box.setChecked(True)
     assert wait(30, lambda: not choice.reading)
     wait(0.1)
-    assert batch._stack.currentIndex() == 1 and not batch._run_button.isEnabled()
-    assert not batch._images_window.isVisible() and batch._run_button.y() == run_y  # Run! where it was
+    assert straight_above_run(batch._options) and not batch._view_button.isVisibleTo(batch.native)
+    assert not batch._run_button.isEnabled() and not batch._images_window.isVisible()
     assert batch._images_label.text() == "Not a usable Harmony archive"
     assert not batch._edit_layout.isEnabled()  # no archive yet
     Dialogs.folder = os.path.join(archive, "hs")
@@ -957,7 +966,7 @@ def test_harmony_archive_options(app, harmony_archive, tmp_path):  # ticking, ch
     # unticked, the same folder is read for .tif images (hs has none, so a hint), and the archive options greyed out
     batch._harmony_box.setChecked(False); wait(0.1)
     assert batch._images_label.text() == "A Harmony archive? Tick Harmony archive"
-    assert not batch._run_button.isEnabled() and batch._stack.currentIndex() == 0
+    assert not batch._run_button.isEnabled() and straight_above_run(batch._view_button)
     assert not batch._view_button.isEnabled()  # hs has no .tif images
     batch._harmony_box.setChecked(True)
     assert wait(30, lambda: not choice.reading)  # read again from the cache: quick
