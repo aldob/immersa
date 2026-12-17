@@ -3023,6 +3023,8 @@ def _remember_look(event):  # a layer's look changed: kept for the channel it sh
 #    1. warm_up_numba()                                compiles the numba functions
 #    2. use_fast_contours()                            faster contour drawing
 #    3. napari.Viewer(show=False)                      makes napari's window, hidden until step 12
+#       keep_depth_test(viewer)                        napari's depth test set again on each OpenGL context its
+#                                                      canvas gets (else foci are hidden under nuclei)
 #    4. use_immersa_icon(viewer)                       Immersa's icon (immersa.ico) in place of napari's logo
 #    5. use_side_sliders(viewer)                       the z and timepoint sliders as columns left of the image
 #    6. tiny labels layer added, removed               loads napari's labels code now rather than on the first click
@@ -3053,6 +3055,23 @@ def _remember_look(event):  # a layer's look changed: kept for the channel it sh
 #   15. napari.run()
 
 ICON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "immersa.ico")  # the app icon, 16 to 256 px
+
+def keep_depth_test(viewer):  # napari's depth test ('lequal') set again each time the canvas gets an OpenGL context
+    """
+    napari sets it once, when it makes the canvas. A context Qt makes after that starts with OpenGL's default, 'less',
+    and Immersa's canvas gets one (the window is built hidden; in 0.2.6 the side sliders moved the canvas into a window
+    of its own): a labels layer drawn over another (foci over nuclei) then isn't drawn wherever the one below covers
+    the image, as its transparent pixels still set the depth. vispy sends its initialize event with each new context.
+    Nothing changes, and a line printed says why, if napari's canvas isn't where napari 0.10 has it.
+    """
+    try:
+        scene_canvas = viewer.window._qt_viewer.canvas._scene_canvas
+        set_depth_func, initialize = scene_canvas.context.set_depth_func, scene_canvas.events.initialize
+    except AttributeError as error:
+        print(f"Immersa: napari's depth test isn't kept ({error})")
+        return
+    initialize.connect(lambda event: set_depth_func('lequal'))
+    set_depth_func('lequal')
 
 def use_immersa_icon(viewer):  # Immersa's icon in place of napari's logo: its windows, the taskbar or the dock
     """
@@ -3168,6 +3187,7 @@ def main(images=(), on_ready=None):  # starts Immersa: napari with the panels do
     use_fast_contours()
 
     viewer = napari.Viewer(title="Immersa", show=False)  # shown once finished (show_window; the group's description)
+    keep_depth_test(viewer)
     use_immersa_icon(viewer)
     side_sliders = use_side_sliders(viewer)  # the z and timepoint sliders left of the image (group 13)
 
