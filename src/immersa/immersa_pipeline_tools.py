@@ -1077,7 +1077,7 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
         images = list_images(folder) if os.path.isdir(folder) else []
         self._image_folder = folder if images else None
         self._view_button.setEnabled(bool(images))
-        if self._images_window is not None:  # an images window left open lists the new folder (none: hidden)
+        if self._images_window is not None:  # the images window (if made) lists the new folder; none: hidden
             self._images_window.set_folder(self._image_folder)
         if images:
             self._images_label.setText(_image_count(images))
