@@ -85,6 +85,10 @@ analysis and its tables stay in voxels and pixels.
 The z slider (and a time series' time slider) is upright on the left of the image, slice 0 at the bottom; the
 channel slider stays under the image.
 
+An image opens on its first channel, its middle z slice and its first timepoint, each channel's contrast set from its
+own middle slice. Each channel keeps its own contrast, colour map and gamma: change them with the channel shown, and
+they come back when you return to it (right-click the contrast slider to type exact limits).
+
 Immersa's icon floats in the middle of the screen until the window is ready; the first run is slower while the
 analysis code compiles.
 
