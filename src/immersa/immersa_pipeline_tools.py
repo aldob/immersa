@@ -77,7 +77,7 @@ from qtpy.QtCore import QEventLoop, Qt, QTimer
 from qtpy.QtGui import QCursor, QFontDatabase
 from qtpy.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
                             QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QProgressBar,
-                            QPushButton, QScrollArea, QSpinBox, QSplitter, QStackedWidget, QVBoxLayout, QWidget)
+                            QPushButton, QScrollArea, QSpinBox, QSplitter, QVBoxLayout, QWidget)
 from superqt import QElidingLabel  # a label that shortens its text with '...' to fit (superqt comes with napari)
 
 if __package__:  # installed: part of the immersa package
@@ -865,16 +865,17 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
 # archive...', and napari keeps responding), keeping the archive chosen before when a folder can't be used, its layout,
 # and the layout and summary windows; this panel only holds the widgets, kept up to date by _show_harmony each time the
 # ArchiveChoice sends changed. The archive options (Edit layout and Load layout, with the layout file underneath) show
-# only while Harmony archive is ticked, in place of View images (a QStackedWidget, as tall as the options, so Run! never
-# moves and neither mode shows the other's buttons greyed out). View images (enabled once a folder with images is
-# chosen) shows the images window (ImagesWindow): the folder's .tif / .tiff files by name, one entry per file (a time
-# series is one), with a filter; Add, or a double-click, opens those chosen in napari as File > Open does (on_open,
-# immersa.py's viewer.open: their pixel size and channel looks apply), one after another in the main thread (napari
-# pauses for each: about 0.4 s for 373 MB), asking first if their data need more memory than is free. An archive's
-# planes are always flatfield corrected with its profiles; with no layout, Run! first asks (a popup) whether to go on
-# with every well, with Harmony's names. Ticking or unticking reads the chosen folder again in the new way. The tables
-# of a run on an archive are saved in the archive folder (next to hs), as for a folder of images; the archive's settings
-# and warnings are written at the start of the run log, and each image's planes not found (read blank) on its line.
+# only while Harmony archive is ticked, in View images' place (only one of them is shown, so neither mode shows the
+# other's buttons greyed out or leaves a gap: the panel is a row shorter while unticked). View images (enabled once a
+# folder with images is chosen) shows the images window (ImagesWindow): the folder's .tif / .tiff files by name, one
+# entry per file (a time series is one), with a filter; Add, or a double-click, opens those chosen in napari as File >
+# Open does (on_open, immersa.py's viewer.open: their pixel size and channel looks apply), one after another in the main
+# thread (napari pauses for each: about 0.4 s for 373 MB), asking first if their data need more memory than is free. An
+# archive's planes are always flatfield corrected with its profiles; with no layout, Run! first asks (a popup) whether
+# to go on with every well, with Harmony's names. Ticking or unticking reads the chosen folder again in the new way. The
+# tables of a run on an archive are saved in the archive folder (next to hs), as for a folder of images; the archive's
+# settings and warnings are written at the start of the run log, and each image's planes not found (read blank) on its
+# line.
 # The panel takes the image step types from immersa.py and adds the data step types (group 5) to them.
 #
 # FLOW (in call order)
@@ -976,27 +977,19 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
         for widget in (QLabel("Threads:"), self._threads, QLabel(f"/ {total}")):
             threads_row.addWidget(widget)
         threads_row.addStretch()
-        # View images (unticked) or the archive options (ticked), in one place as tall as the options: Run! never moves
+        # View images (unticked) or the archive options (ticked), in the same row: only one is shown (_harmony_toggled)
         self._view_button = QPushButton("View images")
         self._view_button.setToolTip("list the folder's images, to open some in napari (as File > Open does)")
         self._view_button.clicked.connect(self._view_images)
         self._view_button.setEnabled(False)  # until a folder with images is chosen
-        self._view_button.setVisible(on_open is not None)
-        view_page = QWidget()
-        view_layout = QVBoxLayout(view_page)
-        view_layout.setContentsMargins(0, 0, 0, 0)
-        view_layout.addWidget(self._view_button)
-        view_layout.addStretch()
-        self._stack = QStackedWidget()
-        self._stack.addWidget(view_page)
-        self._stack.addWidget(self._harmony_options())
         grid.addWidget(edit, 0, 0)
         grid.addWidget(load, 0, 1)
         grid.addWidget(self._pipeline_label, 1, 0, 1, 2)
         grid.addWidget(self._select_button, 2, 0)
         grid.addWidget(self._harmony_box, 2, 1)
         grid.addWidget(self._images_label, 3, 0, 1, 2)
-        grid.addWidget(self._stack, 4, 0, 1, 2)
+        grid.addWidget(self._view_button, 4, 0, 1, 2)
+        grid.addWidget(self._harmony_options(), 4, 0, 1, 2)  # (a hidden widget takes no room in the grid)
         grid.addWidget(self._run_button, 5, 0, 1, 2)
         grid.addLayout(threads_row, 6, 0, 1, 2)
         self._harmony_toggled(False)
@@ -1114,7 +1107,8 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
         self._update_run_button()
 
     def _harmony_toggled(self, ticked):  # Harmony archive (un)ticked: View images or options shown; folder read again
-        self._stack.setCurrentIndex(int(ticked))
+        self._view_button.setVisible(not ticked and self._on_open is not None)  # (no on_open: never shown)
+        self._options.setVisible(ticked)
         if ticked and self._images_window is not None:
             self._images_window.hide()
         self._select_button.setToolTip(
