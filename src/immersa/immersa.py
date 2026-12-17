@@ -2956,10 +2956,6 @@ def _first_look(layer, axes, position, channel):  # a channel's first look, from
         high = low + 1
     return ChannelLook((low, high), (min(low, whole[0]), max(high, whole[1])), layer.colormap, float(layer.gamma))
 
-def _show_looks(event=None):  # the sliders moved: each layer with looks given the look of the channel it shows
-    for layer in viewer.layers:
-        _show_look(layer)
-
 def _show_look(layer):  # the look of the channel the viewer shows put on a layer, unless it has it already
     """
     Only what differs from the layer's look is set, the slider's range before the limits (napari fits limits into the
@@ -2990,6 +2986,10 @@ def _show_look(layer):  # the look of the channel the viewer shows put on a laye
             layer.gamma = look.gamma
     finally:
         _putting_look = False
+
+def _show_looks(event=None):  # the sliders moved: each layer with looks given the look of the channel it shows
+    for layer in viewer.layers:
+        _show_look(layer)
 
 def _remember_look(event):  # a layer's look changed: kept for the channel it shows
     """
