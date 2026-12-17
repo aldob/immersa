@@ -1,5 +1,6 @@
 # Tests of Pad objects' merging (immersa.py, group 8): touching objects merged by how much they touch, in 3D, after
-# padding, with the smallest label of each group; and the ring (Include object off) and 2D labels with merging.
+# padding, with the smallest label of each group; the ring (Include object off), and merging with 0 pixels (the
+# objects kept, Include object off or not); 2D labels with merging.
 import numpy as np
 import pytest
 
@@ -69,3 +70,12 @@ def test_2d_labels():  # 2D labels: one z slice, merged in y and x, given back 2
     labels[2:6, 1:5], labels[2:6, 5:9] = 1, 2
     out = pad_objects(labels, 0, True, merge=True, contact=1)
     assert out.shape == labels.shape and set(np.unique(out)) == {0, 1}
+
+
+def test_merge_without_padding_keeps_objects():  # merging with 0 pixels and Include object off: the merged objects
+    labels = np.zeros((1, 4, 8), np.uint16)
+    labels[0, 1:3, 1:3], labels[0, 1:3, 3:5], labels[0, 1:3, 6:8] = 1, 2, 3  # 1 and 2 touch, 3 apart
+    out = pad_objects(labels, 0, False, merge=True, contact=1)  # no ring to keep: as if Include object were on
+    assert (out == pad_objects(labels, 0, True, merge=True, contact=1)).all()
+    assert set(np.unique(out[labels > 0])) == {1, 3} and (out[labels == 0] == 0).all()
+    assert not pad_objects(labels, 0, False).any()  # without merging, unchanged: the (empty) ring
