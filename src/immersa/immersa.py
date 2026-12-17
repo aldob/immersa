@@ -2720,7 +2720,8 @@ STEP_TYPES = (  # the image steps a pipeline can have, in the order the pipeline
 # FLOW (in call order; called by main)
 #   use_side_sliders(viewer)
 #     SideSliders(viewer)                              (napari not laid out as expected: None, the reason printed)
-#     1. the canvas and an empty column side by side, where the canvas was (napari's QtViewer layout)
+#     1. the canvas and an empty column side by side, where the canvas was (napari's QtViewer layout), in a holder
+#        made inside the viewer
 #     2. QtDims' minimum height: _bottom_height in place of napari's (the rows left under the image only)
 #     3. dims ndim changed, layer added or removed -> _place()
 #     4. _place()                                      => each row in the column (upright) or under the image
@@ -2759,7 +2760,9 @@ class SideSliders:  # napari's slider rows, other than channels', as vertical co
         column_layout = QHBoxLayout(self.column)
         column_layout.setContentsMargins(2, 0, 2, 0)
         column_layout.setSpacing(3)
-        holder = QWidget()
+        # made inside napari's viewer: a canvas moved into a window of its own (a widget with no parent) loses its
+        # OpenGL context
+        holder = QWidget(canvas.parentWidget())
         row = QHBoxLayout(holder)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(0)
@@ -2854,11 +2857,15 @@ def _napari_dims_slider():  # napari's slider row module (its SLIDER_MINIMUM_WID
 # main() starts Immersa. It runs from the immersa command (installed with pip: see README.md; __main__.py reads the
 # command line, so --help and --version answer without loading napari), from python immersa.py, or from napari
 # immersa.py. Image files given after the command (immersa image1.tif image2.tif) are opened once the panels are docked.
+# napari's window is built hidden and shown once it is finished (show_window). napari maximises a window it shows, if it
+# was maximised when it last closed; on Windows the widgets only hear of the maximised size once Qt's events run, so
+# anything that raised the window's minimum size before then (the warm-up layer's controls did) resized the window to
+# its old size, still flagged maximised: small, in the screen's top-left corner.
 #
 # FLOW (in order)
 #    1. warm_up_numba()                                compiles the numba functions
 #    2. use_fast_contours()                            faster contour drawing
-#    3. napari.Viewer()                                opens napari
+#    3. napari.Viewer(show=False)                      makes napari's window, hidden until step 12
 #    4. use_immersa_icon(viewer)                       Immersa's icon (immersa.ico) in place of napari's logo
 #    5. use_side_sliders(viewer)                       the z and timepoint sliders as columns left of the image
 #    6. tiny labels layer added, removed               loads napari's labels code now rather than on the first click
@@ -2872,25 +2879,30 @@ def _napari_dims_slider():  # napari's slider row module (its SLIDER_MINIMUM_WID
 #                                                      compile, in a scroll area, each under a header button that
 #                                                      shows or hides it (_show_panel; hidden at start), with
 #                                                      dividers between them
-#   10. events connected                               layer about to be added -> fit_layer_units (fit_units_on_insert);
-#                                                      tick boxes -> the settings they enable (pipeline.
-#                                                      link_enabled); Image dropdowns -> image_changed; layers added /
-#                                                      removed / renamed -> update_dropdowns
+#   10. events connected                               layer about to be added -> fit_layer_units
+#                                                      (fit_units_on_insert); tick boxes -> the settings they enable
+#                                                      (pipeline.link_enabled); Image dropdowns -> image_changed;
+#                                                      layers added / removed / renamed -> update_dropdowns
 #   11. scroll area docked on the right                PANEL_WIDTH wide to start
-#   12. the images given opened                        each one's 'inserted' event fills the dropdowns
-#   13. on_ready queued                                called once the event loop starts, i.e. the window is drawn
-#                                                      (the immersa command's: closes the splash, splash.py)
-#   14. napari.run()
+#   12. show_window(viewer, dock)                      the finished window shown, with napari's saved size, position
+#                                                      and maximised state; the dock kept on the right; Qt's events run
+#          |- _windows_class_icon(window)                 Windows: Immersa's icon as its window class's icon too
+#   13. the images given opened                        each one's 'inserted' event fills the dropdowns
+#   14. log_window and on_ready queued                 called once the event loop starts, i.e. the window is drawn:
+#                                                      the window's state printed (for the log); on_ready (the immersa
+#                                                      command's: closes the splash, splash.py)
+#   15. napari.run()
 
 ICON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "immersa.ico")  # the app icon, 16 to 256 px
 
 def use_immersa_icon(viewer):  # Immersa's icon in place of napari's logo: its windows, the taskbar or the dock
     """
-    napari sets its logo as the Qt application's icon when it makes its window, so this runs after napari.Viewer().
-    The application's icon is used by every window without its own (the pipeline, layout and summary windows, the
-    message boxes) and, on macOS, by the dock. The main window is given it too, so it keeps Immersa's icon if napari
-    sets its logo again (as it does when napari's logo setting is changed); on Windows the taskbar shows that
-    window's icon. Nothing changes if the icon file is missing or Qt can't read it.
+    napari sets its logo as the Qt application's icon when it makes its window, so this runs after napari.Viewer(),
+    before the window is first shown (so it never appears with napari's logo). The application's icon is used by
+    every window without its own (the pipeline, layout and summary windows, the message boxes) and, on macOS, by the
+    dock. The main window is given it too, so it keeps Immersa's icon if napari sets its logo again (as it does when
+    napari's logo setting is changed); on Windows the taskbar shows that window's icon (see also _windows_class_icon).
+    Nothing changes if the icon file is missing or Qt can't read it.
     """
     from qtpy.QtGui import QIcon
     from qtpy.QtWidgets import QApplication
@@ -2912,6 +2924,76 @@ def view_harmony_image(name, data, notes, pixel_size):  # a Harmony field from a
                                                 f"found in the archive, shown blank (e.g. {notes[0]})")
     viewer.add_image(data, name=name, metadata={'pixel_size': pixel_size})
 
+def show_window(viewer, dock):  # shows the finished window as napari would, with the Immersa dock as main made it
+    """
+    What napari.Viewer(show=True) does: shows the window, applies the size, position and maximised state napari saved
+    when it last closed (if its Save window geometry setting is on), and gives the layer controls their least height.
+    napari's Save window state setting (off by default) also puts the docks back where they were, so the Immersa dock
+    is then docked on the right, shown and PANEL_WIDTH wide again, as every start makes it. Last, Qt's events are run
+    (user input left queued): on Windows the maximised size reaches the widgets only through them, and an image opened
+    before then would raise the window's minimum size and shrink it, as the warm-up layer did.
+    """
+    from qtpy.QtCore import QEventLoop, Qt
+    from qtpy.QtWidgets import QApplication
+    window, qt_viewer = viewer.window._qt_window, viewer.window._qt_viewer
+    _windows_class_icon(window)  # before the window is shown, so the taskbar never finds the generic icon
+    viewer.window.show()
+    window.resizeDocks([qt_viewer.dockLayerControls, qt_viewer.dockLayerList],  # (napari's own call after showing)
+                       [qt_viewer.dockLayerControls.minimumHeight(), 10000], Qt.Orientation.Vertical)
+    if dock.isFloating():
+        dock.setFloating(False)
+    if window.dockWidgetArea(dock) != Qt.DockWidgetArea.RightDockWidgetArea:
+        window.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, dock)
+    dock.show()
+    window.resizeDocks([dock], [PANEL_WIDTH], Qt.Orientation.Horizontal)
+    QApplication.processEvents(QEventLoop.ProcessEventsFlag.ExcludeUserInputEvents)
+
+def _windows_class_icon(window):  # Windows: Immersa's icon as the main window's class icon too; elsewhere nothing
+    """
+    The taskbar asks a window for its icon (Qt answers with Immersa's) and, with no answer in time (the program busy),
+    takes its window class's icon. Qt makes that from the program file's icon named IDI_ICON1, which pythonw.exe hasn't,
+    else Windows' generic window icon. Every Qt window of the same class (Immersa's other windows) gets it too. Makes
+    the native window (winId) to reach its class. Nothing changes if the icon file is missing or Windows refuses.
+    """
+    if sys.platform != "win32" or not os.path.isfile(ICON_PATH):
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        user32.LoadImageW.restype = wintypes.HANDLE
+        user32.LoadImageW.argtypes = (wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT, ctypes.c_int, ctypes.c_int,
+                                      wintypes.UINT)
+        set_class = getattr(user32, "SetClassLongPtrW", None) or user32.SetClassLongW  # (64-bit / 32-bit Windows)
+        set_class.restype = ctypes.c_size_t
+        set_class.argtypes = (wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t)
+        hwnd = wintypes.HWND(int(window.winId()))
+        # (GCLP_HICON, SM_CXICON, SM_CYICON) and (GCLP_HICONSM, SM_CXSMICON, SM_CYSMICON). The icons are never freed:
+        # the class uses them until Immersa closes
+        for index, width, height in ((-14, 11, 12), (-34, 49, 50)):
+            icon = user32.LoadImageW(None, ICON_PATH, 1, user32.GetSystemMetrics(width),  # 1: IMAGE_ICON
+                                     user32.GetSystemMetrics(height), 0x10)  # 0x10: LR_LOADFROMFILE
+            if icon:
+                set_class(hwnd, index, icon)
+    except Exception as error:  # a backup only: never stops Immersa starting
+        print(f"Immersa: the window class icon wasn't set ({error})")
+
+def log_window(viewer):  # prints one line on the main window's state, for the log (immersa-app: __main__.log_path)
+    """
+    Called once the event loop has started. Whether the window is maximised, its geometry and frame, its screen's
+    available geometry and scale, and what napari saved when it last closed (the size it maximises from): a window
+    flagged maximised but smaller than its screen shows that a start-up resize has come back.
+    """
+    from napari.settings import get_settings
+    window = viewer.window._qt_window
+    box = lambda rect: f"{rect.x()},{rect.y()} {rect.width()}x{rect.height()}"
+    screen, saved = window.screen(), get_settings().application
+    available, scale = (box(screen.availableGeometry()), screen.devicePixelRatio()) if screen else ("?", "?")
+    print(f"Immersa window: maximised {window.isMaximized()}, geometry {box(window.geometry())}, frame "
+          f"{box(window.frameGeometry())}; screen available {available}, scale {scale}; napari's saved size "
+          f"{tuple(saved.window_size or ())}, position {tuple(saved.window_position or ())}, maximised "
+          f"{saved.window_maximized}")
+
 def main(images=(), on_ready=None):  # starts Immersa: napari with the panels docked, the image files given opened
     """
     viewer, batch_panel and harmony_panel are module globals: the panels' functions use viewer (e.g. viewer.layers);
@@ -2926,7 +3008,7 @@ def main(images=(), on_ready=None):  # starts Immersa: napari with the panels do
     warm_up_numba()
     use_fast_contours()
 
-    viewer = napari.Viewer(title="Immersa")
+    viewer = napari.Viewer(title="Immersa", show=False)  # shown once finished (show_window; the group's description)
     use_immersa_icon(viewer)
     side_sliders = use_side_sliders(viewer)  # the z and timepoint sliders left of the image (group 13)
 
@@ -2991,11 +3073,14 @@ def main(images=(), on_ready=None):  # starts Immersa: napari with the panels do
     # the dock starts as wide as its contents, which is narrow with the panels hidden. resizeDocks sets a starting
     # width without fixing it (a minimum width would stop the user narrowing the dock)
     dock.parentWidget().resizeDocks([dock], [PANEL_WIDTH], Qt.Orientation.Horizontal)
+    show_window(viewer, dock)
 
     for path in images:  # after the panels are docked: each image's 'inserted' event fills the dropdowns
         viewer.open(path)
 
-    if on_ready:  # a timer of 0 runs once the event loop has started: after the window is drawn
+    # a timer of 0 runs once the event loop has started: after the window is drawn
+    QTimer.singleShot(0, partial(log_window, viewer))
+    if on_ready:
         QTimer.singleShot(0, on_ready)
     napari.run()
 

@@ -1266,6 +1266,18 @@ def test_side_sliders(app, tmp_path):  # z and timepoint sliders upright left of
     assert [row.parentWidget() is column for row in dims.slider_widgets[:2]] == [False, True]
     # a napari not laid out as expected: nothing changed, None (napari's sliders stay under the image)
     assert app.module.use_side_sliders(SimpleNamespace(window=SimpleNamespace())) is None
+    # a window already shown: its canvas keeps its OpenGL context as it moves beside the column (it never sits in a
+    # window of its own; if it did, Qt would destroy the context and make a new one once the canvas is shown again)
+    import napari
+    other = napari.Viewer(show=True); wait(0.3)
+    gl_canvas = other.window._qt_viewer.canvas.native
+    context = gl_canvas.context()
+    assert gl_canvas.isValid() and context is not None
+    kept = app.module.use_side_sliders(other)
+    assert kept is not None and gl_canvas.isValid()
+    wait(0.1)
+    assert gl_canvas.context() is context
+    other.close(); wait(0.2)
 
 
 def test_pixel_size(app, tmp_path):  # µm: an image's pixel size as its scale; results, shapes and the scale bar too
