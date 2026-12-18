@@ -35,7 +35,7 @@
 #    6. CHOOSING AN ARCHIVE      a panel's archive (read in the background), its layout and windows
 #    7. HARMONY SOURCE           an archive's fields as Batch analyse's images
 #    8. WRITING FIELDS           a field as an OME-TIFF file
-#    9. HARMONY COMPILE PANEL    the panel in the main window's dock, and the progress window
+#    9. HARMONY COMPILE PANEL    the panel in the main window's dock, and the progress window (its base: both's)
 #
 # Conventions:
 #   - a "plate" is one measurement of the archive (its hs/<GUID> folder); a "well" is named 'r<row>c<col>', e.g.
@@ -48,9 +48,9 @@
 #   - lengths are in µm and times in seconds
 #   - functions starting with _ are internal; immersa.py uses CompilePanel and plural; immersa_pipeline_tools.py uses
 #     ArchiveChoice (for the Batch analyse panel's archive widgets), HarmonySource, ArchiveError, LayoutError,
-#     looks_like_archive, thread_counts (the Threads both panels start at), memory_warning (both progress windows'),
-#     and what both files' windows share: FLAG_COLOUR, highlight_colour, header_style, header_button, clock_text and
-#     plural
+#     looks_like_archive, thread_counts (the Threads both panels start at), memory_warning and ProgressWindow (both
+#     progress windows'), and what both files' windows share: FLAG_COLOUR, highlight_colour, header_style,
+#     header_button, clock_text and plural
 #   - widgets are only touched in the main (Qt) thread; the reading thread only reads an archive's metadata, the
 #     worker threads (Batch analyse's and the compile's) only read planes and write files, and the compile's log thread
 #     only writes its log
@@ -2028,10 +2028,11 @@ def _ome_metadata(field):  # Field -> tifffile's OME metadata for its (timepoint
 #                                             warnings, a line per file, and a summary
 # Its timer collects the finished files from a queue every 250 ms, so the workers never touch a widget. The log's lines
 # are written by a thread of their own, in order, so the window never waits for the hs folder (often on a network
-# drive); a compile ends once they are all written. A file that
-# fails is logged, its traceback printed to the console (once for each different error), and the compile goes on. Stop,
-# or closing the window, starts no more files; those being written are finished. When a compile ends with every file
-# written, on_compiled(hs folder) is called: immersa.py makes that folder Batch analyse's image folder.
+# drive); a compile ends once they are all written. A file that fails is logged, its traceback printed to the console
+# (once for each different error), and the compile goes on. Stop, or closing the window, starts no more files; those
+# being written are finished. All of the window but the fields and their log file is ProgressWindow's, which Batch
+# analyse's progress window (BatchRun) shares. When a compile ends with every file written, on_compiled(hs folder) is
+# called: immersa.py makes that folder Batch analyse's image folder.
 #
 # FLOW (in call order)
 #   Select archive click   -> _select_archive()            => ArchiveChoice.choose(folder): read in the background
@@ -2048,16 +2049,16 @@ def _ome_metadata(field):  # Field -> tifffile's OME metadata for its (timepoint
 #            write_field(field, hs folder / field's name, maps, finder) => planes not found
 #          every 250 ms: _tick()                              => finished files logged (the log file: by its thread);
 #                                                                 counts, times and bar updated
-#            |- memory_warning()                              free memory low: logged and shown, once
+#            |- _check_memory: memory_warning()               free memory low: logged and shown, once
 #          once every file has ended: _end()                  => summary, Close button, _compile_finished
 #   compile ended          -> _compile_finished(complete)      => Compile! enabled; only if complete:
 #                                                                 on_compiled(hs folder)
-#   Stop click, or window closed while running -> CompileRun._stop() => no more files started
+#   Stop click, or window closed while running -> _stop() (ProgressWindow's) => no more files started
 # FLOW (separate helpers; "=>" is what each returns)
 #   thread_counts()          => (the computer's logical CPUs, the Threads to start at)
 #                               called by CompilePanel and immersa_pipeline_tools.py's BatchPanel
 #   memory_warning(items)    => a warning if the computer's free memory is below LOW_MEMORY of its total, else None
-#                               called by CompileRun._tick and immersa_pipeline_tools.py's BatchRun._tick
+#                               called by ProgressWindow._check_memory (both progress windows)
 
 LOW_MEMORY = 0.1  # a run or compile warns once the computer's free memory is below this share of its total
 
@@ -2202,41 +2203,49 @@ class CompilePanel:  # the Harmony compile panel; .native is its Qt widget, as f
         if complete:
             self._on_compiled(self._run_window.folder)
 
-class CompileRun(QWidget):  # the progress window, which also writes the fields' files on worker threads
-    def __init__(self, fields, folder, threads, title, lines, on_finished,  # lines: logged first
-                 parent=None):  # on_finished(complete): called once every file has ended
+class ProgressWindow(QWidget):  # a progress window that runs items on worker threads: CompileRun's and BatchRun's
+    """
+    The items complete (done or failed) out of the total, the time taken and an estimate of the time left, a bar with
+    the percentage, and a line per item in its log, which the writer thread also writes to the subclass's log file
+    (_write_log); then Stop, which becomes Close once the run has ended. The workers only queue each item as it ends
+    (_queue); _tick, every 250 ms in the main thread, takes them (_ended), so no worker touches a widget. Stop starts
+    no more items (and sets _stopping, which workers can watch); closing the window while running stops the run, and
+    closes the window once the run has ended. A subclass sets NAME (the start of its title and messages), ITEMS (what
+    it runs: 'files', 'images') and STOPPING (logged at Stop), and gives start, _tick and _write_log.
+    """
+    NAME = ITEMS = STOPPING = ""
+
+    def __init__(self, title, n_items, threads, on_finished, stop_tip, writer_name,  # stop_tip: Stop's tooltip
+                 parent=None):  # on_finished(...): called once the run has ended; writer_name: the writer thread's
         super().__init__(parent, Qt.WindowType.Window)  # its own window; parented so it takes napari's theme
-        self.setWindowTitle(f"Harmony compile: {title}")
-        self.folder = folder
-        self._fields, self._lines, self._on_finished = fields, lines, on_finished
-        self._threads = max(1, min(threads, len(fields)))  # no more threads than files
-        self._log_path = os.path.join(folder, f"harmony_compile_log_{datetime.now():%Y-%m-%d_%H-%M-%S}.txt")
-        self._maps = FlatfieldMaps()
-        self._finder = PlaneFinder()  # finds planes not where their URLs say (lists a plate's images folder if needed)
-        self._writer = ThreadPoolExecutor(1, thread_name_prefix="harmony-log")  # one thread: the log's lines in order
-        self._finished = queue.Queue()  # (field, future) of each file whose worker has ended, or was cancelled
-        self._started = {}  # field name -> time.perf_counter() when its worker started it, while it is written
+        self.setWindowTitle(f"{self.NAME}: {title}")
+        self._n_items, self._on_finished = n_items, on_finished
+        self._threads = max(1, min(threads, n_items))  # no more threads than items
+        self._writer = ThreadPoolExecutor(1, thread_name_prefix=writer_name)  # one thread: files written in order
+        self._finished = queue.Queue()  # (item, future) of each item whose worker has ended, or was cancelled
+        self._started = {}  # item -> time.perf_counter() when its worker started it, while it is worked on
         self._lock = threading.Lock()  # held while _started is changed or read
-        self._durations = []  # seconds taken by each file written so far
-        self._n_ended = self._n_failed = self._n_blank = 0  # ended: written, failed or never started
+        self._stopping = threading.Event()  # set by Stop
+        self._durations = []  # seconds taken by each item done so far
+        self._n_ended = self._n_failed = 0  # ended: done, failed, stopped or never started
         self._errors_printed = set()  # messages of the errors whose traceback is printed (once each)
-        self._memory_warned = False  # memory_warning logged (once a compile)
-        self._running = self._stopped = self._close_when_done = False
+        self._memory_warned = False  # memory_warning logged (once a run)
+        self._running = self._saving = self._close_when_done = False  # saving: items ended, files still being saved
         self._executor, self._t0, self._t_end = None, 0.0, None
 
         self._count_label, self._time_label = QLabel(), QLabel()
         self._time_label.setAlignment(Qt.AlignmentFlag.AlignRight)
         self._bar = QProgressBar()
-        self._bar.setRange(0, len(fields))
+        self._bar.setRange(0, n_items)
         self._bar.setFormat("%p%")  # the percentage, on the bar
         self._bar.setAlignment(Qt.AlignmentFlag.AlignCenter)
         # napari's theme fills the bar grey on grey, which barely shows: the theme's current-layer colour instead
         self._bar.setStyleSheet(f"QProgressBar::chunk {{background-color: {highlight_colour()};}}")
-        self._log = QPlainTextEdit()  # the settings, a line per file as it ends, then a summary
+        self._log = QPlainTextEdit()  # the settings, a line per item as it ends, then a summary
         self._log.setReadOnly(True)
         self._log.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
         self._button = QPushButton("Stop")
-        self._button.setToolTip("Stop after the files being saved")
+        self._button.setToolTip(stop_tip)
         self._button.clicked.connect(self._button_clicked)
         layout = QGridLayout(self)
         layout.addWidget(self._count_label, 0, 0)
@@ -2251,20 +2260,138 @@ class CompileRun(QWidget):  # the progress window, which also writes the fields'
         self._timer = QTimer(self)
         self._timer.setInterval(250)
         self._timer.timeout.connect(self._tick)
+
+    def _begin(self, worker_name):  # the run starts: its time, and the pool of worker threads (named worker_name)
+        self._t0 = time.perf_counter()
+        self._running = True
+        self._executor = ThreadPoolExecutor(self._threads, thread_name_prefix=worker_name)
+
+    def _queue(self, item, function, *args):  # function(*args) queued on the workers; item handed to _tick once ended
+        future = self._executor.submit(function, *args)
+        # called in the worker thread (or here, if cancelled): only queues it, for _tick in the main thread
+        future.add_done_callback(partial(lambda item, future: self._finished.put((item, future)), item))
+
+    def _ended(self):  # yields (item, future) of each item ended since the last tick; those never started only counted
+        while True:
+            try:
+                item, future = self._finished.get_nowait()
+            except queue.Empty:
+                return
+            self._n_ended += 1
+            if not future.cancelled():  # cancelled: never started, as Stop was pressed
+                yield item, future
+
+    def _log_line(self, text):  # a line in the window's log, and (by the writer thread) in the log file
+        self._log.appendPlainText(text)
+        self._writer.submit(self._write_log, text)
+
+    def _failure(self, name, error, what):  # an item failed: counted and logged, its traceback printed (what failed)
+        self._n_failed += 1
+        message = ("out of memory: try fewer threads" if isinstance(error, MemoryError)
+                   else str(error) or type(error).__name__)
+        self._log_line(f"{name}   FAILED: {message}")
+        self._print_error(f"{self.NAME}: {what} failed", message, error)
+
+    def _print_error(self, title, message, error):  # prints an error's traceback, once for each different message
+        if message not in self._errors_printed:  # for debugging; an error every item has is printed once
+            self._errors_printed.add(message)
+            print(f"{title} (later errors with the same message aren't printed):")
+            traceback.print_exception(type(error), error, error.__traceback__)
+
+    def _check_memory(self):  # while running: a warning, logged and shown once, if the computer's free memory is low
+        if self._running and not self._memory_warned:
+            warning = memory_warning(self.ITEMS)
+            if warning:
+                self._memory_warned = True
+                self._log_line(f"WARNING: {warning}")
+                show_warning(f"{self.NAME}: {warning}")
+
+    def _show_progress(self):  # the items complete, the time taken and left, and the bar, as they are now
+        complete = len(self._durations) + self._n_failed
+        failed = f" ({self._n_failed} failed)" if self._n_failed else ""
+        self._count_label.setText(f"{self.ITEMS.capitalize()} complete: {complete} / {self._n_items}{failed}")
+        self._bar.setValue(complete)
+        if self._running:
+            left = self._time_left()
+            left = "estimating..." if left is None else f"~{clock_text(left)}"
+        elif self._saving:
+            left = "saving tables..."
+        else:  # ended: 0:00 if every item ended by itself, - if stopped
+            left = "-" if self._stopping.is_set() else clock_text(0)
+        taken = (self._t_end or time.perf_counter()) - self._t0
+        self._time_label.setText(f"Time taken: {clock_text(taken)}    Time left: {left}")
+
+    def _time_left(self):  # estimated seconds until every item is done; None until one has been
+        """
+        Each item left is taken to need the mean time of those done so far (each timed while the others ran alongside
+        it, as the rest will be), less the time already spent on those being worked on now. That work is shared by the
+        threads, or by fewer if fewer items are left.
+        """
+        if not self._durations:
+            return None
+        per_item = sum(self._durations) / len(self._durations)
+        now = time.perf_counter()
+        with self._lock:
+            spent = [now - start for start in self._started.values()]
+        # queued, not yet started (none once Stop is pressed: they will be cancelled)
+        waiting = 0 if self._stopping.is_set() else self._n_items - self._n_ended - len(spent)
+        work = waiting * per_item + sum(max(per_item - s, 0.0) for s in spent)
+        return work / max(1, min(self._threads, waiting + len(spent)))
+
+    def _run_ended(self, *args):  # the run has ended: Close in Stop's place, on_finished(*args); closed if it was asked
+        self._button.setText("Close")
+        self._button.setEnabled(True)
+        self._button.setToolTip("")
+        self._on_finished(*args)
+        if self._close_when_done:
+            self.close()
+
+    def _button_clicked(self):  # Stop while running, Close once ended
+        if self._running:
+            self._stop()
+        else:
+            self.close()
+
+    def _stop(self):  # no more items started; those being worked on are finished (or stop, as they watch _stopping)
+        if not self._running or self._stopping.is_set():
+            return
+        self._stopping.set()
+        self._executor.shutdown(wait=False, cancel_futures=True)  # the queued items are cancelled
+        self._button.setText("Stopping...")
+        self._button.setEnabled(False)
+        self._log_line(self.STOPPING)
+
+    def closeEvent(self, event):  # closed while running (or saving): stops the run, and closes once it has ended
+        if self._running or self._saving:
+            self._close_when_done = True
+            self._stop()
+            event.ignore()
+        else:
+            event.accept()
+
+class CompileRun(ProgressWindow):  # the progress window, which also writes the fields' files on worker threads
+    NAME, ITEMS, STOPPING = "Harmony compile", "files", "Stopping: the files being written are finished"
+
+    def __init__(self, fields, folder, threads, title, lines, on_finished,  # lines: logged first
+                 parent=None):  # on_finished(complete): called once every file has ended
+        super().__init__(title, len(fields), threads, on_finished, "Stop after the files being saved", "harmony-log",
+                         parent)
+        self.folder = folder
+        self._fields, self._lines = fields, lines
+        self._log_path = os.path.join(folder, f"harmony_compile_log_{datetime.now():%Y-%m-%d_%H-%M-%S}.txt")
+        self._maps = FlatfieldMaps()
+        self._finder = PlaneFinder()  # finds planes not where their URLs say (lists a plate's images folder if needed)
+        self._n_blank = 0  # files written with planes not found (blank)
         # quitting napari mid-compile: no more files started (Python waits for those being written before it exits)
         QApplication.instance().aboutToQuit.connect(self._stop)
 
     def start(self):  # logs the settings and queues every field on a pool of worker threads
-        self._t0 = time.perf_counter()
-        self._running = True
+        self._begin("harmony")
         for line in self._lines:
             self._log_line(line)
         self._log_line(f"{plural(len(self._fields), 'file')}, {self._threads} at a time, to {self.folder}")
-        self._executor = ThreadPoolExecutor(self._threads, thread_name_prefix="harmony")
         for field in self._fields:
-            future = self._executor.submit(self._write, field)
-            # called in the worker thread (or here, if cancelled): only queues it, for _tick in the main thread
-            future.add_done_callback(partial(lambda field, future: self._finished.put((field, future)), field))
+            self._queue(field, self._write, field)
         self._tick()
         self._timer.start()
 
@@ -2279,11 +2406,7 @@ class CompileRun(QWidget):  # the progress window, which also writes the fields'
             with self._lock:
                 del self._started[field.name]
 
-    def _log_line(self, text):  # a line in the window's log, and (by the log's thread) in the compile log file
-        self._log.appendPlainText(text)
-        self._writer.submit(self._write_log, text)
-
-    def _write_log(self, text):  # adds a line to the compile log file (log thread; a line that can't be is skipped)
+    def _write_log(self, text):  # adds a line to the compile log file (writer thread; a line that can't be is skipped)
         try:
             with open(self._log_path, "a", encoding="utf-8") as file:
                 file.write(text + "\n")
@@ -2291,14 +2414,7 @@ class CompileRun(QWidget):  # the progress window, which also writes the fields'
             pass
 
     def _tick(self):  # every 250 ms: logs ended files, updates the counts, times and bar
-        while True:
-            try:
-                field, future = self._finished.get_nowait()
-            except queue.Empty:
-                break
-            self._n_ended += 1
-            if future.cancelled():  # never started: Stop was pressed
-                continue
+        for field, future in self._ended():
             error = future.exception()
             if error is None:
                 seconds, missing = future.result()
@@ -2309,49 +2425,11 @@ class CompileRun(QWidget):  # the progress window, which also writes the fields'
                     blank = f"   {plural(len(missing), 'plane')} not found, written blank, e.g. {missing[0]}"
                 self._log_line(f"{field.name}   {seconds:.1f} s{blank}")
             else:
-                self._n_failed += 1
-                message = ("out of memory: try fewer threads" if isinstance(error, MemoryError)
-                           else str(error) or type(error).__name__)
-                self._log_line(f"{field.name}   FAILED: {message}")
-                if message not in self._errors_printed:  # for debugging; an error every file has is printed once
-                    self._errors_printed.add(message)
-                    print(f"Harmony compile: {field.name} failed (later errors with the same message aren't printed):")
-                    traceback.print_exception(type(error), error, error.__traceback__)
-        if self._running and not self._memory_warned:
-            warning = memory_warning()
-            if warning:
-                self._memory_warned = True
-                self._log_line(f"WARNING: {warning}")
-                show_warning(f"Harmony compile: {warning}")
+                self._failure(field.name, error, field.name)
+        self._check_memory()
         self._show_progress()
         if self._running and self._n_ended == len(self._fields):
             self._end()
-
-    def _show_progress(self):  # the files complete, the time taken and left, and the bar, as they are now
-        complete = len(self._durations) + self._n_failed
-        failed = f" ({self._n_failed} failed)" if self._n_failed else ""
-        self._count_label.setText(f"Files complete: {complete} / {len(self._fields)}{failed}")
-        self._bar.setValue(complete)
-        if self._running:
-            left = self._time_left()
-            left = "estimating..." if left is None else f"~{clock_text(left)}"
-        else:  # ended: 0:00 if every file ended by itself, - if stopped
-            left = "-" if self._stopped else clock_text(0)
-        taken = (self._t_end or time.perf_counter()) - self._t0
-        self._time_label.setText(f"Time taken: {clock_text(taken)}    Time left: {left}")
-
-    def _time_left(self):  # estimated seconds until every file is written; None until one has been
-        # as Batch analyse's: each file left takes the mean time so far, less the time already spent on those being
-        # written, shared by the threads (or by fewer, if fewer files are left)
-        if not self._durations:
-            return None
-        per_file = sum(self._durations) / len(self._durations)
-        now = time.perf_counter()
-        with self._lock:
-            spent = [now - start for start in self._started.values()]
-        waiting = 0 if self._stopped else len(self._fields) - self._n_ended - len(spent)
-        work = waiting * per_file + sum(max(per_file - s, 0.0) for s in spent)
-        return work / max(1, min(self._threads, waiting + len(spent)))
 
     def _end(self):  # every file has ended: summary, Close button, on_finished
         self._running = False
@@ -2359,41 +2437,13 @@ class CompileRun(QWidget):  # the progress window, which also writes the fields'
         self._executor.shutdown(wait=False)  # every worker is idle by now
         self._t_end = time.perf_counter()
         self._show_progress()  # times shown as final
-        written = len(self._durations)
+        stopped, written = self._stopping.is_set(), len(self._durations)
         details = [f"{self._n_blank} with blank planes"] if self._n_blank else []
         details += [f"{self._n_failed} failed"] if self._n_failed else []
-        self._log_line(f"{'Stopped' if self._stopped else 'Finished'}: {written} of {len(self._fields)} files written"
+        self._log_line(f"{'Stopped' if stopped else 'Finished'}: {written} of {len(self._fields)} files written"
                        + "".join(f", {detail}" for detail in details) + f", in {clock_text(self._t_end - self._t0)}.")
-        complete = not self._stopped and written == len(self._fields)
+        complete = not stopped and written == len(self._fields)
         if complete:
             self._log_line(f"Batch analyse's image folder is now {self.folder}")
         self._writer.shutdown(wait=True)  # the log file complete before the compile is reported ended
-        self._button.setText("Close")
-        self._button.setEnabled(True)
-        self._button.setToolTip("")
-        self._on_finished(complete)
-        if self._close_when_done:
-            self.close()
-
-    def _button_clicked(self):  # Stop while running, Close once ended
-        if self._running:
-            self._stop()
-        else:
-            self.close()
-
-    def _stop(self):  # no more files started; those being written are finished
-        if not self._running or self._stopped:
-            return
-        self._stopped = True
-        self._executor.shutdown(wait=False, cancel_futures=True)  # the queued files are cancelled
-        self._button.setText("Stopping...")
-        self._button.setEnabled(False)
-        self._log_line("Stopping: the files being written are finished")
-
-    def closeEvent(self, event):  # closed while running: stops the compile, and closes once the files have ended
-        if self._running:
-            self._close_when_done = True
-            self._stop()
-            event.ignore()
-        else:
-            event.accept()
+        self._run_ended(complete)
