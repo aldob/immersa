@@ -270,7 +270,7 @@ def test_steps_inherit_settings_and_link(app):  # new steps take the main window
     # Find foci's Objects None: the whole image, so its result has no parent; no flag
     s1.settings["Objects"].value = "None"; wait(0.1)
     assert s1.refs["Objects"] is app.pipeline._NO_RESULT_REF and s1.step().settings["Objects"] == "None"
-    assert app.pipeline.FLAG_COLOUR not in s1.header.styleSheet()
+    assert app.pipeline.harmony.FLAG_COLOUR not in s1.header.styleSheet()
     assert app.pipeline.result_layers([s.step() for s in steps])["Foci"].parent is None
     s1.settings["Objects"].value = "Nuclei"; wait(0.1)
     assert s1.refs["Objects"] is s0
@@ -301,7 +301,7 @@ def test_add_above_remove_and_rename(app):  # adding above a step, removing one 
     assert [s.name for s in pw._steps] == ["Nuclei [1]", "Foci", "Padded"]
     assert s1.refs["Objects"] is None and s2.refs["Objects"] is None
     assert s1.settings["Objects"].native.currentIndex() == -1 and s1.settings["Objects"].value is None
-    assert app.pipeline.FLAG_COLOUR in s1.header.styleSheet()
+    assert app.pipeline.harmony.FLAG_COLOUR in s1.header.styleSheet()
     shot(pw, "04_pipeline_flagged")
     Dialogs.save_path = os.path.join(app.work, "test_pipeline.json")
     Messages.log.clear()
@@ -310,7 +310,7 @@ def test_add_above_remove_and_rename(app):  # adding above a step, removing one 
     s1.settings["Objects"].value = "Nuclei [1]"
     s2.settings["Objects"].value = "Nuclei [1]"; wait(0.1)
     assert s1.refs["Objects"] is new and s2.refs["Objects"] is new
-    assert app.pipeline.FLAG_COLOUR not in s1.header.styleSheet()
+    assert app.pipeline.harmony.FLAG_COLOUR not in s1.header.styleSheet()
     # renaming: a name in use is made unique, and the steps using it follow
     name = new.settings["name_user"]
     name.native.setText("Foci"); name.native.editingFinished.emit(); wait(0.1)
@@ -372,7 +372,7 @@ def test_save_and_load_pipeline(app):  # saving; loading a good file, one with p
 
 def test_data_steps_in_window(app):  # data steps: their inputs, flags, saving and loading
     need(app, "saved")
-    pw, flag = app.state["pw"], app.pipeline.FLAG_COLOUR
+    pw, flag = app.state["pw"], app.pipeline.harmony.FLAG_COLOUR
     st = pw._steps
     from qtpy.QtWidgets import QLabel
     labels = [label.text() for label in pw.findChildren(QLabel)]

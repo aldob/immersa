@@ -48,7 +48,8 @@
 #   - lengths are in µm and times in seconds
 #   - functions starting with _ are internal; immersa.py only uses CompilePanel; immersa_pipeline_tools.py uses
 #     ArchiveChoice (for the Batch analyse panel's archive widgets), HarmonySource, ArchiveError, LayoutError,
-#     looks_like_archive, thread_counts (the Threads both panels start at) and memory_warning (both progress windows')
+#     looks_like_archive, thread_counts (the Threads both panels start at), memory_warning (both progress windows'),
+#     and the look both files' windows share: FLAG_COLOUR, highlight_colour, header_style, header_button, clock_text
 #   - widgets are only touched in the main (Qt) thread; the reading thread only reads an archive's metadata, the
 #     worker threads (Batch analyse's and the compile's) only read planes and write files, and the compile's log thread
 #     only writes its log
@@ -1054,7 +1055,7 @@ def flatfield_correction(image, maps):  # 2D plane -> flatfield corrected plane 
 #
 # FLOW (in call order)
 #   panel's Edit layout click   -> LayoutWindow(plates, layout, split_timepoints, on_layout, folder, on_view)
-#                                    |- _header                         a header per plate         (first click only)
+#                                    |- header_button                   a header per plate         (first click only)
 #                                    |- PlateGrid                       the selected plates' wells
 #   plate header click          -> _select_plate(plate)              => the selected plates (Ctrl / Shift: several);
 #                                                                        selection_changed -> _refresh
@@ -1093,7 +1094,7 @@ def flatfield_correction(image, maps):  # 2D plane -> flatfield corrected plane 
 #     2. set_layout(layout, path)                                     => the window shows it
 #     3. on_layout(path, copy of the layout)
 
-FLAG_COLOUR = "#e5534b"  # red for excluded wells, as for a pipeline step that can't run: readable on dark and light
+FLAG_COLOUR = "#e5534b"  # red for excluded wells and pipeline steps that can't run: readable on dark and light
 WELL_COLOUR = "#8f8f8f"  # an imaged well, neither selected nor excluded
 EMPTY_COLOUR = "#6a6a6a"  # the outline of a well that wasn't imaged
 _folders = {}  # 'archive' / 'layout' -> the folder last used for it, where the next file dialog opens
@@ -1104,7 +1105,7 @@ def _start_folder(kind, fallback=None):  # a dialog's folder: last used for this
 def _plural(n, word):  # 1, 'well' -> '1 well'; 3, 'well' -> '3 wells'
     return f"{n} {word}{'' if n == 1 else 's'}"
 
-def _highlight_colour():  # napari theme's 'current' colour (that of the current layer): selected headers and wells
+def highlight_colour():  # napari theme's 'current' colour (that of the current layer): selected headers and wells
     try:
         from napari.settings import get_settings
         from napari.utils.theme import get_theme
@@ -1116,15 +1117,15 @@ def _highlight_colour():  # napari theme's 'current' colour (that of the current
     except Exception:  # a napari without these: its dark theme's colour
         return "#4560c4"
 
-def _header_style(highlight, flagged=False):  # a header's style: bold, highlighted while checked; red text if flagged
+def header_style(highlight, flagged=False):  # a header's style: bold, highlighted while checked; red text if flagged
     colour = f" color: {FLAG_COLOUR};" if flagged else ""
     return (f"QPushButton {{text-align: left; font-weight: bold; padding: 5px;{colour}}} "
             f"QPushButton:checked {{background-color: {highlight};}}")
 
-def _header(text, highlight):  # a header button as the pipeline window's: bold, checked (highlighted) while selected
+def header_button(text, highlight):  # a header button (layout and pipeline windows): checked while selected
     button = QPushButton(text)
     button.setCheckable(True)
-    button.setStyleSheet(_header_style(highlight))
+    button.setStyleSheet(header_style(highlight))
     return button
 
 def _bold(text):  # a bold label: a column's title
@@ -1338,7 +1339,7 @@ class LayoutWindow(QWidget):  # the layout window: plates (left), the selected p
         self.plates = plates  # the archive's plates, as read when the window was made
         self._layout, self._split = layout.copy(), split_timepoints
         self._on_layout, self._folder = on_layout, folder
-        self._highlight = _highlight_colour()
+        self._highlight = highlight_colour()
         self._plates = [plates[0]]  # the selected plates, in the archive's order: the grid shows them
         self._anchor = plates[0]  # the plate last clicked: a Shift-click selects from it
 
@@ -1348,7 +1349,7 @@ class LayoutWindow(QWidget):  # the layout window: plates (left), the selected p
         plate_layout = QVBoxLayout(plate_list)
         plate_layout.setContentsMargins(0, 0, 0, 0)
         for plate in plates:
-            header = _header(plate.name, self._highlight)
+            header = header_button(plate.name, self._highlight)
             header.clicked.connect(partial(self._select_plate, plate))
             plate_layout.addWidget(header)
             self._plate_headers.append((header, plate))
@@ -1505,7 +1506,7 @@ class LayoutWindow(QWidget):  # the layout window: plates (left), the selected p
         names = [self._layout.plate_names.get(plate.guid, plate.name) for plate in self.plates]
         for (header, plate), name in zip(self._plate_headers, names):
             all_out = all((plate.guid, well) in self._layout.excluded for well in plate.wells)
-            header.setStyleSheet(_header_style(self._highlight, flagged=all_out))  # every well excluded: in red
+            header.setStyleSheet(header_style(self._highlight, flagged=all_out))  # every well excluded: in red
             repeated = names.count(name) > 1 and plate.measured
             # '2026-12-01T10:00:00.5+01:00' -> '2026-12-01 10:00' (the full time is in the tooltip)
             header.setText(f"{name} ({plate.measured[:16].replace('T', ' ')})" if repeated else name)
@@ -2083,7 +2084,7 @@ def thread_counts():  # (the computer's logical CPUs, the Threads to start at): 
     total = (os.process_cpu_count() if hasattr(os, "process_cpu_count") else os.cpu_count()) or 1
     return total, (total - 4 if total > 8 else max(1, total // 2))
 
-def _clock(seconds):  # 83 -> '1:23', 3723 -> '1:02:03'
+def clock_text(seconds):  # 83 -> '1:23', 3723 -> '1:02:03' (both progress windows)
     minutes, seconds = divmod(int(round(seconds)), 60)
     hours, minutes = divmod(minutes, 60)
     return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
@@ -2228,7 +2229,7 @@ class CompileRun(QWidget):  # the progress window, which also writes the fields'
         self._bar.setFormat("%p%")  # the percentage, on the bar
         self._bar.setAlignment(Qt.AlignmentFlag.AlignCenter)
         # napari's theme fills the bar grey on grey, which barely shows: the theme's current-layer colour instead
-        self._bar.setStyleSheet(f"QProgressBar::chunk {{background-color: {_highlight_colour()};}}")
+        self._bar.setStyleSheet(f"QProgressBar::chunk {{background-color: {highlight_colour()};}}")
         self._log = QPlainTextEdit()  # the settings, a line per file as it ends, then a summary
         self._log.setReadOnly(True)
         self._log.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
@@ -2331,11 +2332,11 @@ class CompileRun(QWidget):  # the progress window, which also writes the fields'
         self._bar.setValue(complete)
         if self._running:
             left = self._time_left()
-            left = "estimating..." if left is None else f"~{_clock(left)}"
+            left = "estimating..." if left is None else f"~{clock_text(left)}"
         else:  # ended: 0:00 if every file ended by itself, - if stopped
-            left = "-" if self._stopped else _clock(0)
+            left = "-" if self._stopped else clock_text(0)
         taken = (self._t_end or time.perf_counter()) - self._t0
-        self._time_label.setText(f"Time taken: {_clock(taken)}    Time left: {left}")
+        self._time_label.setText(f"Time taken: {clock_text(taken)}    Time left: {left}")
 
     def _time_left(self):  # estimated seconds until every file is written; None until one has been
         # as Batch analyse's: each file left takes the mean time so far, less the time already spent on those being
@@ -2360,7 +2361,7 @@ class CompileRun(QWidget):  # the progress window, which also writes the fields'
         details = [f"{self._n_blank} with blank planes"] if self._n_blank else []
         details += [f"{self._n_failed} failed"] if self._n_failed else []
         self._log_line(f"{'Stopped' if self._stopped else 'Finished'}: {written} of {len(self._fields)} files written"
-                       + "".join(f", {detail}" for detail in details) + f", in {_clock(self._t_end - self._t0)}.")
+                       + "".join(f", {detail}" for detail in details) + f", in {clock_text(self._t_end - self._t0)}.")
         complete = not self._stopped and written == len(self._fields)
         if complete:
             self._log_line(f"Batch analyse's image folder is now {self.folder}")
