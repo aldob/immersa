@@ -64,9 +64,7 @@ import time
 import queue
 import inspect
 import threading
-import traceback
 from xml.etree import ElementTree  # a .tif's OME metadata (pixel_size)
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
@@ -78,10 +76,10 @@ from numba import njit  # compiles the measuring loops (no parallel functions: e
 from magicgui import magicgui
 from napari.utils.notifications import show_error, show_warning
 from qtpy.QtCore import QEventLoop, Qt, QTimer
-from qtpy.QtGui import QCursor, QFontDatabase
+from qtpy.QtGui import QCursor
 from qtpy.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
-                            QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QProgressBar,
-                            QPushButton, QScrollArea, QSpinBox, QSplitter, QVBoxLayout, QWidget)
+                            QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QScrollArea,
+                            QSpinBox, QSplitter, QVBoxLayout, QWidget)
 from superqt import QElidingLabel  # a label that shortens its text with '...' to fit (superqt comes with napari)
 
 if __package__:  # installed: part of the immersa package
@@ -1337,7 +1335,8 @@ def _free_memory():  # bytes of memory programs can still take (psutil's availab
 # traceback printed to the console (once for each different error), and the run goes on without it. Stop, or closing
 # the window, starts no more images; those being analysed stop after their current step (a thread can't be stopped in
 # the middle of one), and a closed window closes once they have. When every image has ended, the tables are finished
-# (complete, or still _incomplete if the run was stopped) before Run! is enabled again.
+# (complete, or still _incomplete if the run was stopped) before Run! is enabled again. The window's counts, times, bar,
+# log, Stop and Close are immersa_harmony_tools.py's ProgressWindow, which Harmony compile's progress window shares.
 # Files are read as napari's viewer.open reads them: with the reader set for the file type in napari's settings, else
 # with napari's own reader (where viewer.open would ask which to use), else with the only one that can read it.
 # Each image is arranged as (channel, z, y, x) by its axes: the .tif's own, from its OME or ImageJ metadata, where the
@@ -1377,7 +1376,7 @@ def _free_memory():  # bytes of memory programs can still take (psutil's availab
 #          |- for each table: its measure(measurements)    => the table's columns for this image
 #     3. every 250 ms: _tick()                             => finished images logged; counts, times and bar updated
 #          |- _save(_Output.add, image, measurements)         kept and written to the _incomplete files (writer)
-#          |- harmony.memory_warning("images")                free memory low: logged and shown, once
+#          |- _check_memory: harmony.memory_warning("images") free memory low: logged and shown, once
 #          |- _time_left                                      from the mean time per image so far and the images
 #                                                             still being analysed
 #     4. once every image has ended: _end_images()         => _save(_Output.finish, complete) (writer thread)
@@ -1604,91 +1603,52 @@ def _analyse_image(path, steps, tables, layers, reader, state):  # pipeline run 
         with state.lock:
             del state.started[path]
 
-class BatchRun(QWidget):  # the progress window, which also runs the pipeline on the images and saves the tables
+class BatchRun(harmony.ProgressWindow):  # the progress window: runs the pipeline on the images, saves the tables
+    NAME, ITEMS = "Batch analyse", "images"
+    STOPPING = "Stopping: the images being analysed stop after their current step"
+
     def __init__(self, steps, images, threads, title, folder, suffix, on_finished,  # suffix: ends each file's name
                  read=None, notes=(), parent=None):  # on_finished(): called once the tables are saved
         """
         read: read(path) -> image array, used for every image instead of napari's readers (a Harmony archive's
         HarmonySource.read); None: the files are read as napari would. notes: lines logged after the run's first.
+        The writer thread writes the tables as well as the run log, so the files are written in order.
         """
-        super().__init__(parent, Qt.WindowType.Window)  # its own window; parented so it takes napari's theme
-        self.setWindowTitle(f"Batch analyse: {title}")
-        self._steps, self._images, self._on_finished = steps, images, on_finished
+        super().__init__(title, len(images), threads, on_finished, "Stop after the images being analysed",
+                         "batch-writer", parent)
+        self._steps, self._images = steps, images
         self._read, self._notes = read, notes
-        self._threads = max(1, min(threads, len(images)))  # no more threads than images
         self._layers = result_layers(steps)
         self._tables = plan_tables(steps)
         self._output = _Output(folder, suffix, self._tables, images)
-        self._writer = ThreadPoolExecutor(1, thread_name_prefix="batch-writer")  # one thread: files written in order
         self._saved = queue.Queue()  # the writer's futures that have ended, for _tick
         self._finish = None  # the writer's future of _Output.finish, once every image has ended
-        self._state = _RunState(threading.Event(), {}, threading.Lock())
-        self._finished = queue.Queue()  # (image path, future) of each image whose worker has ended, or was cancelled
-        self._durations = []  # seconds taken by each image analysed so far
-        self._n_ended = self._n_failed = 0  # ended: analysed, failed, stopped or never started
+        self._state = _RunState(self._stopping, self._started, self._lock)  # what the workers share with the window
         self._n_noted = 0  # analysed images whose reader noted something (e.g. planes not found, read blank)
-        self._errors_printed = set()  # messages of the errors whose traceback is printed (once each)
-        self._memory_warned = False  # memory_warning logged (once a run)
-        self._running = self._saving = self._close_when_done = False  # saving: images ended, tables being finished
-        self._executor, self._t0, self._t_end = None, 0.0, None
-
-        self._count_label, self._time_label = QLabel(), QLabel()
-        self._time_label.setAlignment(Qt.AlignmentFlag.AlignRight)
-        self._bar = QProgressBar()
-        self._bar.setRange(0, len(images))
-        self._bar.setFormat("%p%")  # the percentage, on the bar
-        self._bar.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        # napari's theme fills the bar grey on grey, which barely shows: the theme's current-layer colour instead
-        self._bar.setStyleSheet(f"QProgressBar::chunk {{background-color: {harmony.highlight_colour()};}}")
-        self._log = QPlainTextEdit()  # a line per image as it ends, then a summary
-        self._log.setReadOnly(True)
-        self._log.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
-        self._button = QPushButton("Stop")
-        self._button.setToolTip("Stop after the images being analysed")
-        self._button.clicked.connect(self._button_clicked)
-        layout = QGridLayout(self)
-        layout.addWidget(self._count_label, 0, 0)
-        layout.addWidget(self._time_label, 0, 1)
-        layout.addWidget(self._bar, 1, 0, 1, 2)
-        layout.addWidget(self._log, 2, 0, 1, 2)
-        button_row = QHBoxLayout()
-        button_row.addStretch()
-        button_row.addWidget(self._button)
-        layout.addLayout(button_row, 3, 0, 1, 2)
-        self.resize(620, 340)
-        self._timer = QTimer(self)
-        self._timer.setInterval(250)
-        self._timer.timeout.connect(self._tick)
         # quitting napari mid-run: the workers stop after their current step (Python waits for them before it exits);
         # the tables are left _incomplete
-        QApplication.instance().aboutToQuit.connect(self._state.stop.set)
+        QApplication.instance().aboutToQuit.connect(self._stopping.set)
 
     def start(self):  # starts the tables and queues every image on a pool of worker threads
-        self._t0 = time.perf_counter()
-        self._running = True
+        self._begin("batch")
         self._log_line(f"{len(self._images)} images, {self._threads} at a time. Tables: {self._output.folder}, names "
                        f"ending in {self._output.suffix}")
         for note in self._notes:
             self._log_line(note)
         self._save(self._output.start)
         readers = {}  # file extension -> reader, found here in the main thread (napari's plugins are set up in it)
-        self._executor = ThreadPoolExecutor(self._threads, thread_name_prefix="batch")
         for path in self._images:
             file = image_file(path)[0]
             extension = os.path.splitext(file)[1].lower()
             if self._read is None and extension not in readers:
                 readers[extension] = reader_for(file)
             reader = self._read if self._read is not None else readers[extension]
-            future = self._executor.submit(_analyse_image, path, self._steps, self._tables, self._layers, reader,
-                                           self._state)
-            # called in the worker thread (or here, if cancelled): only queues it, for _tick in the main thread
-            future.add_done_callback(partial(lambda path, future: self._finished.put((path, future)), path))
+            self._queue(path, _analyse_image, path, self._steps, self._tables, self._layers, reader, self._state)
         self._tick()
         self._timer.start()
 
-    def _log_line(self, text):  # a line in the window's log and in the run log file
-        self._log.appendPlainText(text)
-        self._writer.submit(self._output.log, text)
+    def _write_log(self, text):  # adds a line to the run log (writer thread)
+        self._output.log(text)
 
     def _save(self, method, *args):  # runs an _Output method in the writer thread; _tick logs its messages
         future = self._writer.submit(method, *args)
@@ -1696,15 +1656,8 @@ class BatchRun(QWidget):  # the progress window, which also runs the pipeline on
         return future
 
     def _tick(self):  # every 250 ms: logs ended images and written files, updates the counts, times and bar
-        while True:
-            try:
-                path, future = self._finished.get_nowait()
-            except queue.Empty:
-                break
-            self._n_ended += 1
+        for path, future in self._ended():
             name = os.path.basename(path)
-            if future.cancelled():  # never started: Stop was pressed
-                continue
             error = future.exception()
             if error is None:
                 counts, seconds, chunks, notes = future.result()
@@ -1717,11 +1670,7 @@ class BatchRun(QWidget):  # the progress window, which also runs the pipeline on
             elif isinstance(error, _Stopped):
                 self._log_line(f"{name}   stopped")
             else:
-                self._n_failed += 1
-                message = ("out of memory: try fewer threads" if isinstance(error, MemoryError)
-                           else str(error) or type(error).__name__)
-                self._log_line(f"{name}   FAILED: {message}")
-                self._print_error(f"Batch analyse: {path} failed", message, error)
+                self._failure(name, error, path)
         finish_messages = None  # the messages of _Output.finish, once it has ended
         while True:
             try:
@@ -1738,56 +1687,12 @@ class BatchRun(QWidget):  # the progress window, which also runs the pipeline on
             else:
                 for message in messages:
                     self._log_line(message)
-        if self._running and not self._memory_warned:
-            warning = harmony.memory_warning("images")
-            if warning:
-                self._memory_warned = True
-                self._log_line(f"WARNING: {warning}")
-                show_warning(f"Batch analyse: {warning}")
+        self._check_memory()
         self._show_progress()
         if self._running and self._n_ended == len(self._images):
             self._end_images()
         if finish_messages is not None:
             self._end(finish_messages)
-
-    def _print_error(self, title, message, error):  # prints an error's traceback, once for each different message
-        if message not in self._errors_printed:  # for debugging; an error every image has is printed once
-            self._errors_printed.add(message)
-            print(f"{title} (later errors with the same message aren't printed):")
-            traceback.print_exception(type(error), error, error.__traceback__)
-
-    def _show_progress(self):  # the images complete, the time taken and left, and the bar, as they are now
-        complete = len(self._durations) + self._n_failed
-        failed = f" ({self._n_failed} failed)" if self._n_failed else ""
-        self._count_label.setText(f"Images complete: {complete} / {len(self._images)}{failed}")
-        self._bar.setValue(complete)
-        if self._running:
-            left = self._time_left()
-            left = "estimating..." if left is None else f"~{harmony.clock_text(left)}"
-        elif self._saving:
-            left = "saving tables..."
-        else:  # ended: 0:00 if every image ended by itself, - if stopped
-            left = "-" if self._state.stop.is_set() else harmony.clock_text(0)
-        taken = (self._t_end or time.perf_counter()) - self._t0
-        self._time_label.setText(f"Time taken: {harmony.clock_text(taken)}    Time left: {left}")
-
-    def _time_left(self):  # estimated seconds until every image is analysed; None until one has been
-        """
-        Each image left is taken to need the mean time of those analysed so far (each timed while the others ran
-        alongside it, as the rest will be), less the time already spent on those being analysed now. That work is shared
-        by the threads, or by fewer if fewer images are left.
-        """
-        if not self._durations:
-            return None
-        per_image = sum(self._durations) / len(self._durations)
-        now = time.perf_counter()
-        with self._state.lock:
-            spent = [now - start for start in self._state.started.values()]
-        waiting = len(self._images) - self._n_ended - len(spent)  # queued, not yet started
-        if self._state.stop.is_set():
-            waiting = 0  # they will be cancelled
-        work = waiting * per_image + sum(max(per_image - s, 0.0) for s in spent)
-        return work / max(1, min(self._threads, waiting + len(spent)))
 
     def _end_images(self):  # every image has ended (or was stopped): the tables are finished in the writer thread
         self._running = False
@@ -1797,14 +1702,14 @@ class BatchRun(QWidget):  # the progress window, which also runs the pipeline on
         self._button.setEnabled(False)
         self._button.setToolTip("Saving the tables")
         self._log_line("Saving the tables...")
-        self._finish = self._save(self._output.finish, not self._state.stop.is_set())
+        self._finish = self._save(self._output.finish, not self._stopping.is_set())
 
     def _end(self, messages):  # the tables are written: summary, Close button, Run! enabled again
         self._saving = False
         self._timer.stop()
         self._t_end = time.perf_counter()
         self._show_progress()  # times shown as final
-        stopped = self._state.stop.is_set()
+        stopped = self._stopping.is_set()
         failed = f", {self._n_failed} failed" if self._n_failed else ""
         noted = f", {self._n_noted} with planes not found (read blank: see above)" if self._n_noted else ""
         self._log_line(f"{'Stopped' if stopped else 'Finished'}: {len(self._durations)} of {len(self._images)} images "
@@ -1812,35 +1717,7 @@ class BatchRun(QWidget):  # the progress window, which also runs the pipeline on
         for message in messages:
             self._log_line(message)
         self._writer.shutdown(wait=False)  # after the log lines above are written
-        self._button.setText("Close")
-        self._button.setEnabled(True)
-        self._button.setToolTip("")
-        self._on_finished()
-        if self._close_when_done:
-            self.close()
-
-    def _button_clicked(self):  # Stop while running, Close once ended
-        if self._running:
-            self._stop()
-        else:
-            self.close()
-
-    def _stop(self):  # no more images started; those being analysed stop after their current step
-        if not self._running or self._state.stop.is_set():
-            return
-        self._state.stop.set()
-        self._executor.shutdown(wait=False, cancel_futures=True)  # the queued images are cancelled
-        self._button.setText("Stopping...")
-        self._button.setEnabled(False)
-        self._log_line("Stopping: the images being analysed stop after their current step")
-
-    def closeEvent(self, event):  # closed while running or saving: stops the run, and closes once tables are saved
-        if self._running or self._saving:
-            self._close_when_done = True
-            self._stop()
-            event.ignore()
-        else:
-            event.accept()
+        self._run_ended()
 
 
 ########################################################################################################################
