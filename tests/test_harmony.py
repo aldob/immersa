@@ -101,6 +101,57 @@ def test_cache(harmony_archive):  # a measurement is read once while its files a
     assert with_flatfield[0].flatfield and not changed[0].flatfield
 
 
+def test_damaged_index(harmony_archive, tmp_path):  # data after an index's end: found, repaired, the original kept
+    indexes = A.copy_metadata(harmony_archive[0], tmp_path)
+    expected, _ = H.read_archive(str(tmp_path))
+    whole = open(indexes[GUID_B], "rb").read()
+    old_tail = b't="m">-0.0012</PositionX>\r\n    </Image>\r\n  </Images>\r\n</EvaluationInputData>'
+    damaged = whole + old_tail  # written over a longer file without being cut to its new length
+    open(indexes[GUID_B], "wb").write(damaged)
+    time_index = open(indexes[GUID_T], "rb").read()
+    open(indexes[GUID_T], "wb").write(time_index + b"\0" * 300)  # zeros after it
+    plates, warnings = H.read_archive(str(tmp_path))
+    assert [p.guid for p in plates] == [GUID_A]
+    found = [w for w in warnings if isinstance(w, H.DamagedIndex)]
+    assert [(w.path, w.end, w.extra, w.plate) for w in found] == [
+        (indexes[GUID_B], len(whole), len(old_tail), f"Plate B ({GUID_B})"),
+        (indexes[GUID_T], len(time_index), 300, f"Time ({GUID_T})")]
+    assert f"has {len(old_tail)} bytes of data after its end" in found[0] and "offers to repair" in found[0]
+    for warning in found:
+        assert H.repair_index(warning) == warning.path + ".damaged"
+    assert open(indexes[GUID_B], "rb").read() == whole  # cut at its end; the original kept as it was
+    assert open(indexes[GUID_B] + ".damaged", "rb").read() == damaged
+    plates, warnings = H.read_archive(str(tmp_path))
+    assert [(p.guid, p.wells, p.field_ids) for p in plates] == [(p.guid, p.wells, p.field_ids) for p in expected]
+    assert not any(isinstance(w, H.DamagedIndex) for w in warnings)
+    assert not [name for name in os.listdir(os.path.dirname(indexes[GUID_B])) if name.endswith(".part")]
+    # damaged again: the earlier original isn't overwritten
+    open(indexes[GUID_B], "wb").write(damaged)
+    warning = next(w for w in H.read_archive(str(tmp_path))[1] if isinstance(w, H.DamagedIndex))
+    assert H.repair_index(warning) == indexes[GUID_B] + ".damaged.2"
+
+
+def test_damaged_index_not_repaired(harmony_archive, tmp_path):  # other damage isn't offered; a changed file refused
+    indexes = A.copy_metadata(harmony_archive[0], tmp_path)
+    whole = open(indexes[GUID_A], "rb").read()
+    for broken in (whole[:len(whole) // 2],  # cut short: the end is lost
+                   whole.replace(b"<Row>", b"<Row x=>", 1) + b"junk",  # bad within the document
+                   whole.replace(b"</EvaluationInputData>", b"")):  # no end
+        open(indexes[GUID_A], "wb").write(broken)
+        _, warnings = H.read_archive(str(tmp_path))
+        assert not any(isinstance(w, H.DamagedIndex) for w in warnings)
+        assert any("couldn't be read (ParseError" in w for w in warnings)
+    open(indexes[GUID_A], "wb").write(whole + b"\r\n  \r\n")  # only white space after its end: not damaged
+    assert GUID_A in [p.guid for p in H.read_archive(str(tmp_path))[0]]
+    open(indexes[GUID_A], "wb").write(whole + b"junk")
+    warning = next(w for w in H.read_archive(str(tmp_path))[1] if isinstance(w, H.DamagedIndex))
+    open(indexes[GUID_A], "ab").write(b"more")  # changed since it was checked: left as it is
+    with pytest.raises(ValueError, match="changed since it was checked"):
+        H.repair_index(warning)
+    assert open(indexes[GUID_A], "rb").read() == whole + b"junkmore"
+    assert sorted(os.listdir(os.path.dirname(indexes[GUID_A]))) == ["Index.xml"]
+
+
 def test_cross_check_warnings(plates):  # the kw.txt's counts against the index
     plate = next(p for p in plates[0] if p.name == "Plate A")
     keywords = {"MEASWELLS": 5, "FIELDS": 2, "PLANES": A.SHAPE[0], "TIMEPOINTS": 1, "CHANNEL": ["a", "b", "c"]}

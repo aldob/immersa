@@ -136,6 +136,12 @@ panel shows the plates, wells and images the layout uses (hover over it for the 
 ticking, layouts and Run! reuse what was read while its `index.xml` is unchanged. A folder that isn't a usable archive
 is refused with the reasons, and the archive chosen before is kept.
 
+A plate whose `index.xml` is whole but has leftover data after its end (the file was written over a longer one without
+being cut to its new length, e.g. by a sync client or an interrupted copy) can't be read: `ParseError: not well-formed
+(invalid token)`. A popup lists such plates: **Repair** cuts the leftover data off, checks the file can be read,
+keeps the original beside it as `index.xml.damaged` and reads the archive again; **Cancel** goes on without those
+plates. Other damage, such as a file cut short, isn't repaired: the plate is skipped with a warning.
+
 - Images are named `<well name>_<plate name>_<n>.tiff`, as the Harmony compile panel names its files, so each well is
   a sample and each field an image of it, and the tables match those of a run on compiled files.
 - Each timepoint of a time series is analysed as its own image, sample `<well name>_<plate name>_t<k>`.
