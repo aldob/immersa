@@ -3117,8 +3117,8 @@ def view_harmony_image(name, data, notes, pixel_size):  # a Harmony field from a
     unknown), kept in the layer's metadata for fit_layer_units, which makes it the layer's scale.
     """
     if notes:
-        napari.utils.notifications.show_warning(f"{name}: {len(notes)} plane{'s' if len(notes) > 1 else ''} not "
-                                                f"found in the archive, shown blank (e.g. {notes[0]})")
+        napari.utils.notifications.show_warning(f"{name}: {harmony.plural(len(notes), 'plane')} not found in the "
+                                                f"archive, shown blank (e.g. {notes[0]})")
     viewer.add_image(data, name=name, metadata={'pixel_size': pixel_size})
 
 def show_window(viewer, dock):  # shows the finished window as napari would, with the Immersa dock as main made it

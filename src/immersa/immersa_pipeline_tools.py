@@ -47,7 +47,7 @@
 #   - functions starting with _ are internal; immersa.py uses StepType, BatchPanel, link_enabled, set_choices,
 #     axes_for, pixel_size, divider, IMAGE_EXTENSIONS, POSITIONAL_AXES and NO_RESULT
 #   - the windows' look is immersa_harmony_tools.py's, shared with its windows: FLAG_COLOUR, highlight_colour,
-#     header_style, header_button and clock_text
+#     header_style, header_button and clock_text; and so are plural's counts ('1 image', '3 images')
 #   - Harmony archives are read by immersa_harmony_tools.py (imported below), which imports neither this file nor
 #     immersa.py
 #   - this file never imports immersa.py, which imports it: run as a script (python or napari immersa.py), that file
@@ -945,8 +945,8 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
 
 def _image_count(images):  # '7 images', or '12 images from 4 files' when time series give one per timepoint
     n_files = len({image_file(path)[0] for path in images})
-    text = f"{len(images)} image{'s' if len(images) != 1 else ''}"
-    return text if n_files == len(images) else f"{text} from {n_files} file{'s' if n_files != 1 else ''}"
+    text = harmony.plural(len(images), "image")
+    return text if n_files == len(images) else f"{text} from {harmony.plural(n_files, 'file')}"
 
 class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for the magicgui panels
     def __init__(self, step_types, panel_width, on_view=None,  # step_types: image step types; panel_width: dock width
@@ -1058,7 +1058,7 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
     def set_pipeline(self, path, steps):  # makes the file the pipeline (Load pipeline, or the pipeline window)
         self._pipeline_path = path
         _folders["pipeline"] = os.path.dirname(path)
-        self._pipeline_label.setText(f"{os.path.basename(path)} ({len(steps)} step{'s' if len(steps) != 1 else ''})")
+        self._pipeline_label.setText(f"{os.path.basename(path)} ({harmony.plural(len(steps), 'step')})")
         self._pipeline_label.setToolTip(path)
         self._update_run_button()
 
@@ -1255,7 +1255,7 @@ class ImagesWindow(QWidget):  # View images' window: a folder's images listed by
             item.setHidden(text not in item.text().lower())
         shown = sum(not self._list.item(row).isHidden() for row in range(self._list.count()))
         total = self._list.count()
-        self._status.setText(f"{shown} image{'s' if shown != 1 else ''}" if shown == total else
+        self._status.setText(harmony.plural(shown, "image") if shown == total else
                              f"{shown} of {total} images")
         self._update_add()
 
@@ -1280,7 +1280,7 @@ class ImagesWindow(QWidget):  # View images' window: a folder's images listed by
         needed, free = _memory_needed(paths), _free_memory()
         if free is not None and needed > free:
             answer = QMessageBox.question(
-                self, "View images", f"The {len(paths)} image{'s' if len(paths) != 1 else ''} chosen need about "
+                self, "View images", f"The {harmony.plural(len(paths), 'image')} chosen need about "
                 f"{needed / 1e9:.1f} GB of memory, and {free / 1e9:.1f} GB is free. Open them anyway?")
             if answer != QMessageBox.StandardButton.Yes:
                 return
