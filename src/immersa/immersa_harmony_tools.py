@@ -1974,7 +1974,7 @@ class ArchiveChoice(QObject):  # a panel's archive: read in the background, its 
         if n > REPAIRS_LISTED:
             listed += f"\n\u2022 and {n - REPAIRS_LISTED} more"
         one = n == 1
-        text = (f"{plural(n, 'plate')} can't be read because {'its' if one else 'their'} index.xml is damaged:\n"
+        text = (f"{plural(n, 'plate')} can't be read because {'its' if one else 'their'} index.xml is damaged:\n\n"
                 f"{listed}\n\nRepair {'it' if one else 'them'}? The original{'' if one else 's'} "
                 f"{'is' if one else 'are'} kept as {'a backup' if one else 'backups'}.")
         return _ask(self._owner.window(), f"{self._title}: damaged index files", text, "Repair")
