@@ -957,7 +957,7 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
 #     2. ticked:   ArchiveChoice.confirm_layout('analysed')      (no layout: a popup; Cancel: no run)
 #                  harmony.HarmonySource(folder chosen, layout)  => images, read (ArchiveError / LayoutError: message,
 #                                                                  no run)
-#        unticked: list_images(folder)                          => images, again
+#        unticked: _show_folder(folder)                         => images, again (list_images; its label updated)
 #     3. make_output_folder(image or archive folder, pipeline, steps) => the run's output folder and file name suffix,
 #                                                                  the pipeline saved there (an error: message, no run)
 #     4. BatchRun(steps, images, threads, ..., folder, suffix, read, notes).start() => progress window; Run! disabled
@@ -1106,6 +1106,9 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
             self._show_folder(folder)
 
     def _show_folder(self, folder):  # Harmony archive unticked: the folder's number of .tif images, under the button
+        """
+        Returns the folder's images (list_images; [] if it isn't a folder), for Run! to use.
+        """
         images = list_images(folder) if os.path.isdir(folder) else []
         self._image_folder = folder if images else None
         self._view_button.setEnabled(bool(images))
@@ -1119,6 +1122,7 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
             self._images_label.setText("No .tif / .tiff images")
         self._images_label.setToolTip(folder)
         self._update_run_button()
+        return images
 
     def _show_harmony(self):  # Harmony archive ticked: the archive's totals (or 'Reading ...') and the layout
         archive = self._archive
@@ -1190,8 +1194,7 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
                 return
         else:
             out_base = self._image_folder
-            images = list_images(out_base) if os.path.isdir(out_base) else []
-            self._show_folder(out_base)
+            images = self._show_folder(out_base)  # listed once: each file's header is read for its timepoints
             if not images:
                 show_error("Batch analyse: the image folder has no .tif / .tiff images now")
                 return

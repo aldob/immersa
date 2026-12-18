@@ -547,12 +547,15 @@ def test_view_images(app, tmp_path, monkeypatch):  # View images: the folder's f
         viewer.layers.remove(layer)
 
 
-def test_image_only_run(app):  # a run of the image steps on 2 threads: its files and tables
+def test_image_only_run(app, monkeypatch):  # a run of the image steps on 2 threads: its files and tables
     need(app, "images_chosen")
     batch, pipeline, imgs = app.batch, app.pipeline, app.folders["imgs"]
     batch._threads.setValue(2)
+    listed, list_images = [], pipeline.list_images  # Run! lists the folder once: each file's header is read
+    monkeypatch.setattr(pipeline, "list_images", lambda folder: listed.append(folder) or list_images(folder))
     batch._run_button.click()
     run = batch._run_window
+    assert len(listed) == 1
     assert not batch._run_button.isEnabled() and batch._run_button.text() == "Running..."
     assert wait(300, lambda: not run._running and not run._saving), "run didn't finish"
     wait(0.3)
