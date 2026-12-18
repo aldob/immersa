@@ -67,7 +67,7 @@ import threading
 from xml.etree import ElementTree  # a .tif's OME metadata (pixel_size)
 from dataclasses import dataclass
 from datetime import datetime
-from functools import partial
+from functools import lru_cache, partial
 from types import SimpleNamespace
 
 import numpy as np
@@ -1356,7 +1356,8 @@ def _free_memory():  # bytes of memory programs can still take (psutil's availab
 #                             |- image_files(folder)          the files (also listed by View images, group 3)
 #                                  |- _natural_key            img2 before img10
 #                             |- timepoints(file)             its number of timepoints
-#                                  |- tif_layout              the .tif's axes and shape (its metadata's, else by dims)
+#                                  |- tif_layout              the .tif's axes and shape (its metadata's, else by dims;
+#                                                             read once while the file is unchanged)
 #   (separate) pixel_size(.tif) => (z, y, x) in µm, None where unknown; called by immersa.py's fit_layer_units
 #   Run!                 -> BatchRun(steps, images, threads, title, folder, suffix, on_finished, read, notes).start()
 #     0. result_layers(steps), plan_tables(steps)          => the results' channels and parents; the tables (group 5)
@@ -1415,7 +1416,17 @@ def tif_layout(path):  # a .tif's (axes, shape) as tifffile reads it (length 1 a
     The axes are letters of 'TCZYX' in the data's order, from the file's OME or ImageJ metadata (e.g. 'CYX' for a 2D
     image with channels). A file whose metadata gives no such axes (a plain .tif, or other letters) takes them from its
     number of dimensions (POSITIONAL_AXES); None if that isn't 2-5, or the file can't be read as a .tif.
+    The file is read once while its size and modification time stay the same (_file_layout keeps it): Run! lists
+    the images, so a run's workers don't open each file's header again, and a file changed since is read again.
     """
+    try:
+        stat = os.stat(path)
+    except Exception:  # no such file (or not a path): the image's reader decides (and reports any error)
+        return None
+    return _file_layout(os.fspath(path), stat.st_size, stat.st_mtime_ns)
+
+@lru_cache(maxsize=4096)
+def _file_layout(path, size, modified):  # tif_layout of the file as it is (size and modified: its stat's), kept
     try:
         with tifffile.TiffFile(path) as tif:
             series = tif.series[0]
