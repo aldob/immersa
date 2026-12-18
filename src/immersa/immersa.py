@@ -560,8 +560,9 @@ def nucleate(dflist, threshold=200, min_size=3000, max_size=0, remove_edges=Fals
     touches[labels[(vy == 0) | (vy == y_len - 1) | (vx == 0) | (vx == x_len - 1)]] = True
     keep = (sizes > 0) & (sizes <= max_size) & ~(remove_edges & touches)
     keep[0] = False
-    # kept nuclei renumbered 1, 2, ... in raster order of their first voxel
-    ids, first_index = np.unique(labels, return_index=True)
+    # kept nuclei renumbered 1, 2, ... in raster order of their first voxel: only the starts of runs of equal labels
+    # need sorting, not every voxel (a label's first voxel starts a run)
+    ids, first_index = np.unique(labels[np.flatnonzero(np.diff(labels, prepend=-1))], return_index=True)
     ids_in_order = ids[np.argsort(first_index)]
     kept_in_order = ids_in_order[keep[ids_in_order]]
     new_label = np.zeros(n_ids + 1, dtype=out.dtype)
