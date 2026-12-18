@@ -3198,7 +3198,7 @@ def main(images=(), on_ready=None):  # starts Immersa: napari with the panels do
     on_ready(): called once everything is made and the event loop has started (the immersa command closes its splash).
     """
     global viewer, batch_panel, harmony_panel, side_sliders
-    from qtpy.QtWidgets import QWidget, QVBoxLayout, QFrame, QScrollArea, QPushButton
+    from qtpy.QtWidgets import QWidget, QVBoxLayout, QScrollArea, QPushButton
     from qtpy.QtCore import Qt, QTimer
 
     # compile the numba functions before the viewer opens (in this thread: everything runs on one thread)
@@ -3234,11 +3234,7 @@ def main(images=(), on_ready=None):  # starts Immersa: napari with the panels do
                                ("BATCH ANALYSE", batch_panel, "Run a pipeline on a folder of images"),
                                ("HARMONY COMPILE", harmony_panel, "Save a Harmony archive as image files")):
         if layout.count():
-            # a 1 pixel mid-grey line, seen in light and dark themes (napari's theme hides a plain QFrame line)
-            line = QFrame()
-            line.setFixedHeight(1)
-            line.setStyleSheet("background-color: #808080; border: none;")
-            layout.addWidget(line)
+            layout.addWidget(pipeline.divider())  # a 1 pixel mid-grey line, seen in light and dark themes
         header = QPushButton()
         header.setCheckable(True)
         header.setStyleSheet("text-align: left; font-weight: bold; padding: 5px;")

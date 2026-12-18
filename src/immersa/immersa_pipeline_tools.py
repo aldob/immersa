@@ -44,7 +44,10 @@
 #     name>_<plate name>_<n>.tiff, as a compiled file of it would be, so its well is its sample
 #   - an image's "path" is its file's path; for a field of a Harmony archive, <archive folder>/<field's name>, a name
 #     only (no file is there), read by HarmonySource.read
-#   - functions starting with _ are internal; immersa.py only uses StepType and BatchPanel
+#   - functions starting with _ are internal; immersa.py uses StepType, BatchPanel, link_enabled, set_choices,
+#     axes_for, pixel_size, divider, IMAGE_EXTENSIONS, POSITIONAL_AXES and NO_RESULT
+#   - the windows' look is immersa_harmony_tools.py's, shared with its windows: FLAG_COLOUR, highlight_colour,
+#     header_style, header_button and clock_text
 #   - Harmony archives are read by immersa_harmony_tools.py (imported below), which imports neither this file nor
 #     immersa.py
 #   - this file never imports immersa.py, which imports it: run as a script (python or napari immersa.py), that file
@@ -432,37 +435,13 @@ def set_choices(combo, choices):  # a magicgui dropdown's choices, in this order
 #     4. only if no pipeline_problems: on_pipeline(path, steps)
 #   window closed           -> hidden, kept as it is
 
-FLAG_COLOUR = "#e5534b"  # red for a step that can't run: readable on napari's dark and light themes
 CHANNEL_CHOICES = 4  # channels a step's Channel dropdown offers at least (more if a main window image has more)
 _folders = {}  # 'pipeline' / 'images' -> the folder last used for it, where the next file dialog opens
 
 def _start_folder(kind):  # the folder a file dialog opens in: last used for this kind, else for the other, else home
     return _folders.get(kind) or next(iter(_folders.values()), None) or os.path.expanduser("~")
 
-def _highlight_colour():  # napari theme's 'current' colour (that of the current layer), to mark selected headers
-    try:
-        from napari.settings import get_settings
-        from napari.utils.theme import get_theme
-        try:
-            theme = get_theme(get_settings().appearance.theme)
-        except Exception:  # e.g. the 'system' theme where Qt can't tell dark from light
-            theme = get_theme("dark")
-        return theme.current.as_hex()
-    except Exception:  # a napari without these: its dark theme's colour
-        return "#4560c4"
-
-def _header_style(highlight, flagged=False):  # style of a header button: as the main window's, highlighted if checked
-    colour = f" color: {FLAG_COLOUR};" if flagged else ""
-    return (f"QPushButton {{text-align: left; font-weight: bold; padding: 5px;{colour}}} "
-            f"QPushButton:checked {{background-color: {highlight};}}")
-
-def _header(text, highlight):  # a header button that is checked while selected
-    button = QPushButton(text)
-    button.setCheckable(True)
-    button.setStyleSheet(_header_style(highlight))
-    return button
-
-def _divider(height=1):  # a mid-grey line, as between the main window's panels
+def divider(height=1):  # a mid-grey line, as between the main window's panels (which immersa.py divides with it)
     line = QFrame()
     line.setFixedHeight(height)
     line.setStyleSheet("background-color: #808080; border: none;")  # napari's theme hides a plain QFrame line
@@ -497,14 +476,14 @@ class _PipelineStep:  # one step in the pipeline window: a divider, its arrow an
         layout = QVBoxLayout(self.frame)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)  # as between the main window's panels
-        self.divider = _divider()  # hidden on the first step of its half
+        self.divider = divider()  # hidden on the first step of its half
         # the arrow collapses and expands the settings; the header itself selects the step
         self.arrow = QPushButton()
         self.arrow.setFixedWidth(28)
         self.arrow.setStyleSheet("font-weight: bold; padding: 5px;")
         self.arrow.setToolTip("Show or hide settings")
         self.arrow.clicked.connect(lambda: self.set_expanded(not self.settings.native.isVisible()))
-        self.header = _header("", highlight)
+        self.header = harmony.header_button("", highlight)
         header_row = QHBoxLayout()
         header_row.setSpacing(4)
         header_row.addWidget(self.arrow)
@@ -554,7 +533,7 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
         self._path = None  # the pipeline file last saved or loaded
         self._steps = []  # _PipelineStep, top to bottom
         self._refreshing = False  # True while _refresh sets widgets (their change events are ignored)
-        self._highlight = _highlight_colour()
+        self._highlight = harmony.highlight_colour()
 
         # left column: Image analysis above and Data analysis below, a half each with its own scroll bar and a
         # separator between them, then Add at the bottom right
@@ -565,7 +544,7 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
         for title, types in (("Image analysis", [t for t in step_types if t.result_name]),
                              ("Data analysis", [t for t in step_types if not t.result_name])):
             if halves_layout.count():
-                halves_layout.addWidget(_divider(2))  # the separator
+                halves_layout.addWidget(divider(2))  # the separator
             label = QLabel(title)
             label.setStyleSheet("font-weight: bold;")
             halves_layout.addWidget(label)
@@ -588,7 +567,7 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
                                    (False, "Data analysis", "Optional: select a data analysis function on the left, "
                                                             "then press Add.")):
             if not image:
-                steps_layout.addWidget(_divider(2))  # the separator
+                steps_layout.addWidget(divider(2))  # the separator
             steps_layout.addWidget(self._half(image, title, hint))
         steps_layout.addStretch()  # keeps the steps at the top
         self._steps_area = _scroll_area(steps)
@@ -637,8 +616,8 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
         layout.setSpacing(10)
         for step_type in step_types:
             if layout.count():
-                layout.addWidget(_divider())
-            header = _header(step_type.title, self._highlight)
+                layout.addWidget(divider())
+            header = harmony.header_button(step_type.title, self._highlight)
             header.setToolTip(step_type.tooltip)
             header.clicked.connect(partial(self._select_function, header))
             layout.addWidget(header)
@@ -803,7 +782,7 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
                     else:
                         widget.native.setCurrentIndex(-1)  # shown empty
                     unset = step.refs[key] is None
-                    widget.native.setStyleSheet(f"border: 1px solid {FLAG_COLOUR};" if unset else "")
+                    widget.native.setStyleSheet(f"border: 1px solid {harmony.FLAG_COLOUR};" if unset else "")
                     widget.tooltip = "Not chosen: choose a result above" if unset else step.input_tips[key]
                 for setting, key in (step.type.parent_only or {}).items():
                     allowed = step.refs[key] is not None and _may_have_parent(step.refs[key])
@@ -818,7 +797,7 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
                 else:
                     target = ", ".join(ref.name if ref else "?" for ref in step.refs.values())
                 step.header.setText(f"{i + 1}. {step.type.title}   →   {target}")
-                step.header.setStyleSheet(_header_style(self._highlight, bool(problems)))
+                step.header.setStyleSheet(harmony.header_style(self._highlight, bool(problems)))
                 step.header.setToolTip("\n".join(problems))
             for image, (_, hint) in self._halves.items():
                 hint.setVisible(not any(bool(step.type.result_name) == image for step in self._steps))
@@ -1625,11 +1604,6 @@ def _analyse_image(path, steps, tables, layers, reader, state):  # pipeline run 
         with state.lock:
             del state.started[path]
 
-def _clock(seconds):  # 83 -> '1:23', 3723 -> '1:02:03'
-    minutes, seconds = divmod(int(round(seconds)), 60)
-    hours, minutes = divmod(minutes, 60)
-    return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
-
 class BatchRun(QWidget):  # the progress window, which also runs the pipeline on the images and saves the tables
     def __init__(self, steps, images, threads, title, folder, suffix, on_finished,  # suffix: ends each file's name
                  read=None, notes=(), parent=None):  # on_finished(): called once the tables are saved
@@ -1665,7 +1639,7 @@ class BatchRun(QWidget):  # the progress window, which also runs the pipeline on
         self._bar.setFormat("%p%")  # the percentage, on the bar
         self._bar.setAlignment(Qt.AlignmentFlag.AlignCenter)
         # napari's theme fills the bar grey on grey, which barely shows: the theme's current-layer colour instead
-        self._bar.setStyleSheet(f"QProgressBar::chunk {{background-color: {_highlight_colour()};}}")
+        self._bar.setStyleSheet(f"QProgressBar::chunk {{background-color: {harmony.highlight_colour()};}}")
         self._log = QPlainTextEdit()  # a line per image as it ends, then a summary
         self._log.setReadOnly(True)
         self._log.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
@@ -1789,13 +1763,13 @@ class BatchRun(QWidget):  # the progress window, which also runs the pipeline on
         self._bar.setValue(complete)
         if self._running:
             left = self._time_left()
-            left = "estimating..." if left is None else f"~{_clock(left)}"
+            left = "estimating..." if left is None else f"~{harmony.clock_text(left)}"
         elif self._saving:
             left = "saving tables..."
         else:  # ended: 0:00 if every image ended by itself, - if stopped
-            left = "-" if self._state.stop.is_set() else _clock(0)
+            left = "-" if self._state.stop.is_set() else harmony.clock_text(0)
         taken = (self._t_end or time.perf_counter()) - self._t0
-        self._time_label.setText(f"Time taken: {_clock(taken)}    Time left: {left}")
+        self._time_label.setText(f"Time taken: {harmony.clock_text(taken)}    Time left: {left}")
 
     def _time_left(self):  # estimated seconds until every image is analysed; None until one has been
         """
@@ -1834,7 +1808,7 @@ class BatchRun(QWidget):  # the progress window, which also runs the pipeline on
         failed = f", {self._n_failed} failed" if self._n_failed else ""
         noted = f", {self._n_noted} with planes not found (read blank: see above)" if self._n_noted else ""
         self._log_line(f"{'Stopped' if stopped else 'Finished'}: {len(self._durations)} of {len(self._images)} images "
-                       f"analysed{noted}{failed}, in {_clock(self._t_end - self._t0)}.")
+                       f"analysed{noted}{failed}, in {harmony.clock_text(self._t_end - self._t0)}.")
         for message in messages:
             self._log_line(message)
         self._writer.shutdown(wait=False)  # after the log lines above are written
