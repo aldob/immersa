@@ -130,8 +130,8 @@ else:  # run as a script by immersa.py, which put this folder on the import path
 #                                         called by PipelineWindow._add and _rename
 #   link_enabled(settings, enabled_by) => each setting greyed out while its tick box is off (e.g. Contact: Merge
 #                                         objects); called by _PipelineStep and immersa.py's main
-#   set_choices(dropdown, choices)     => its choices in that order, its value kept; called by PipelineWindow._refresh
-#                                         and immersa.py's update_dropdowns
+#   set_choices(dropdown, choices)     => its choices in that order, its value kept (else none); called by
+#                                         PipelineWindow._refresh and immersa.py's update_dropdowns
 
 FILE_KEY = "immersa_pipeline"  # marks a pipeline file; its value is the file format's version
 OLD_FILE_KEYS = ("napari_scipy_pipeline",)  # the marker before the Immersa name: such files are read too
@@ -347,11 +347,11 @@ def link_enabled(settings, enabled_by):  # greys out each setting while its tick
         settings[box].changed.connect(update)
         update()
 
-def set_choices(combo, choices):  # a magicgui dropdown's choices, in this order, keeping its value if still a choice
+def set_choices(combo, choices):  # a magicgui dropdown's choices, in this order; its value kept, else nothing chosen
     """
     magicgui keeps the choices a dropdown already has where they are and adds new ones at the end, so None (last in
     Find foci's Objects) would end up among the layers or results; the choices are cleared first when the order
-    differs.
+    differs. A value no longer a choice (or none) leaves nothing chosen (value None), not Qt's first item.
     """
     if list(combo.choices) == list(choices):
         return
@@ -360,6 +360,8 @@ def set_choices(combo, choices):  # a magicgui dropdown's choices, in this order
     combo.choices = choices
     if value in choices:
         combo.value = value
+    else:
+        combo.native.setCurrentIndex(-1)  # (magicgui sends no changed event for this)
 
 
 ########################################################################################################################

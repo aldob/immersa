@@ -2363,13 +2363,15 @@ def _reflect(i, n):  # index i mirrored into 0..n-1, as scipy.ndimage's 'reflect
 ########################################################################################################################
 # The three analysis panels (magicgui). A click runs the analysis (on the chosen image channel, or for Pad objects on
 # the chosen result layer) and adds the result as a labels layer, with its settings in the layer's metadata (see LAYER
-# INFORMATION). The dropdowns are filled from viewer.layers; Find foci's Objects also has None (the whole image), last,
-# which it starts on until a labels layer other than foci appears. The Size settings are SizeRange widgets ('min - max',
-# 0 for no limit, large numbers as 1e6), defined first because the panels' decorators use it. Each panel's widget
-# options (its @magicgui arguments other than the button) are kept in a dict, FIND_NUCLEI_OPTIONS and so on, so that the
-# pipeline window can make the same widgets without the button (group 12); each setting's tooltip there is a few words.
-# Each panel sits under a header button (made in RUN) that shows or hides it, its tooltip its step type's (group 12);
-# the fourth and fifth panels, Batch analyse and Harmony compile, are made by immersa_pipeline_tools.py and
+# INFORMATION). The dropdowns are filled from viewer.layers; Find foci's Objects also has None (the whole image), last.
+# It starts with nothing chosen, until a labels layer other than foci appears (chosen) or the user picks one (None too),
+# so the whole image is never searched by accident. A panel's button is greyed out until each of its dropdowns has a
+# choice (update_buttons), with the reason as its tooltip. The Size settings are SizeRange widgets ('min - max', 0 for
+# no limit, large numbers as 1e6), defined first because the panels' decorators use it. Each panel's widget options (its
+# @magicgui arguments other than the button) are kept in a dict, FIND_NUCLEI_OPTIONS and so on, so that the pipeline
+# window can make the same widgets without the button (group 12); each setting's tooltip there is a few words. Each
+# panel sits under a header button (made in RUN) that shows or hides it, its tooltip its step type's (group 12); the
+# fourth and fifth panels, Batch analyse and Harmony compile, are made by immersa_pipeline_tools.py and
 # immersa_harmony_tools.py. A result layer takes the z, y and x scale and units of the layer it was made from (its
 # image, or for Pad objects the objects layer: _mask_scale), so it lines up with it, in µm where that is (see LAYER
 # INFORMATION). PANEL_WIDTH and SIZE_BOX_WIDTH below set the widths.
@@ -2399,6 +2401,8 @@ def _reflect(i, n):  # index i mirrored into 0..n-1, as scipy.ndimage's 'reflect
 #                                      |- image_axes                     the image's channels and voxels
 #   layer added, removed, renamed -> update_dropdowns()               => Image and Objects choices of all panels (Find
 #                                                                        foci's: every labels layer, then None)
+#                                      |- update_buttons                 each panel's button greyed until it can run
+#   Image or Objects chosen       -> update_buttons()                 => the same
 #   panel header clicked          -> _show_panel(header, panel, title, shown) => panel shown or hidden, arrow to match
 
 # Widths in pixels: change these to suit the screen (the dock can still be dragged wider or narrower). A digit is ~8 px
@@ -2613,12 +2617,21 @@ def update_dropdowns(event=None):  # refreshes the Image and Objects dropdowns f
     find_nuclei_widget.Image.choices = images
     find_foci_widget.Image.choices = images
     labels = [l for l in viewer.layers if isinstance(l, napari.layers.Labels)]
-    objects, had_none_only = find_foci_widget.Objects, list(find_foci_widget.Objects.choices) == [pipeline.NO_RESULT]
+    objects = find_foci_widget.Objects
     pipeline.set_choices(objects, [l.name for l in labels] + [pipeline.NO_RESULT])  # every labels layer, then None
     found_in = [l.name for l in labels if l.metadata.get('type') != 'foci']  # (foci are not objects to search in)
-    if had_none_only and found_in:  # the first objects to search in: chosen, as before None was a choice
+    if objects.value is None and found_in:  # nothing chosen: the first objects to search in are
         objects.value = found_in[0]
     pad_objects_widget.Objects.choices = [l.name for l in labels if 'type' in l.metadata]  # only layers made here
+    update_buttons()
+
+def update_buttons(*_):  # each analysis panel's button greyed out until its dropdowns have a choice; why as its tooltip
+    for panel, keys, why in ((find_nuclei_widget, ("Image",), "Choose an image first"),
+                             (find_foci_widget, ("Image", "Objects"), "Choose an image and objects first"),
+                             (pad_objects_widget, ("Objects",), "Choose objects first")):
+        ready = all(panel[key].value is not None for key in keys)
+        panel.call_button.enabled = ready
+        panel.call_button.tooltip = None if ready else why
 
 def _show_panel(header, panel, title, shown):  # shows or hides a panel under its header button, with an arrow to match
     # the arrow is text, so it takes the theme's text colour (an icon or Qt arrow can be drawn black on the dark theme)
@@ -3048,8 +3061,9 @@ def _remember_look(event):  # a layer's look changed: kept for the channel it sh
 #   10. events connected                               layer about to be added -> fit_layer_units
 #                                                      (fit_units_on_insert); tick boxes -> the settings they enable
 #                                                      (pipeline.link_enabled); Image dropdowns -> image_changed;
-#                                                      layers added / removed / renamed -> update_dropdowns; image
-#                                                      added, sliders moved -> channel looks (use_channel_looks)
+#                                                      layers added / removed / renamed -> update_dropdowns; Image
+#                                                      or Objects chosen -> update_buttons; image added, sliders
+#                                                      moved -> channel looks (use_channel_looks)
 #   11. scroll area docked on the right                PANEL_WIDTH wide to start
 #   12. show_window(viewer, dock)                      the finished window shown, with napari's saved size, position
 #                                                      and maximised state; the dock kept on the right; Qt's events run
@@ -3257,6 +3271,12 @@ def main(images=(), on_ready=None):  # starts Immersa: napari with the panels do
     viewer.layers.events.inserted.connect(update_dropdowns)
     viewer.layers.events.removed.connect(update_dropdowns)
     viewer.layers.events.inserted.connect(lambda event: event.value.events.name.connect(update_dropdowns))
+    # an Image or Objects choice -> the panel's button greyed out until it has one (update_buttons)
+    for panel, keys in ((find_nuclei_widget, ("Image",)), (find_foci_widget, ("Image", "Objects")),
+                        (pad_objects_widget, ("Objects",))):
+        for key in keys:
+            panel[key].changed.connect(update_buttons)
+    update_dropdowns()  # nothing open yet: the buttons greyed out
     # an image added -> its start (channel 0, middle z, first timepoint) and each channel's look; the channel slider
     # moved -> that channel's look (group 14)
     use_channel_looks(viewer)
