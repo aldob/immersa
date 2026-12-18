@@ -142,6 +142,8 @@ from superqt import QElidingLabel  # a label that shortens its text with '...' t
 #   archive_folders(folder)                            => (archive folder, hs folder)
 #     |- _is_measurement, _find_hs                        a measurement folder; hs down a chain of single subfolders
 #   looks_like_archive(folder)                         => whether it is (or is in) an archive: a hint for the user
+#   _no_measurements(folder, warnings)                 => the message for a folder with no usable measurement, with
+#                                                         the reasons (the warnings) for any found but not usable
 
 HARMONY_4_NOTE = ("No Harmony 5.x measurements (folders holding a .kw.txt file and images/index.xml) were found in "
                   "'{folder}'. Choose the archive folder (or a folder above it whose subfolders lead only to it), its "
@@ -229,6 +231,10 @@ def looks_like_archive(folder):  # whether a folder leads to an archive, as arch
     except OSError:
         return False
     return hs != folder or os.path.basename(folder).lower() == "hs"  # (archive_folders gives the folder as hs if none)
+
+def _no_measurements(folder, warnings=()):  # message: no usable measurement in folder; the reasons, if warnings
+    reasons = f" Measurements found but not used: {'; '.join(warnings)}." if warnings else ""
+    return HARMONY_4_NOTE.format(folder=folder) + reasons
 
 def _measurements(folder):  # the measurement folders to read: the folder itself if it is one, else those in hs
     if _is_measurement(folder):
@@ -594,8 +600,9 @@ def _parse_profile_text(text, pos=0):  # Harmony's profile text from pos -> (val
 #   read_layout(path, plates)           => Layout, warnings (LayoutError: unreadable, or no plate of the archive)
 #     |- _row_number                       'A' -> 1, 'AA' -> 27 (None if not a row label)
 #     |- split_name                        a name -> its NAME_PARTS parts
-#                                          called by the layout window (group 5) and the panel (Load layout, and at
-#                                          each Compile! / Run!)
+#                                          called by Load (_load_layout_file, group 5)
+#   _layout_or_default(path, plates)    => read_layout's Layout and warnings, or default_layout's with no file (None)
+#                                          called at each Compile! / Run! (the file read again: it may have changed)
 
 NAME_PARTS = 4  # parts of a well's name, joined with _
 LAYOUT_FILTER = "Layout (*.csv)"
@@ -720,6 +727,9 @@ def read_layout(path, plates):  # layout .csv -> (Layout, warnings); LayoutError
             warnings.append(f"layout: plate {plate.name} ({plate.guid}) has no block, so every well is used with its "
                             f"Harmony name")
     return layout, warnings
+
+def _layout_or_default(path, plates):  # -> (Layout, warnings): the layout file's (read_layout), or with no file
+    return read_layout(path, plates) if path else (default_layout(plates), [])  # every well, Harmony's names
 
 
 ########################################################################################################################
@@ -1091,7 +1101,8 @@ def flatfield_correction(image, maps):  # 2D plane -> flatfield corrected plane 
 #     2. on_layout(path, copy of the layout)                          => the panel's layout; the panel shows
 #                                                                        SummaryWindow(title, plates, layout, ...)
 #   Load click                  -> _load()
-#     1. read_layout(path, plates)                                   => layout, warnings (LayoutError: message)
+#     1. _load_layout_file(window, folder, 'Layout', plates)          => path, layout: the file chosen, read_layout
+#                                                                        (LayoutError: message; warnings shown)
 #     2. set_layout(layout, path)                                     => the window shows it
 #     3. on_layout(path, copy of the layout)
 
@@ -1102,6 +1113,25 @@ _folders = {}  # 'archive' / 'layout' -> the folder last used for it, where the 
 
 def _start_folder(kind, fallback=None):  # a dialog's folder: last used for this kind, else fallback, any, home
     return _folders.get(kind) or fallback or next(iter(_folders.values()), None) or os.path.expanduser("~")
+
+def _load_layout_file(parent, folder, title, plates):  # Load: a layout file chosen and read -> (path, Layout); None
+    """
+    The layout window's Load and the panel's Load layout. parent: the dialog's window; folder: where it opens if no
+    layout file has been used yet; title: the messages' (a file that can't be used: an error, and None; warnings
+    shown). The file's folder is where the next layout dialog opens.
+    """
+    path, _ = QFileDialog.getOpenFileName(parent, "Load layout", _start_folder("layout", folder), LAYOUT_FILTER)
+    if not path:  # cancelled
+        return None
+    try:
+        layout, warnings = read_layout(path, plates)
+    except LayoutError as error:
+        show_error(f"{title}: {error}")
+        return None
+    if warnings:
+        show_warning(f"{title}: " + "; ".join(warnings))
+    _folders["layout"] = os.path.dirname(path)
+    return path, layout
 
 def plural(n, word):  # 1, 'well' -> '1 well'; 3, 'well' -> '3 wells' (the three files' counts)
     return f"{n} {word}{'' if n == 1 else 's'}"
@@ -1608,17 +1638,10 @@ class LayoutWindow(QWidget):  # the layout window: plates (left), the selected p
         self._on_layout(path, self._layout.copy())
 
     def _load(self):  # Load clicked: reads a layout file into the window; it becomes the panel's layout
-        path, _ = QFileDialog.getOpenFileName(self, "Load layout", _start_folder("layout", self._folder),
-                                              LAYOUT_FILTER)
-        if not path:  # cancelled
+        chosen = _load_layout_file(self, self._folder, "Layout", self.plates)
+        if chosen is None:  # cancelled, or a file that can't be used (said)
             return
-        try:
-            layout, warnings = read_layout(path, self.plates)
-        except LayoutError as error:
-            show_error(f"Layout: {error}")
-            return
-        if warnings:
-            show_warning("Layout: " + "; ".join(warnings))
+        path, layout = chosen
         self.set_layout(layout, path)
         self._on_layout(path, layout.copy())
 
@@ -1695,11 +1718,11 @@ class SummaryWindow(QWidget):  # each plate name and well name of a layout, with
 #   panel: Edit layout    -> edit_layout()               => LayoutWindow(plates, layout, ...) shown (made once)
 #   layout window Save / Load -> _layout_chosen(path, layout)
 #   panel: Load layout    -> load_layout()
-#     1. read_layout(path, plates)                         (LayoutError: message, nothing changed; warnings shown)
+#     1. _load_layout_file (group 5)                       (LayoutError: message, nothing changed; warnings shown)
 #     2. the layout window shows it; _layout_chosen(path, layout)
 #   _layout_chosen(path, layout)                           => layout_path, layout; SummaryWindow shown; changed
 #   panel: Compile! / Run! -> confirm_layout(action)        => no layout: a popup asks whether to go on with every well
-#                             layout_for_run(plates)        => the layout file read again (default without one)
+#                             (then the panel reads layout_path again: _layout_or_default, group 2)
 
 class ArchiveChoice(QObject):  # a panel's archive: read in the background, its layout, the layout and summary windows
     changed = Signal()  # the archive, its reading or its layout changed: the panel updates its widgets
@@ -1775,8 +1798,7 @@ class ArchiveChoice(QObject):  # a panel's archive: read in the background, its 
             show_error(f"{self._title}: {result}{kept}")
         elif not result[0]:
             self.refused = folder
-            reasons = f" Measurements found but not used: {'; '.join(result[1])}." if result[1] else ""
-            show_error(f"{self._title}: {HARMONY_4_NOTE.format(folder=folder)}{reasons}{kept}")
+            show_error(f"{self._title}: {_no_measurements(folder, result[1])}{kept}")
         else:
             archive, hs = archive_folders(folder)
             if (archive, hs) != (self.folder, self.hs):
@@ -1826,18 +1848,10 @@ class ArchiveChoice(QObject):  # a panel's archive: read in the background, its 
         if not self.folder or self.reading:
             show_error(f"{self._title}: choose an archive first")
             return
-        path, _ = QFileDialog.getOpenFileName(self._owner.window(), "Load layout", _start_folder("layout", self.hs),
-                                              LAYOUT_FILTER)
-        if not path:  # cancelled
+        chosen = _load_layout_file(self._owner.window(), self.hs, self._title, self.plates)
+        if chosen is None:  # cancelled, or a file that can't be used (said)
             return
-        try:
-            layout, warnings = read_layout(path, self.plates)
-        except LayoutError as error:
-            show_error(f"{self._title}: {error}")
-            return
-        if warnings:
-            show_warning(f"{self._title}: " + "; ".join(warnings))
-        _folders["layout"] = os.path.dirname(path)
+        path, layout = chosen
         if self._window is not None:
             self._window.set_layout(layout, path)
         self._layout_chosen(path, layout)
@@ -1862,14 +1876,6 @@ class ArchiveChoice(QObject):  # a panel's archive: read in the background, its 
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel)
         return answer == QMessageBox.StandardButton.Yes
 
-    def layout_for_run(self, plates):  # -> (Layout, warnings): the layout file read again; default without one
-        """
-        Raises LayoutError if the file can no longer be used. plates: the archive's, as read for the run.
-        """
-        if not self.layout_path:
-            return default_layout(plates), []
-        return read_layout(self.layout_path, plates)
-
 
 ########################################################################################################################
 ###                                                                                                                  ###
@@ -1889,7 +1895,7 @@ class ArchiveChoice(QObject):  # a panel's archive: read in the background, its 
 #   HarmonySource(folder, layout file, flatfield)
 #     1. archive_folders(folder)                        => the archive folder
 #     2. read_archive(folder, flatfield)                => plates, warnings (none: ArchiveError, with the reasons)
-#     3. read_layout(file, plates), or default_layout(plates) => layout, warnings (LayoutError)
+#     3. _layout_or_default(file, plates)                => layout, warnings (LayoutError)
 #     4. catalogue(plates, layout, flatfield, split_timepoints) => fields; a path for each
 #   => .images (paths, in catalogue order), .n_wells, .notes (lines for the run log), .warnings
 #   HarmonySource.read(path)                          => one field's (channel, z, y, x) stack, notes (worker threads)
@@ -1912,12 +1918,8 @@ class HarmonySource:  # an archive's fields as Batch analyse's images: their pat
         except OSError as error:
             raise ArchiveError(f"'{folder}' couldn't be read: {error}")
         if not self.plates:
-            reasons = f" Measurements found but not used: {'; '.join(archive_warnings)}." if archive_warnings else ""
-            raise ArchiveError(HARMONY_4_NOTE.format(folder=folder) + reasons)
-        if layout_path:
-            layout, layout_warnings = read_layout(layout_path, self.plates)
-        else:
-            layout, layout_warnings = default_layout(self.plates), []
+            raise ArchiveError(_no_measurements(folder, archive_warnings))
+        layout, layout_warnings = _layout_or_default(layout_path, self.plates)
         fields = catalogue(self.plates, layout, flatfield, split_timepoints=True)
         self.images = [os.path.join(self.folder, field.name) for field in fields]
         self.n_wells = layout_totals(self.plates, layout)[1]
@@ -2039,7 +2041,7 @@ def _ome_metadata(field):  # Field -> tifffile's OME metadata for its (timepoint
 #   Compile! click         -> _compile()
 #     0. ArchiveChoice.confirm_layout('compiled')             (no layout: a popup; Cancel: nothing done)
 #     1. read_archive(folder chosen, flatfield=True)          => plates, warnings (the cache's, if unchanged)
-#     2. ArchiveChoice.layout_for_run(plates)                 => layout, warnings (LayoutError: message)
+#     2. _layout_or_default(layout file, plates)              => layout, warnings (LayoutError: message)
 #     3. catalogue(plates, layout, flatfield)                 => fields (none: message)
 #     4. CompileRun(fields, hs folder, threads, ...).start()  => progress window; Compile! disabled
 #          for each field, queued on the thread pool:
@@ -2171,10 +2173,10 @@ class CompilePanel:  # the Harmony compile panel; .native is its Qt widget, as f
             show_error(f"Harmony compile: '{archive.folder}' couldn't be read: {error}")
             return
         if not plates:
-            show_error("Harmony compile: " + HARMONY_4_NOTE.format(folder=archive.folder))
+            show_error("Harmony compile: " + _no_measurements(archive.folder))
             return
         try:
-            layout, notes = archive.layout_for_run(plates)
+            layout, notes = _layout_or_default(archive.layout_path, plates)
         except LayoutError as error:
             show_error(f"Harmony compile: {error}")
             return
