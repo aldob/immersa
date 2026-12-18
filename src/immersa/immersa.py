@@ -486,8 +486,7 @@ def get_objects(objects_layer, image_layer, channel):  # labels layer -> checked
 #          some split: sizes and edges counted from the mask's voxels => relabelled mask
 #   => nuclei label mask (uint16 / uint32)
 
-def nucleate(dflist, threshold=200, min_size=3000, max_size=0, remove_edges=False, split=0,  # image -> nuclei mask
-             step=None):
+def nucleate(dflist, threshold=200, min_size=3000, max_size=0, remove_edges=False, split=0):  # image -> nuclei mask
     """
     Finds the nuclei in a 3D image (a 2D image is taken as one z slice, and its mask given back 2D). Returns a label
     mask (uint16, or uint32 for 65535+ nuclei) with the nuclei numbered 1, 2, ... in raster order of their first voxel
@@ -498,19 +497,18 @@ def nucleate(dflist, threshold=200, min_size=3000, max_size=0, remove_edges=Fals
         max_size      largest nucleus in voxels, holes included; 0 (or inf): no limit
         remove_edges  drop nuclei touching the y/x edges of the image
         split         0 off, 1-100 splits touching nuclei (see _split_nuclei)
-        step          seed grid step in y and x; by default the largest that can't miss a roughly round nucleus of
-                      min_size voxels (1, every voxel, when min_size < 2 * pi * z_len: 63 for 10 slices)
-    Max size and edges are tested after splitting, so touching nuclei are tested one by one.
+    The seed grid's step in y and x is the largest that can't miss a roughly round nucleus of min_size voxels (1, every
+    voxel, when min_size < 2 * pi * z_len: 63 for 10 slices). Max size and edges are tested after splitting, so
+    touching nuclei are tested one by one.
     """
     if np.ndim(dflist) == 2:  # 2D: a stack of one z slice
-        return nucleate(np.asarray(dflist)[np.newaxis], threshold, min_size, max_size, remove_edges, split, step)[0]
+        return nucleate(np.asarray(dflist)[np.newaxis], threshold, min_size, max_size, remove_edges, split)[0]
     dflist = np.ascontiguousarray(dflist)
     z_len, y_len, x_len = dflist.shape
     min_size = max(1, int(min_size))  # 0 (no limit) is the same as 1: every blob has a voxel
-    if step is None:
-        # a nucleus's biggest slice has at least min_size / z_len voxels; a disc of that area (radius r) always holds a
-        # grid voxel if step <= r * sqrt(2). Long thin nuclei can still be missed (divide step by sqrt(aspect ratio))
-        step = max(1, int(math.floor(math.sqrt(2 * min_size / (math.pi * z_len)))))
+    # a nucleus's biggest slice has at least min_size / z_len voxels; a disc of that area (radius r) always holds a
+    # grid voxel if step <= r * sqrt(2). Long thin nuclei can still be missed (divide step by sqrt(aspect ratio))
+    step = max(1, int(math.floor(math.sqrt(2 * min_size / (math.pi * z_len)))))
     max_size = int(max_size) if max_size and np.isfinite(max_size) else np.iinfo(np.int64).max  # 0: no limit
     visited = np.zeros(dflist.size, dtype=np.uint8)  # numpy's zeros: memory is only set up where it is used
     # 1-2. flood the blobs from the seeds and paint them (max size and edges are tested at the end)

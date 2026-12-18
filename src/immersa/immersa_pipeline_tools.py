@@ -803,12 +803,14 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
             self._refreshing = False
 
     def set_steps(self, steps):  # replaces the window's steps with these (collapsed); inputs found by name above
+        """
+        steps: as read_pipeline gives them, the image steps first (as _insert needs them).
+        """
         for step in self._steps:
             step.frame.setParent(None)
             step.frame.deleteLater()
         self._steps = []
         self._remove_button.setEnabled(False)
-        steps = [s for s in steps if s.type.result_name] + [s for s in steps if not s.type.result_name]
         for step in steps:
             settings = dict(step.settings)
             wanted = {key: settings.pop(key, None) for key in step.type.inputs}

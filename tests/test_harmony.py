@@ -349,7 +349,7 @@ def test_harmony_source(harmony_archive, tmp_path):  # the fields as images: pat
     from immersa import immersa_pipeline_tools as P
     archive, stacks = harmony_archive
     source = H.HarmonySource(os.path.join(archive, "hs"), flatfield=False)  # hs: tables still go in the archive folder
-    assert source.folder == archive and source.n_wells == 6
+    assert source.folder == archive
     assert [os.path.basename(p) for p in source.images] == FIELD_NAMES + ["r03c01_Time_t1_1.tiff",
                                                                           "r03c01_Time_t2_1.tiff"]
     assert all(os.path.dirname(p) == archive and not os.path.exists(p) for p in source.images)

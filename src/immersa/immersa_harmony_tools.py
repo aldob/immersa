@@ -766,7 +766,7 @@ def _layout_or_default(path, plates):  # -> (Layout, warnings): the layout file'
 #                                                  wells' fields
 #                                                  called by the layout window's View image (group 5)
 #     |- _numbered_fields                         the names of the fields of wells not excluded
-#   field_image(plate, well, field, name, flatfield) => one Field with every timepoint, for viewing
+#   field_image(plate, well, field, name)          => one Field with every timepoint and its profiles, for viewing
 #                                                  called by the layout window's Add (group 5)
 #     |- _field
 #   images_in(plate, well, split_timepoints)        => the number of images a well gives
@@ -857,9 +857,8 @@ def viewable_fields(plates, layout, plate, wells):  # View image's list -> [(lab
                 entries.append((label, name, name + times, False, well, field_id))
     return entries
 
-def field_image(plate, well, field_id, name, flatfield=True):  # one field with every timepoint -> Field, for viewing
-    profiles = [plate.flatfield.get(ch) for ch in plate.channel_ids] if flatfield else []
-    return _field(plate, well, field_id, plate.time_ids, name, profiles)
+def field_image(plate, well, field_id, name):  # one field with every timepoint -> Field, for viewing (flatfield on)
+    return _field(plate, well, field_id, plate.time_ids, name, [plate.flatfield.get(ch) for ch in plate.channel_ids])
 
 def images_in(plate, well, split_timepoints=False):  # the number of images (files, or Batch analyse images) of a well
     times = len(plate.time_ids) if split_timepoints and len(plate.time_ids) > 1 else 1
@@ -1901,7 +1900,7 @@ class ArchiveChoice(QObject):  # a panel's archive: read in the background, its 
 #     2. read_archive(folder, flatfield)                => plates, warnings (none: ArchiveError, with the reasons)
 #     3. _layout_or_default(file, plates)                => layout, warnings (LayoutError)
 #     4. catalogue(plates, layout, flatfield, split_timepoints) => fields; a path for each
-#   => .images (paths, in catalogue order), .n_wells, .notes (lines for the run log), .warnings
+#   => .images (paths, in catalogue order), .notes (lines for the run log), .warnings
 #   HarmonySource.read(path)                          => one field's (channel, z, y, x) stack, notes (worker threads)
 #     |- read_field                                      its planes, flatfield corrected if on; planes not found
 
@@ -1926,7 +1925,6 @@ class HarmonySource:  # an archive's fields as Batch analyse's images: their pat
         layout, layout_warnings = _layout_or_default(layout_path, self.plates)
         fields = catalogue(self.plates, layout, flatfield, split_timepoints=True)
         self.images = [os.path.join(self.folder, field.name) for field in fields]
-        self.n_wells = layout_totals(self.plates, layout)[1]
         self.warnings = archive_warnings + layout_warnings
         layout_text = layout_path or "none (every well, Harmony's names)"
         self.notes = [f"Harmony archive: {self.folder}", f"Layout: {layout_text}",
