@@ -194,6 +194,9 @@ def test_start_up(app):  # opened with the image given; main window settings for
         assert {s.width() for s in icon.availableSizes()} == {16, 24, 32, 48, 64, 128, 256}
     assert list(fn.Channel.choices) == [0, 1]  # the image given on the command line is open
     assert list(ff.Objects.choices) == ["None"]  # no labels layers yet: only None (the whole image)
+    # nothing chosen for Find foci's Objects, no result to pad: those buttons greyed out, with why; Find nuclei ready
+    assert ff.Objects.value is None and not ff.call_button.enabled and "objects" in ff.call_button.tooltip
+    assert not fp.call_button.enabled and fn.call_button.enabled
     # main window settings that new pipeline steps must start from
     fn.Threshold.value = 210
     fn.Size.value = (2500, 900000)
@@ -827,11 +830,14 @@ def test_main_window_2d_and_5d(app, tmp_path):  # the panels on a time series an
 def test_find_foci_whole_image(app):  # Find foci with Objects None: the whole image as one object; Batch too
     need(app, "started")
     module, viewer, pipeline = app.module, app.viewer, app.pipeline
-    ff, fn = module.find_foci_widget, module.find_nuclei_widget
+    ff, fn, fp = module.find_foci_widget, module.find_nuclei_widget, module.pad_objects_widget
     keys = ("Channel", "Threshold", "Size", "bgnorm", "out_of_bounds", "Split")
     before = {key: getattr(ff, key).value for key in keys}  # put back at the end, for the tests after
     image = viewer.layers[0]
-    assert len(viewer.layers) == 1 and list(ff.Objects.choices) == ["None"] and ff.Objects.value == "None"
+    assert len(viewer.layers) == 1 and list(ff.Objects.choices) == ["None"]
+    assert ff.Objects.value is None and not ff.call_button.enabled  # nothing chosen: greyed out
+    ff.Objects.value = "None"  # chosen by the user
+    assert ff.call_button.enabled
     settings = dict(threshold=200, min_size=50, max_size=0, bgnorm=True, out_of_bounds=False, split=100)
     ff.Image.value, ff.Channel.value, ff.Threshold.value, ff.Size.value = image.name, 1, 200, (50, 0)
     ff.bgnorm.value, ff.out_of_bounds.value, ff.Split.value = True, False, 100
@@ -853,12 +859,17 @@ def test_find_foci_whole_image(app):  # Find foci with Objects None: the whole i
     layers = pipeline.result_layers(steps)
     assert layers["Foci"].parent is None
     assert not [table for table in pipeline._default_tables(layers) if table.key.startswith("Foci_per")]
-    assert ff.Objects.value == "None" and list(ff.Objects.choices) == [foci.name, "None"]  # a foci layer: not chosen
-    # the first objects to search in (not foci) become Objects' choice; None stays, last
+    assert ff.Objects.value == "None" and list(ff.Objects.choices) == [foci.name, "None"]  # the user's choice kept
+    # with nothing chosen, the first objects to search in become Objects' choice (a foci layer never does)
     viewer.layers.remove(foci)
+    assert ff.Objects.value == "None"
+    ff.Objects.native.setCurrentIndex(-1)  # nothing chosen (as at the start)
+    app.module.update_buttons()
+    assert not ff.call_button.enabled
     fn.Image.value, fn.Channel.value = image.name, 0
     fn(); wait(0.1)
     assert ff.Objects.value == viewer.layers[-1].name and list(ff.Objects.choices) == [ff.Objects.value, "None"]
+    assert ff.call_button.enabled and fp.call_button.enabled
     for layer in list(viewer.layers)[1:]:  # as the tests before found it: the first image only
         viewer.layers.remove(layer)
     for key, value in before.items():
