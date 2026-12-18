@@ -162,7 +162,7 @@ class StepType:  # an image analysis panel (made by immersa.py, group 12) or a d
     enabled_by: dict = None   # setting -> tick box: the setting is greyed out while the tick box is off (link_enabled)
     check: object = None      # data steps: check(settings) -> problems with the other settings, e.g. nothing ticked
     tables: object = None     # data steps: tables(step, results) -> the _Tables it adds (group 5)
-    tooltip: str = ""         # what it does, shown on its header in the pipeline window
+    tooltip: str = ""         # a few words on what it does: its header's tooltip (pipeline window, main window)
 
 @dataclass
 class Step:  # one step of a pipeline: what it runs, the name of its result and its settings
@@ -500,7 +500,7 @@ class _PipelineStep:  # one step in the pipeline window: a divider, its arrow an
         self.arrow = QPushButton()
         self.arrow.setFixedWidth(28)
         self.arrow.setStyleSheet("font-weight: bold; padding: 5px;")
-        self.arrow.setToolTip("show or hide this step's settings")
+        self.arrow.setToolTip("Show or hide settings")
         self.arrow.clicked.connect(lambda: self.set_expanded(not self.settings.native.isVisible()))
         self.header = _header("", highlight)
         header_row = QHBoxLayout()
@@ -514,19 +514,19 @@ class _PipelineStep:  # one step in the pipeline window: a divider, its arrow an
         layout.addWidget(self.settings.native)
         self.set_expanded(expanded)
         # each input's tooltip while it isn't flagged
-        self.input_tips = {key: self.settings[key].tooltip or "the result of a step above to work on"
+        self.input_tips = {key: self.settings[key].tooltip or "Result to work on"
                            for key in step_type.inputs}
         if IMAGE in self.settings.asdict():
             self.settings[IMAGE].choices = ["each image"]
             self.settings[IMAGE].enabled = False
-            self.settings[IMAGE].tooltip = "the pipeline runs on each image of the folder chosen in Batch analyse"
+            self.settings[IMAGE].tooltip = "Each image in the image folder"
         for key, value in settings.items():
             if key == CHANNEL:
                 self.settings[key].choices = list(range(max(n_channels, value + 1)))
             self.settings[key].value = value
         if step_type.result_name:
             self.settings[NAME].value = name
-            self.settings[NAME].tooltip = "the name of this step's result, by which the steps below choose it"
+            self.settings[NAME].tooltip = "Name of this step's result"
         link_enabled(self.settings, step_type.enabled_by)
 
     def set_expanded(self, expanded):  # shows (or hides) the settings; the arrow as the main window's: ▼ or ▶
@@ -570,8 +570,7 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
             halves_layout.addWidget(_scroll_area(self._function_list(types)), 1)  # 1: equal heights
         self._add_button = QPushButton("Add")
         self._add_button.setEnabled(False)
-        self._add_button.setToolTip("add the selected function to its half: above the selected step if it is in that "
-                                    "half, else at the bottom of the half")
+        self._add_button.setToolTip("Add the selected function")
         self._add_button.clicked.connect(self._add)
         left = self._column(None, halves, [None, self._add_button])
 
@@ -593,9 +592,11 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
         self._steps_area = _scroll_area(steps)
         self._remove_button = QPushButton("Remove")
         self._remove_button.setEnabled(False)
-        self._remove_button.setToolTip("remove the selected step (and its result, if it makes one)")
+        self._remove_button.setToolTip("Remove the selected step")
         self._remove_button.clicked.connect(self._remove)
         load_button, save_button = QPushButton("Load"), QPushButton("Save")
+        load_button.setToolTip("Load a saved pipeline")
+        save_button.setToolTip("Save this pipeline")
         load_button.clicked.connect(self._load)
         save_button.clicked.connect(self._save)
         right = self._column("Pipeline", self._steps_area, [self._remove_button, None, load_button, save_button])
@@ -801,8 +802,7 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
                         widget.native.setCurrentIndex(-1)  # shown empty
                     unset = step.refs[key] is None
                     widget.native.setStyleSheet(f"border: 1px solid {FLAG_COLOUR};" if unset else "")
-                    widget.tooltip = (f"choose the result of a step above: {_setting_label(step.type, key)} isn't "
-                                      f"chosen" if unset else step.input_tips[key])
+                    widget.tooltip = "Not chosen: choose a result above" if unset else step.input_tips[key]
                 for setting, key in (step.type.parent_only or {}).items():
                     allowed = step.refs[key] is not None and _may_have_parent(step.refs[key])
                     if not allowed:
@@ -992,39 +992,32 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
         grid = QGridLayout(self.native)
         edit, load = QPushButton("Edit pipeline"), QPushButton("Load pipeline")
         self._select_button = QPushButton("Select images")
-        edit.setToolTip("open the pipeline window, to make or change a pipeline and save it")
-        load.setToolTip("choose a saved pipeline (.json) to run")
+        edit.setToolTip("Make or change a pipeline")
+        load.setToolTip("Load a saved pipeline")
         edit.clicked.connect(self._edit)
         load.clicked.connect(self._load)
         self._select_button.clicked.connect(self._select_images)
         self._harmony_box = QCheckBox("Harmony archive")
-        self._harmony_box.setToolTip("tick to analyse a Harmony 5.x archive directly: each field of each well is an "
-                                     "image, read from the archive's planes, and each well a sample. Untick for a "
-                                     "folder of .tif / .tiff images")
+        self._harmony_box.setToolTip("Image folder is a Harmony archive")
         self._harmony_box.toggled.connect(self._harmony_toggled)
         self._pipeline_label = QElidingLabel("No pipeline chosen")
         self._images_label = QElidingLabel("No image folder chosen")
         self._run_button = QPushButton("Run!")
         self._run_button.setEnabled(False)
-        self._run_button.setToolTip("run the pipeline on every image of the folder or archive (needs both chosen). The "
-                                    "tables are saved in a folder named after the pipeline in the image folder (or "
-                                    "archive folder), their names ending in _<pipeline>_<date>_<time>, with the "
-                                    "pipeline as run")
+        self._run_button.setToolTip("Run the pipeline on every image")
         self._run_button.clicked.connect(self._run)
         total, start = harmony.thread_counts()
         self._threads = QSpinBox()
         self._threads.setRange(1, total)
         self._threads.setValue(start)
-        self._threads.setToolTip("how many images are analysed at once, each on one thread. Each thread holds its "
-                                 "image and results: about 1 GB for 4 channels of 10 x 2160 x 2160, so too many "
-                                 "threads can run out of memory. The run warns if the computer's memory runs low")
+        self._threads.setToolTip("Images analysed at once")
         threads_row = QHBoxLayout()
         for widget in (QLabel("Threads:"), self._threads, QLabel(f"/ {total}")):
             threads_row.addWidget(widget)
         threads_row.addStretch()
         # View images (unticked) or the archive options (ticked), in the same row: only one is shown (_harmony_toggled)
         self._view_button = QPushButton("View images")
-        self._view_button.setToolTip("list the folder's images, to open some in napari (as File > Open does)")
+        self._view_button.setToolTip("Open images from the image folder")
         self._view_button.clicked.connect(self._view_images)
         self._view_button.setEnabled(False)  # until a folder with images is chosen
         grid.addWidget(edit, 0, 0)
@@ -1044,9 +1037,8 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
         grid = QGridLayout(self._options)
         grid.setContentsMargins(0, 0, 0, 0)
         self._edit_layout, self._load_layout = QPushButton("Edit layout"), QPushButton("Load layout")
-        self._edit_layout.setToolTip("open the layout window, to name the archive's plates and wells and leave "
-                                       "wells out, and save it as a layout file")
-        self._load_layout.setToolTip("choose a saved layout (.csv) for the archive")
+        self._edit_layout.setToolTip("Name plates and wells, leave wells out")
+        self._load_layout.setToolTip("Load a saved layout")
         self._edit_layout.clicked.connect(self._archive.edit_layout)
         self._load_layout.clicked.connect(self._archive.load_layout)
         self._layout_label = QElidingLabel()
@@ -1138,8 +1130,7 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
         self._image_folder = None
         if archive.reading:
             self._images_label.setText(archive.reading_text())  # updated every 250 ms while reading
-            self._images_label.setToolTip(f"{archive.reading}: the layout buttons and Run! are available once it is "
-                                          f"read")
+            self._images_label.setToolTip(archive.reading)
         elif archive.folder:
             if archive.totals()[2]:  # any images
                 self._image_folder = archive.folder
@@ -1156,10 +1147,7 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
         self._options.setVisible(ticked)
         if ticked and self._images_window is not None:
             self._images_window.hide()
-        self._select_button.setToolTip(
-            "choose a Harmony 5.x archive: the archive folder (which holds 'hs'), its hs folder or a measurement "
-            "folder" if ticked else
-            "choose the folder of images to run the pipeline on: each .tif / .tiff file directly in it")
+        self._select_button.setToolTip("Select a Harmony archive" if ticked else "Select folder containing images")
         if not self._chosen_folder:
             self._show_harmony()
         elif ticked:
@@ -1233,15 +1221,17 @@ class ImagesWindow(QWidget):  # View images' window: a folder's images listed by
         self.resize(380, 480)
         self._filter = QLineEdit()
         self._filter.setPlaceholderText("Filter by name")
+        self._filter.setToolTip("Show only matching file names")
         self._filter.setClearButtonEnabled(True)
         self._filter.textChanged.connect(self._filter_list)
         self._list = QListWidget()
         self._list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)  # Ctrl / Shift for several
+        self._list.setToolTip("Images in the folder (Ctrl / Shift: several)")
         self._list.itemSelectionChanged.connect(self._update_add)
         self._list.itemDoubleClicked.connect(lambda item: self._add([item.data(Qt.ItemDataRole.UserRole)]))
         self._status = QLabel()
         self._add_button = QPushButton("Add")
-        self._add_button.setToolTip("open the images chosen in napari, as File > Open does (double-click: one image)")
+        self._add_button.setToolTip("Open the selected images")
         self._add_button.clicked.connect(self._add_chosen)
         close = QPushButton("Close")
         close.clicked.connect(self.hide)
@@ -1675,7 +1665,7 @@ class BatchRun(QWidget):  # the progress window, which also runs the pipeline on
         self._log.setReadOnly(True)
         self._log.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
         self._button = QPushButton("Stop")
-        self._button.setToolTip("start no more images; those being analysed stop after their current step")
+        self._button.setToolTip("Stop after the images being analysed")
         self._button.clicked.connect(self._button_clicked)
         layout = QGridLayout(self)
         layout.addWidget(self._count_label, 0, 0)
@@ -1826,7 +1816,7 @@ class BatchRun(QWidget):  # the progress window, which also runs the pipeline on
         self._saving = True
         self._button.setText("Saving...")
         self._button.setEnabled(False)
-        self._button.setToolTip("the tables are being written")
+        self._button.setToolTip("Saving the tables")
         self._log_line("Saving the tables...")
         self._finish = self._save(self._output.finish, not self._state.stop.is_set())
 
@@ -2047,16 +2037,12 @@ def _channel_intensity_settings(Layer: str, Channel: int = 0, Sum: bool = False,
     pass
 
 CHANNEL_INTENSITY_OPTIONS = dict(  # Calculate intensity's widget options
-    Layer={"widget_type": "ComboBox", "choices": [], "tooltip": "the result whose objects are measured"},
-    Channel={"widget_type": "ComboBox", "choices": list(range(CHANNEL_CHOICES)),
-             "tooltip": "the channel measured, numbered as in the panels' Channel"},
-    Sum={"tooltip": "sum of the channel over each object's voxels -> sum_channel<#>_per_<result>.csv"},
-    Median={"tooltip": "median of the channel in each object -> median_channel<#>_per_<result>.csv"},
-    Mean={"tooltip": "mean of the channel in each object -> mean_channel<#>_per_<result>.csv"},
-    bgnorm={"label": "Background normalise",
-            "tooltip": "subtract each object's background first: its parent object's median in this channel, "
-                       "without the voxels of this result's objects. Only for results of Find foci (their parent is "
-                       "Find foci's Objects). The file names end in _bgnorm"},
+    Layer={"widget_type": "ComboBox", "choices": [], "tooltip": "Result to measure"},
+    Channel={"widget_type": "ComboBox", "choices": list(range(CHANNEL_CHOICES)), "tooltip": "Image channel to measure"},
+    Sum={"tooltip": "Sum intensity of each object"},
+    Median={"tooltip": "Median intensity of each object"},
+    Mean={"tooltip": "Mean intensity of each object"},
+    bgnorm={"label": "Background normalise", "tooltip": "Subtract each object's background (foci results only)"},
 )
 
 def _check_channel_intensity(settings):  # Calculate intensity: at least one of Sum, Median and Mean ticked
@@ -2076,15 +2062,10 @@ def _morphology_settings(Layer: str, Outline: bool = True, Roundness: bool = Tru
     pass
 
 MORPHOLOGY_OPTIONS = dict(  # Calculate morphology's widget options
-    Layer={"widget_type": "ComboBox", "choices": [], "tooltip": "the result whose objects are measured"},
-    Outline={"tooltip": "Area (pixels the outline covers), Perimeter, Equivalent diameter (of a circle with that area) "
-                        "and Z slices (how many the object spans)"},
-    Roundness={"tooltip": "Circularity (4π x area / perimeter², 1 for a circle; small objects can go above 1), "
-                          "Solidity (area / convex hull area, low for lobed or notched outlines) and Extent (area / "
-                          "bounding box area)"},
-    Lengths={"tooltip": "Max length and Min width (the largest and smallest calliper widths of the outline's pixel "
-                        "edges, Feret's diameters), Major and Minor axis (of the ellipse with the same second "
-                        "moments) and Aspect ratio (major / minor axis)"},
+    Layer={"widget_type": "ComboBox", "choices": [], "tooltip": "Result to measure"},
+    Outline={"tooltip": "Area, perimeter, diameter and z slices"},
+    Roundness={"tooltip": "Circularity, solidity and extent"},
+    Lengths={"tooltip": "Lengths, widths, axes and aspect ratio"},
 )
 
 def _check_morphology(settings):  # Calculate morphology: at least one group of features ticked
@@ -2103,11 +2084,9 @@ def _foci_counts_settings(Foci: str, Thresholds: str = "1, 5, 10", Histogram: bo
     pass
 
 FOCI_COUNTS_OPTIONS = dict(  # Foci counts' widget options
-    Foci={"widget_type": "ComboBox", "choices": [],
-          "tooltip": "a result of Find foci: its foci are counted in each object of its parent (Find foci's Objects)"},
-    Thresholds={"tooltip": "whole numbers separated by commas: for each N, the % of objects with at least N foci "
-                           "-> <foci>_thresholds_per_<objects>.csv. Empty: no thresholds table"},
-    Histogram={"tooltip": "how many objects have 0, 1, 2, ... foci, and as a % -> <foci>_histogram_per_<objects>.csv"},
+    Foci={"widget_type": "ComboBox", "choices": [], "tooltip": "Foci to count in their objects"},
+    Thresholds={"tooltip": "% of objects with at least N foci, e.g. 1, 5, 10"},
+    Histogram={"tooltip": "Objects with 0, 1, 2, ... foci"},
 )
 
 def _threshold_levels(text):  # '1, 5, 10' -> [1, 5, 10] (sorted, no repeats); [] if empty; None if not whole numbers
@@ -2143,11 +2122,8 @@ def _colocalisation_settings(Foci_A: str, Foci_B: str):  # Colocalisation's sett
     pass
 
 COLOCALISATION_OPTIONS = dict(  # Colocalisation's widget options
-    Foci_A={"label": "Foci A", "widget_type": "ComboBox", "choices": [],
-            "tooltip": "a result of Find foci: the table has a row for each object of its parent"},
-    Foci_B={"label": "Foci B", "widget_type": "ComboBox", "choices": [],
-            "tooltip": "another result of Find foci, compared with Foci A (its foci are counted in Foci A's parent's "
-                       "objects)"},
+    Foci_A={"label": "Foci A", "widget_type": "ComboBox", "choices": [], "tooltip": "First foci to compare"},
+    Foci_B={"label": "Foci B", "widget_type": "ComboBox", "choices": [], "tooltip": "Second foci to compare"},
 )
 
 def _check_colocalisation(settings):  # Colocalisation: Foci A and B not the same result
@@ -2169,20 +2145,17 @@ DATA_STEP_TYPES = (  # the data analysis steps, in the order the pipeline window
     StepType(key="channel_intensity", title="CALCULATE INTENSITY", panel=_channel_intensity_settings,
              options=CHANNEL_INTENSITY_OPTIONS, inputs=("Layer",), parent_only={"bgnorm": "Layer"},
              check=_check_channel_intensity, tables=_channel_intensity_tables,
-             tooltip="the sum, median and / or mean of a channel in each object of a result: a table for each, with "
-                     "a column per sample"),
+             tooltip="Intensity of each object"),
     StepType(key="morphology", title="CALCULATE MORPHOLOGY", panel=_morphology_settings, options=MORPHOLOGY_OPTIONS,
              inputs=("Layer",), check=_check_morphology, tables=_morphology_tables,
-             tooltip="the shape of each object of a result, from its outline seen from above (every pixel it covers "
-                     "in any z slice): a row per object"),
+             tooltip="Shape of each object"),
     StepType(key="foci_counts", title="FOCI COUNTS", panel=_foci_counts_settings, options=FOCI_COUNTS_OPTIONS,
              inputs=("Foci",), needs_parent=("Foci",), check=_check_foci_counts, tables=_foci_counts_tables,
-             tooltip="for each sample, the % of objects with at least N foci, and how many objects have 0, 1, 2, "
-                     "... foci"),
+             tooltip="Foci per object, by sample"),
     StepType(key="colocalisation", title="COLOCALISATION", panel=_colocalisation_settings,
              options=COLOCALISATION_OPTIONS, inputs=("Foci_A", "Foci_B"), needs_parent=("Foci_A", "Foci_B"),
              check=_check_colocalisation, tables=_colocalisation_tables,
-             tooltip="for each object, how many foci of one result share a voxel with a focus of another, both ways"),
+             tooltip="Foci of two results that overlap"),
 )
 
 def _measure_properties(name, measures):  # <result>_properties columns of one image

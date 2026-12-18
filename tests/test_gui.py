@@ -1206,7 +1206,7 @@ def test_harmony_several_plates(app):  # Ctrl / Shift-click plates: one grid; na
     QTest.mouseClick(head_b, Qt.MouseButton.LeftButton, ctrl); wait(0.1)  # Plate A was selected: now A and B
     assert window._plates == [a, b] and head_a.isChecked() and head_b.isChecked() and not head_t.isChecked()
     assert window._title.text() == "2 plates: 5 wells imaged" and (grid.rows, grid.columns) == (16, 24)
-    assert not window._view_button.isEnabled() and "select one plate" in window._view_box.toolTip()
+    assert not window._view_button.isEnabled() and "Select one plate" in window._view_box.toolTip()
     grid_click(grid, row=2, where="row")  # row B: A's B1 and B2, and B's B3
     assert grid.selection == {"r02c01", "r02c02", "r02c03"}
     type_into(window._parts[0], "treated")

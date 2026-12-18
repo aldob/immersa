@@ -1345,8 +1345,7 @@ class LayoutWindow(QWidget):  # the layout window: plates (left), the selected p
         scroll.setWidget(plate_list)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         self._plate_name = QLineEdit()
-        self._plate_name.setToolTip("the selected plates' name, in their images' names (empty: each one's Harmony "
-                                    "name). Plates can share a name: their wells' images are then named together")
+        self._plate_name.setToolTip("Plate name used in image names (empty: Harmony's)")
         self._plate_name.editingFinished.connect(self._rename_plate)
         left = QWidget()
         left_layout = QVBoxLayout(left)
@@ -1363,8 +1362,7 @@ class LayoutWindow(QWidget):  # the layout window: plates (left), the selected p
         # is cut short in the box, but not in the list)
         self._view_box.setMinimumContentsLength(6)
         self._view_box.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self._view_button.setToolTip("add the chosen image to napari's viewer, flatfield corrected as it is analysed "
-                                     "(every timepoint of a time series)")
+        self._view_button.setToolTip("Add the image to the viewer")
         self._view_button.clicked.connect(self._view)
         self._view_entries = []  # viewable_fields' entries behind the dropdown's labels
         self._viewing = None  # the image name being read; None when none
@@ -1380,6 +1378,7 @@ class LayoutWindow(QWidget):  # the layout window: plates (left), the selected p
             title_row.addWidget(self._view_box)
             title_row.addWidget(self._view_button)
         self._grid = PlateGrid(self._highlight)
+        self._grid.setToolTip("Click wells to select them (Ctrl / Shift: several)")
         self._grid.selection_changed.connect(self._refresh)
         self._parts = []
         parts_row = QHBoxLayout()
@@ -1388,21 +1387,18 @@ class LayoutWindow(QWidget):  # the layout window: plates (left), the selected p
             if i:
                 parts_row.addWidget(QLabel("_"))
             box = QLineEdit()
-            box.setToolTip(f"part {i + 1} of the selected wells' names: Enter sets it for every selected well. The "
-                           f"parts that aren't empty are joined with _ (all empty: the well's Harmony name)")
+            box.setToolTip(f"Part {i + 1} of the selected wells' names (Enter to set)")
             box.editingFinished.connect(partial(self._set_part, i))
             parts_row.addWidget(box, 1)
             self._parts.append(box)
         self._exclude_button = QPushButton("Exclude all")
-        self._exclude_button.setToolTip("leave the selected wells out (red), or with none selected every well of the "
-                                        "plate; Include puts them back")
+        self._exclude_button.setToolTip("Leave the selected wells out, or put them back")
         self._exclude_button.clicked.connect(self._exclude)
         self._counts = QLabel()
         load, save, close = QPushButton("Load"), QPushButton("Save"), QPushButton("Close")
-        load.setToolTip("read a layout file into the window; it becomes the panel's layout")
-        save.setToolTip("write the window's layout to a file (.csv, one grid of well names per plate); it becomes the "
-                        "panel's layout")
-        close.setToolTip("hide the window; changes not saved stay in it, but aren't used")
+        load.setToolTip("Load a saved layout")
+        save.setToolTip("Save this layout")
+        close.setToolTip("Close (changes not saved aren't used)")
         load.clicked.connect(self._load)
         save.clicked.connect(self._save)
         close.clicked.connect(self.close)
@@ -1532,9 +1528,7 @@ class LayoutWindow(QWidget):  # the layout window: plates (left), the selected p
             return
         one = len(self._plates) == 1  # the list's labels name wells, not plates: one plate's images only
         entries = viewable_fields(self.plates, self._layout, self._plates[0], self._grid.selection) if one else []
-        self._view_box.setToolTip("the images of the selected wells, by well and number (excluded wells' too, in "
-                                  "red); hover over one in the list for its name" if one else
-                                  "select one plate to view its images")
+        self._view_box.setToolTip("Image to view, by well and number" if one else "Select one plate to view images")
         labels = [label for label, *_ in entries]
         if labels != [self._view_box.itemText(i) for i in range(self._view_box.count())]:
             chosen = self._view_box.currentText()
@@ -2092,29 +2086,23 @@ class CompilePanel:  # the Harmony compile panel; .native is its Qt widget, as f
         self._archive.changed.connect(self._show_archive)
         grid = QGridLayout(self.native)
         select = QPushButton("Select archive")
-        select.setToolTip("choose a Harmony 5.x archive folder (the folder holding 'hs'), its hs folder, or one "
-                          "measurement folder")
+        select.setToolTip("Select a Harmony archive")
         select.clicked.connect(self._select_archive)
         self._archive_label = QElidingLabel("No archive chosen")
         self._edit, self._load = QPushButton("Edit layout"), QPushButton("Load layout")
-        self._edit.setToolTip("open the layout window, to name the archive's plates and wells and leave wells out, "
-                                "and save it as a layout file")
-        self._load.setToolTip("choose a saved layout (.csv) for the archive")
+        self._edit.setToolTip("Name plates and wells, leave wells out")
+        self._load.setToolTip("Load a saved layout")
         self._edit.clicked.connect(self._archive.edit_layout)
         self._load.clicked.connect(self._archive.load_layout)
         self._layout_label = QElidingLabel()
         self._compile_button = QPushButton("Compile!")
-        self._compile_button.setToolTip("write each field of each well used as one OME-TIFF file, named <well name>_"
-                                        "<plate name>_<n>.tiff, in the archive's hs folder. The folder then becomes "
-                                        "Batch analyse's image folder")
+        self._compile_button.setToolTip("Save each field as an OME-TIFF in hs")
         self._compile_button.clicked.connect(self._compile)
         total, start = thread_counts()
         self._threads = QSpinBox()
         self._threads.setRange(1, total)
         self._threads.setValue(start)
-        self._threads.setToolTip("how many fields are written at once, each on one thread. Each thread holds its "
-                                 "field: about 0.4 GB for 4 channels of 10 x 2160 x 2160. The compile warns if the "
-                                 "computer's memory runs low")
+        self._threads.setToolTip("Fields saved at once")
         threads_row = QHBoxLayout()
         for widget in (QLabel("Threads:"), self._threads, QLabel(f"/ {total}")):
             threads_row.addWidget(widget)
@@ -2140,8 +2128,7 @@ class CompilePanel:  # the Harmony compile panel; .native is its Qt widget, as f
         archive = self._archive
         if archive.reading:
             self._archive_label.setText(archive.reading_text())  # updated every 250 ms while reading
-            self._archive_label.setToolTip(f"{archive.reading}: the layout buttons and Compile! are available once it "
-                                           f"is read")
+            self._archive_label.setToolTip(archive.reading)
         elif archive.folder:
             self._archive_label.setText(archive.totals_text())
             self._archive_label.setToolTip(archive.folder)
@@ -2229,7 +2216,7 @@ class CompileRun(QWidget):  # the progress window, which also writes the fields'
         self._log.setReadOnly(True)
         self._log.setFont(QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont))
         self._button = QPushButton("Stop")
-        self._button.setToolTip("start no more files; those being written are finished")
+        self._button.setToolTip("Stop after the files being saved")
         self._button.clicked.connect(self._button_clicked)
         layout = QGridLayout(self)
         layout.addWidget(self._count_label, 0, 0)

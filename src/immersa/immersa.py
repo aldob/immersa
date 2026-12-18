@@ -2367,11 +2367,12 @@ def _reflect(i, n):  # index i mirrored into 0..n-1, as scipy.ndimage's 'reflect
 # which it starts on until a labels layer other than foci appears. The Size settings are SizeRange widgets ('min - max',
 # 0 for no limit, large numbers as 1e6), defined first because the panels' decorators use it. Each panel's widget
 # options (its @magicgui arguments other than the button) are kept in a dict, FIND_NUCLEI_OPTIONS and so on, so that the
-# pipeline window can make the same widgets without the button (group 12). Each panel sits under a header button (made
-# in RUN) that shows or hides it; the fourth and fifth panels, Batch analyse and Harmony compile, are made by
-# immersa_pipeline_tools.py and immersa_harmony_tools.py. A result layer takes the z, y and x scale and units of the
-# layer it was made from (its image, or for Pad objects the objects layer: _mask_scale), so it lines up with it, in µm
-# where that is (see LAYER INFORMATION). PANEL_WIDTH and SIZE_BOX_WIDTH below set the widths.
+# pipeline window can make the same widgets without the button (group 12); each setting's tooltip there is a few words.
+# Each panel sits under a header button (made in RUN) that shows or hides it, its tooltip its step type's (group 12);
+# the fourth and fifth panels, Batch analyse and Harmony compile, are made by immersa_pipeline_tools.py and
+# immersa_harmony_tools.py. A result layer takes the z, y and x scale and units of the layer it was made from (its
+# image, or for Pad objects the objects layer: _mask_scale), so it lines up with it, in µm where that is (see LAYER
+# INFORMATION). PANEL_WIDTH and SIZE_BOX_WIDTH below set the widths.
 #
 # FLOW (in call order)
 #   Find nuclei click -> find_nuclei_widget(settings)
@@ -2472,22 +2473,17 @@ class SizeRange(ValuedContainerWidget):  # 'min - max' number boxes used as one 
         self._max = value
         self.set_value(self._numbers)
 
-FIND_NUCLEI_OPTIONS = dict(  # Find nuclei panel's widget options
-    Image={"widget_type": "ComboBox", "choices": []},
-    Channel={"widget_type": "ComboBox", "choices": []},
-    Threshold={"min": 0, "max": 1000000000, "step": 1, "value": 200},
+FIND_NUCLEI_OPTIONS = dict(  # Find nuclei panel's widget options (tooltips: a few words each)
+    Image={"widget_type": "ComboBox", "choices": [], "tooltip": "Image to analyse"},
+    Channel={"widget_type": "ComboBox", "choices": [], "tooltip": "Image channel to analyse"},
+    Threshold={"min": 0, "max": 1000000000, "step": 1, "value": 200, "tooltip": "Minimum intensity for nuclei"},
     Size={"widget_type": SizeRange, "value": (3000, 1000000),
-          "tooltip": "smallest - largest nucleus in voxels (holes included), 0 for no limit, 1e6 for 1,000,000. "
-                     "The smallest is "
-                     "also the smallest piece Split nuclei splits off. A small minimum is slower: seeds are "
-                     "looked for on a finer grid"},
-    name_user={"label": "Name", "widget_type": "LineEdit", "value": "Auto"},
-    remove_edges={"label": "Remove Edges", "widget_type": "CheckBox", "value": True},
+          "tooltip": "Size range for nuclei, in voxels (0: no limit)"},
+    name_user={"label": "Name", "widget_type": "LineEdit", "value": "Auto", "tooltip": "Name of the result layer"},
+    remove_edges={"label": "Remove Edges", "widget_type": "CheckBox", "value": True,
+                  "tooltip": "Remove nuclei touching the image's edges"},
     Split={"label": "Split (0-100)", "min": 0, "max": 100, "step": 1, "value": 0,
-           "tooltip": "0: off. 1-100: split touching nuclei at a second threshold, between the threshold and each "
-                      "nucleus' brightest voxel: (setting / 100)^2 of the way, so 1 = 0.01%, 10 = 1%, 30 = 9%, "
-                      "50 = 25%, 70 = 49%. A nucleus with 2 or more pieces of at least Min size above it is split "
-                      "and the pieces flooded back out to fill it."},
+           "tooltip": "Split touching nuclei (0: off)"},
 )
 
 @magicgui(call_button="Find nuclei", **FIND_NUCLEI_OPTIONS)
@@ -2505,27 +2501,19 @@ def find_nuclei_widget(Image: str, Channel: str, Threshold: int = 200,  # Find n
     finally:
         find_nuclei_widget.enabled = True  # re-enabled even if the analysis fails
 
-FIND_FOCI_OPTIONS = dict(  # Find foci panel's widget options
-    Image={"widget_type": "ComboBox", "choices": []},
-    Channel={"widget_type": "ComboBox", "choices": []},
-    Objects={"widget_type": "ComboBox", "choices": []},
+FIND_FOCI_OPTIONS = dict(  # Find foci panel's widget options (tooltips: a few words each)
+    Image={"widget_type": "ComboBox", "choices": [], "tooltip": "Image to analyse"},
+    Channel={"widget_type": "ComboBox", "choices": [], "tooltip": "Image channel to analyse"},
+    Objects={"widget_type": "ComboBox", "choices": [], "tooltip": "Objects to find foci in (None: whole image)"},
     bgnorm={"label": "Background normalise", "widget_type": "CheckBox", "value": True,
-            "tooltip": "subtract each object's background before the threshold: its median intensity, taken "
-                       "again without the foci found the first time"},
+            "tooltip": "Subtract each object's background"},
     out_of_bounds={"label": "Out of bounds", "widget_type": "CheckBox", "value": False,
-                   "tooltip": "let foci found inside an object carry on outside it, through the voxels outside "
-                              "every object that are above the threshold (with Background normalise, less the "
-                              "background of the object they came from). Size is that of the whole focus"},
+                   "tooltip": "Let foci extend outside their object"},
     Split={"label": "Split (0-100)", "min": 0, "max": 100, "step": 1, "value": 100,
-           "tooltip": "0: off (quicker). 1-100: split a focus where it breaks into separate peaks as the "
-                      "threshold is raised, if the dip between them is deep enough: the dip must reach at least "
-                      "(100 - setting)% of the way down from the peak to the threshold. 100 splits at every dip, "
-                      "50 needs the dip to go halfway down, 20 needs it to go 80% of the way"},
-    Threshold={"min": 0, "max": 1000000000, "step": 1, "value": 200},
-    Size={"widget_type": SizeRange, "value": (50, 0),
-          "tooltip": "smallest - largest focus in voxels, 0 for no limit, 1e4 for 10,000. The smallest is also "
-                     "the smallest piece a focus is split into; the largest is tested after splitting"},
-    name_user={"label": "Name", "widget_type": "LineEdit", "value": "Auto"},
+           "tooltip": "Split foci with several peaks (0: off)"},
+    Threshold={"min": 0, "max": 1000000000, "step": 1, "value": 200, "tooltip": "Minimum intensity for foci"},
+    Size={"widget_type": SizeRange, "value": (50, 0), "tooltip": "Size range for foci, in voxels (0: no limit)"},
+    name_user={"label": "Name", "widget_type": "LineEdit", "value": "Auto", "tooltip": "Name of the result layer"},
 )
 
 @magicgui(call_button="Find foci", **FIND_FOCI_OPTIONS)
@@ -2556,22 +2544,15 @@ def find_foci_widget(Image: str, Channel: str, Objects: str, Threshold: int = 20
     finally:
         find_foci_widget.enabled = True  # re-enabled even if the analysis fails
 
-PAD_OBJECTS_OPTIONS = dict(  # Pad objects panel's widget options
-    Objects={"widget_type": "ComboBox", "choices": [],
-             "tooltip": "a layer made by Find nuclei, Find foci or Pad objects"},
-    Pixels={"min": 0, "max": 1000, "step": 1, "value": 5,
-            "tooltip": "how far to grow each object in y and x, in pixels (each z slice on its own). Objects "
-                       "closer than twice this meet halfway. 0: no padding (e.g. to merge touching objects only)"},
+PAD_OBJECTS_OPTIONS = dict(  # Pad objects panel's widget options (tooltips: a few words each)
+    Objects={"widget_type": "ComboBox", "choices": [], "tooltip": "Objects to pad"},
+    Pixels={"min": 0, "max": 1000, "step": 1, "value": 5, "tooltip": "Pixels to grow each object by"},
     included={"label": "Include object", "widget_type": "CheckBox", "value": True,
-              "tooltip": "on: each object plus its padding. off: the padding only (a ring around each object)"},
-    merge={"label": "Merge objects", "widget_type": "CheckBox", "value": False,
-           "tooltip": "merge padded objects that touch (in x, y or z), so objects closer than twice Pixels merge "
-                      "(with Pixels 0, objects that already touch). A merged object takes the smallest label of its "
-                      "group"},
+              "tooltip": "Keep the objects, not just the ring around them"},
+    merge={"label": "Merge objects", "widget_type": "CheckBox", "value": False, "tooltip": "Merge objects that touch"},
     Contact={"label": "Contact (1-100)", "min": 1, "max": 100, "step": 1, "value": 1,
-             "tooltip": "how much two objects must touch to merge: the faces they share as a share of the smaller "
-                        "one's surface. 1: any contact; 50: about half its surface; 100: all of it"},
-    name_user={"label": "Name", "widget_type": "LineEdit", "value": "Auto"},
+             "tooltip": "How much objects must touch to merge"},
+    name_user={"label": "Name", "widget_type": "LineEdit", "value": "Auto", "tooltip": "Name of the result layer"},
 )
 
 @magicgui(call_button="Pad objects", **PAD_OBJECTS_OPTIONS)
@@ -2716,13 +2697,13 @@ def _batch_pad_objects(image, results, settings):  # Pad objects step on one ima
 
 STEP_TYPES = (  # the image steps a pipeline can have, in the order the pipeline window lists them
     pipeline.StepType(key='find_nuclei', title='FIND NUCLEI', panel=find_nuclei_widget, options=FIND_NUCLEI_OPTIONS,
-                      result_name='Nuclei', run=_batch_find_nuclei),
+                      result_name='Nuclei', run=_batch_find_nuclei, tooltip="Find nuclei in one channel"),
     pipeline.StepType(key='find_foci', title='FIND FOCI', panel=find_foci_widget, options=FIND_FOCI_OPTIONS,
                       result_name='Foci', run=_batch_find_foci, inputs=('Objects',), parent='Objects',
-                      none_allowed=('Objects',)),
+                      none_allowed=('Objects',), tooltip="Find foci in one channel, inside objects"),
     pipeline.StepType(key='pad_objects', title='PAD OBJECTS', panel=pad_objects_widget, options=PAD_OBJECTS_OPTIONS,
                       result_name='Padded', run=_batch_pad_objects, inputs=('Objects',), channel_from='Objects',
-                      enabled_by={'Contact': 'merge'}),
+                      enabled_by={'Contact': 'merge'}, tooltip="Grow objects outwards, or keep the ring around them"),
 )
 
 
@@ -3233,9 +3214,12 @@ def main(images=(), on_ready=None):  # starts Immersa: napari with the panels do
     container = QWidget()
     layout = QVBoxLayout(container)
     layout.setSpacing(10)
-    for title, widget in (("FIND NUCLEI", find_nuclei_widget), ("FIND FOCI", find_foci_widget),
-                          ("PAD OBJECTS", pad_objects_widget), ("BATCH ANALYSE", batch_panel),
-                          ("HARMONY COMPILE", harmony_panel)):
+    tips = {step_type.key: step_type.tooltip for step_type in STEP_TYPES}  # the analysis panels' (the pipeline's too)
+    for title, widget, tip in (("FIND NUCLEI", find_nuclei_widget, tips['find_nuclei']),
+                               ("FIND FOCI", find_foci_widget, tips['find_foci']),
+                               ("PAD OBJECTS", pad_objects_widget, tips['pad_objects']),
+                               ("BATCH ANALYSE", batch_panel, "Run a pipeline on a folder of images"),
+                               ("HARMONY COMPILE", harmony_panel, "Save a Harmony archive as image files")):
         if layout.count():
             # a 1 pixel mid-grey line, seen in light and dark themes (napari's theme hides a plain QFrame line)
             line = QFrame()
@@ -3245,6 +3229,7 @@ def main(images=(), on_ready=None):  # starts Immersa: napari with the panels do
         header = QPushButton()
         header.setCheckable(True)
         header.setStyleSheet("text-align: left; font-weight: bold; padding: 5px;")
+        header.setToolTip(tip)
         header.toggled.connect(partial(_show_panel, header, widget, title))
         _show_panel(header, widget, title, False)
         layout.addWidget(header)
