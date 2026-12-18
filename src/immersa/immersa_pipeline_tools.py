@@ -35,8 +35,8 @@
 #   - an image step's "result" is the label mask it makes, under the step's name; a step can work on the result of any
 #     image step above it. Data steps make tables, not results
 #   - a result's "parent" is the result whose objects it was found in: Find foci's Objects (only Find foci results have
-#     one). A result's "channel" is the one its intensities are measured in: its step's Channel, or for Pad objects
-#     the channel of the result it pads
+#     one, and not with Objects None: found in the whole image). A result's "channel" is the one its intensities are
+#     measured in: its step's Channel, or for Pad objects the channel of the result it pads
 #   - a "sample" is an image's file name without its extension and image number: the number is a whole number at the
 #     end after a last _, - or space (ctrl_10.tif, ctrl-10.tif and ctrl 10.tif are sample 'ctrl'); a name without one
 #     is a sample of its own. Each timepoint of a time series is an image of its own, '<file> [t<k>]', and a sample of
@@ -67,6 +67,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from functools import partial
+from types import SimpleNamespace
 
 import numpy as np
 import tifffile  # reads a .tif's axes, and one timepoint of a time series
@@ -117,8 +118,9 @@ else:  # run as a script by immersa.py, which put this folder on the import path
 #     |- _checked_setting                 each setting's value checked against its type and limits
 #   pipeline_problems(steps)           => what stops the pipeline running: no steps, or a step's problems
 #                                         called where read_pipeline is, and by PipelineWindow._save
-#     |- step_problems                    one step's: an input not the result of an image step above, or without
-#                                         the parent it needs; a setting on that needs a parent; its type's check
+#     |- step_problems                    one step's: an input not the result of an image step above (or None,
+#                                         where allowed), or without the parent it needs; a setting on that needs a
+#                                         parent; its type's check
 #     |- _result_layer                    each image step's result as a _Layer, for the steps below it
 #   step_problems(step, results above) => one step's problems
 #                                         called by pipeline_problems and PipelineWindow._refresh
@@ -128,12 +130,15 @@ else:  # run as a script by immersa.py, which put this folder on the import path
 #                                         called by PipelineWindow._add and _rename
 #   link_enabled(settings, enabled_by) => each setting greyed out while its tick box is off (e.g. Contact: Merge
 #                                         objects); called by _PipelineStep and immersa.py's main
+#   set_choices(dropdown, choices)     => its choices in that order, its value kept; called by PipelineWindow._refresh
+#                                         and immersa.py's update_dropdowns
 
 FILE_KEY = "immersa_pipeline"  # marks a pipeline file; its value is the file format's version
 OLD_FILE_KEYS = ("napari_scipy_pipeline",)  # the marker before the Immersa name: such files are read too
 FILE_VERSION = 2  # 2: data steps (with no name); 1: image steps only
 FILE_FILTER = "Pipeline (*.json)"
 IMAGE, CHANNEL, NAME = "Image", "Channel", "name_user"  # parameter names the steps share (if they have them)
+NO_RESULT = "None"  # an input's value for no result (none_allowed: Find foci's Objects None, the whole image)
 
 class PipelineError(Exception):  # a file that can't be read as a pipeline; the message is for the user
     pass
@@ -149,6 +154,7 @@ class StepType:  # an image analysis panel (made by immersa.py, group 12) or a d
     run: object = None        # image steps: run(image array, results by name, settings) -> label mask (worker threads)
     inputs: tuple = ()        # the settings that each pick the result of an image step above, e.g. ('Objects',)
     parent: str = None        # image steps: the input whose objects its result is found in (Find foci's Objects)
+    none_allowed: tuple = ()  # image steps: inputs that can be NO_RESULT, no result (Find foci's Objects: whole image)
     channel_from: str = None  # image steps with no Channel: the input whose channel its result is measured in
     needs_parent: tuple = ()  # data steps: the inputs that only take a result with a parent (a Find foci result)
     parent_only: dict = None  # data steps: setting -> input; the setting (a tick box) can only be on if the input's
@@ -290,16 +296,18 @@ def step_problems(step, layers):  # what stops one step running: messages; layer
     problems = []
     for key in step.type.inputs:
         name, label = step.settings.get(key), _setting_label(step.type, key)
+        if name == NO_RESULT and key in step.type.none_allowed:
+            continue
         if name not in layers:
             problems.append(f"{label} '{name}' isn't the result of a step above it" if name
                             else f"{label} isn't chosen")
         elif key in step.type.needs_parent and layers[name].parent is None:
-            problems.append(f"{label} '{name}' isn't a result of Find foci (it has no parent objects)")
+            problems.append(f"{label} '{name}' has no parent objects (it isn't a result of Find foci with Objects)")
     for setting, key in (step.type.parent_only or {}).items():
         name = step.settings.get(key)
         if step.settings.get(setting) and name in layers and layers[name].parent is None:
-            problems.append(f"{_setting_label(step.type, setting)} needs a result of Find foci: '{name}' has no parent "
-                            f"objects")
+            problems.append(f"{_setting_label(step.type, setting)} needs a result of Find foci with Objects: '{name}' "
+                            f"has no parent objects")
     if step.type.check:
         problems += step.type.check(step.settings)
     return problems
@@ -317,7 +325,8 @@ def _result_layer(step, layers):  # an image step's result as a _Layer; layers: 
     else:  # e.g. Pad objects: the channel of the result it pads (None if that isn't chosen)
         source = layers.get(step.settings.get(step.type.channel_from))
         channel = source.channel if source else None
-    return _Layer(step.name, channel, step.settings.get(step.type.parent) if step.type.parent else None)
+    parent = step.settings.get(step.type.parent) if step.type.parent else None
+    return _Layer(step.name, channel, None if parent == NO_RESULT else parent)
 
 def unique_name(name, taken):  # name if not taken, else the first of name [1], name [2], ... not taken (as napari's)
     if name not in taken:
@@ -337,6 +346,20 @@ def link_enabled(settings, enabled_by):  # greys out each setting while its tick
             settings[setting].enabled = bool(settings[box].value)
         settings[box].changed.connect(update)
         update()
+
+def set_choices(combo, choices):  # a magicgui dropdown's choices, in this order, keeping its value if still a choice
+    """
+    magicgui keeps the choices a dropdown already has where they are and adds new ones at the end, so None (last in
+    Find foci's Objects) would end up among the layers or results; the choices are cleared first when the order
+    differs.
+    """
+    if list(combo.choices) == list(choices):
+        return
+    value = combo.value
+    combo.choices = []
+    combo.choices = choices
+    if value in choices:
+        combo.value = value
 
 
 ########################################################################################################################
@@ -359,7 +382,9 @@ def link_enabled(settings, enabled_by):  # greys out each setting while its tick
 #     the main window panel's, and its name is
 #     the panel's result name made unique; a data step's settings start from its function's defaults. Each input
 #     starts as the result named as the main window's choice of objects (image steps) if a step above has that name,
-#     else that of the nearest image step above that it takes and the step's other inputs don't use.
+#     else that of the nearest image step above that it takes and the step's other inputs don't use. Find foci's
+#     Objects can also be None (none_allowed: the whole image, its result then has no parent), listed last: it starts
+#     as None only if no step above has a result.
 #   Remove (bottom left of the right column) takes the selected step out. Steps below that used its result keep their
 #     place with that input not chosen.
 #   A step that can't run (step_problems) is flagged red: its header, with the reasons as the header's tooltip, and the
@@ -368,9 +393,9 @@ def link_enabled(settings, enabled_by):  # greys out each setting while its tick
 #     needs a tick box (Pad objects' Contact: Merge objects) is greyed out while that box is off (link_enabled).
 #   Load and Save (bottom right) read and write a pipeline file. A successful save, or the load of a pipeline that can
 #     run, makes it Batch analyse's pipeline (on_pipeline).
-# Names are kept unique as napari keeps layer names unique: a name another step has gets [1], [2], ... added. A step
-# keeps the steps whose results its inputs use as objects (_PipelineStep.refs), not as names, so renaming a step keeps
-# the steps below using it. Closing the window only hides it: Edit pipeline shows it again as it was.
+# Names are kept unique as napari keeps layer names unique: a name another step has (or 'None') gets [1], [2], ...
+# added. A step keeps the steps whose results its inputs use as objects (_PipelineStep.refs), not as names, so renaming
+# a step keeps the steps below using it. Closing the window only hides it: Edit pipeline shows it again as it was.
 #
 # FLOW (in call order)
 #   Edit pipeline click     -> PipelineWindow(step types, panel width, on_pipeline)   (first click only)
@@ -390,7 +415,7 @@ def link_enabled(settings, enabled_by):  # greys out each setting while its tick
 #   step arrow click        -> _PipelineStep.set_expanded()   => its settings shown or hidden, the arrow to match
 #   Remove click            -> _remove()                      => the selected step deleted; _refresh()
 #   Name box left / Enter   -> _rename(step)                  => the step's name, made unique; _refresh()
-#   input chosen            -> _input_chosen(step, input, name) => the input's ref; _refresh()
+#   input chosen            -> _input_chosen(step, input, name) => the input's ref (_ref_named); _refresh()
 #   other setting changed   -> _setting_changed()             => _refresh()
 #   Save click              -> _save()
 #     1. _commit_names(), _PipelineStep.step() for each       => steps
@@ -455,11 +480,17 @@ def _panel_settings(step_type):  # the main window panel's settings now, by para
         settings[key] = int(value or 0) if key == CHANNEL else value
     return settings
 
+_NO_RESULT_REF = SimpleNamespace(name=NO_RESULT)  # a _PipelineStep's ref for an input set to None (none_allowed)
+
+def _may_have_parent(step):  # whether a _PipelineStep's result can have a parent: Find foci, its Objects not None
+    return bool(step.type.parent) and step.refs.get(step.type.parent) is not _NO_RESULT_REF
+
 class _PipelineStep:  # one step in the pipeline window: a divider, its arrow and header button, its settings widgets
     def __init__(self, step_type, name, settings, highlight, n_channels,  # settings: as Step's, inputs left out
                  expanded=True):  # expanded: its settings shown (a step added) or not (a step of a file loaded)
         self.type, self.name = step_type, name  # name: None for a data step
-        self.refs = dict.fromkeys(step_type.inputs)  # input -> the _PipelineStep whose result it uses; None if none
+        self.refs = dict.fromkeys(step_type.inputs)  # input -> the _PipelineStep whose result it uses (_NO_RESULT_REF:
+                                                     # None, none_allowed); None while not chosen
         self.frame = QWidget()
         layout = QVBoxLayout(self.frame)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -670,13 +701,19 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
 
     @staticmethod
     def _default_refs(step, above, wanted):  # a new step's inputs: wanted's name, else the nearest unused result above
+        """
+        An input that can be None (none_allowed) is None only if no result above can be chosen: the main window's
+        Objects is None whenever it has no labels layers, which says nothing about the pipeline.
+        """
         used = []
         for key in step.type.inputs:
             candidates = [other for other in above if other.type.result_name
-                          and (key not in step.type.needs_parent or other.type.parent)]
+                          and (key not in step.type.needs_parent or _may_have_parent(other))]
             named = next((other for other in candidates if other.name == wanted.get(key)), None)
             unused = [other for other in candidates if other not in used]
             step.refs[key] = named or (unused or candidates or [None])[-1]
+            if key in step.type.none_allowed and step.refs[key] is None:
+                step.refs[key] = _NO_RESULT_REF
             used.append(step.refs[key])
 
     def _insert(self, index, step_type, name, settings,  # a new _PipelineStep at index in the list and its half
@@ -715,7 +752,9 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
         text = step.settings[NAME].value.strip()
         if text.lower() in ("", "auto"):
             text = step.type.result_name
-        step.name = unique_name(text, {other.name for other in self._steps if other is not step and other.name})
+        # never 'None': an input set to None (no result) must not read as this step's result
+        taken = {other.name for other in self._steps if other is not step and other.name} | {NO_RESULT}
+        step.name = unique_name(text, taken)
         step.settings[NAME].value = step.name
         self._refresh()
 
@@ -727,9 +766,14 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
     def _input_chosen(self, step, key, name):  # an input's dropdown changed by the user: its ref follows
         if self._refreshing:
             return
-        above = self._steps[:self._steps.index(step)]
-        step.refs[key] = next((other for other in above if other.type.result_name and other.name == name), None)
+        step.refs[key] = self._ref_named(step, key, name, self._steps[:self._steps.index(step)])
         self._refresh()
+
+    @staticmethod
+    def _ref_named(step, key, name, above):  # the ref for an input set to name: a step above, _NO_RESULT_REF or None
+        if name == NO_RESULT and key in step.type.none_allowed:
+            return _NO_RESULT_REF
+        return next((other for other in above if other.type.result_name and other.name == name), None)
 
     def _setting_changed(self, *_):  # any other setting changed by the user: flags and greying may change
         if not self._refreshing:
@@ -744,11 +788,13 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
                 step.divider.setVisible(not first_of_half)
                 above = [other for other in self._steps[:i] if other.type.result_name]
                 for key in step.type.inputs:
-                    choices = [other for other in above if key not in step.type.needs_parent or other.type.parent]
+                    choices = [other for other in above if key not in step.type.needs_parent or _may_have_parent(other)]
+                    if key in step.type.none_allowed:
+                        choices.append(_NO_RESULT_REF)  # None, last (as the main window's Objects)
                     if step.refs[key] not in choices:  # its step was removed, or moved below
                         step.refs[key] = None
                     widget = step.settings[key]
-                    widget.choices = [other.name for other in choices]
+                    set_choices(widget, [other.name for other in choices])
                     if step.refs[key]:
                         widget.value = step.refs[key].name
                     else:
@@ -758,7 +804,7 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
                     widget.tooltip = (f"choose the result of a step above: {_setting_label(step.type, key)} isn't "
                                       f"chosen" if unset else step.input_tips[key])
                 for setting, key in (step.type.parent_only or {}).items():
-                    allowed = step.refs[key] is not None and step.refs[key].type.parent is not None
+                    allowed = step.refs[key] is not None and _may_have_parent(step.refs[key])
                     if not allowed:
                         step.settings[setting].value = False
                     step.settings[setting].enabled = allowed
@@ -789,8 +835,7 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
             wanted = {key: settings.pop(key, None) for key in step.type.inputs}
             new = self._insert(len(self._steps), step.type, step.name, settings, expanded=False)
             for key, name in wanted.items():
-                new.refs[key] = next((other for other in self._steps[:-1]
-                                      if other.type.result_name and other.name == name), None)
+                new.refs[key] = self._ref_named(new, key, name, self._steps[:-1])
         self._refresh()
 
     def _set_path(self, path):  # the file last saved or loaded: in the title, and where the next dialog opens
