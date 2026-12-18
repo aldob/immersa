@@ -514,7 +514,7 @@ def nucleate(dflist, threshold=200, min_size=3000, max_size=0, remove_edges=Fals
     max_size = int(max_size) if max_size and np.isfinite(max_size) else np.iinfo(np.int64).max  # 0: no limit
     visited = np.zeros(dflist.size, dtype=np.uint8)  # numpy's zeros: memory is only set up where it is used
     # 1-2. flood the blobs from the seeds and paint them (max size and edges are tested at the end)
-    runs, starts, first = _seed_flood(dflist, threshold, int(step), int(min_size), np.iinfo(np.int64).max, False, visited)
+    runs, starts, first = _seed_flood(dflist, threshold, int(step), int(min_size), visited)
     n_found = len(first)
     out = np.zeros(dflist.shape, dtype=np.uint16 if n_found < 65535 else np.uint32)
     if n_found == 0:
@@ -571,11 +571,12 @@ def nucleate(dflist, threshold=200, min_size=3000, max_size=0, remove_edges=Fals
     return out
 
 @njit(cache=True, nogil=True)
-def _seed_flood(img, threshold, n, min_size, max_size, remove_edges, visited):  # grid seeds -> runs of each blob
+def _seed_flood(img, threshold, n, min_size, visited):  # grid seeds -> runs of each blob
     """
     Floods every 6-connected blob above the threshold that holds a seed (grid of step n in y and x, every z slice).
     Fills one run along x at a time, then queues the matching stretches of the 4 neighbouring rows (y +-1, z +-1), so
-    memory is read in order. Blobs failing the size or edge test are dropped (their voxels stay marked in visited).
+    memory is read in order. Blobs below min_size are dropped (their voxels stay marked in visited); max size and the
+    edges are tested by nucleate, after splitting.
     Returns (runs: rows of (flat index of the row start, first x, last x); starts: blob c is
     runs[starts[c]:starts[c + 1]]; the first voxel of each blob).
     """
@@ -598,7 +599,6 @@ def _seed_flood(img, threshold, n, min_size, max_size, remove_edges, visited):  
                 start = n_runs
                 size = 0
                 first = s
-                touches = False
                 stack[0], stack[1], sp = z * y_len + y, x, 2
                 while sp > 0:
                     sp -= 2
@@ -621,8 +621,6 @@ def _seed_flood(img, threshold, n, min_size, max_size, remove_edges, visited):  
                     if base + x0 < first:
                         first = base + x0
                     rz, ry = row // y_len, row % y_len
-                    if ry == 0 or ry == y_len - 1 or x0 == 0 or x1 == x_len - 1:
-                        touches = True
                     for k in range(4):  # the neighbouring rows: y - 1, y + 1, z - 1, z + 1
                         if k == 0:
                             if ry == 0:
@@ -652,7 +650,7 @@ def _seed_flood(img, threshold, n, min_size, max_size, remove_edges, visited):  
                             stack[sp], stack[sp + 1], sp = nrow, xx, sp + 2
                             while xx <= x1 and visited[nbase + xx] == 0 and flat[nbase + xx] > threshold:
                                 xx += 1
-                if size < min_size or size > max_size or (remove_edges and touches):
+                if size < min_size:
                     n_runs = start  # drop it
                     continue
                 if n_comp == comp_start.size:
