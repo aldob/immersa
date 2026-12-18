@@ -113,9 +113,9 @@ def test_damaged_index(harmony_archive, tmp_path):  # data after an index's end:
     plates, warnings = H.read_archive(str(tmp_path))
     assert [p.guid for p in plates] == [GUID_A]
     found = [w for w in warnings if isinstance(w, H.DamagedIndex)]
-    assert [(w.path, w.end, w.extra, w.plate) for w in found] == [
-        (indexes[GUID_B], len(whole), len(old_tail), f"Plate B ({GUID_B})"),
-        (indexes[GUID_T], len(time_index), 300, f"Time ({GUID_T})")]
+    assert [(w.path, w.end, w.extra, w.name, w.guid) for w in found] == [
+        (indexes[GUID_B], len(whole), len(old_tail), "Plate B", GUID_B),
+        (indexes[GUID_T], len(time_index), 300, "Time", GUID_T)]
     assert f"has {len(old_tail)} bytes of data after its end" in found[0] and "offers to repair" in found[0]
     for warning in found:
         assert H.repair_index(warning) == warning.path + ".damaged"

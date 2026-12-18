@@ -302,7 +302,7 @@ def _read_measurement(measurement):  # measurement folder -> (Plate or None, war
             return None, [DamagedIndex(f"Plate {name} ({guid}): {index_path} has {plural(extra, 'byte')} of data "
                                        f"after its end (left from an older copy of the file), so it couldn't be read "
                                        f"and the plate is skipped; choosing the archive again offers to repair it",
-                                       index_path, end, extra, f"{name} ({guid})")]
+                                       index_path, end, extra, name, guid)]
         return None, [f"Plate {name} ({guid}): {index_path} couldn't be read ({type(error).__name__}: {error}), so "
                       f"it is skipped"]
     if not images:
@@ -442,11 +442,11 @@ def _read_index(index_path):  # images/index.xml -> (planes, channels, z positio
 class DamagedIndex(str):  # a warning about an index.xml with data after its end, which repair_index can cut off
     """
     The text is the warning (a str, so it goes wherever a warning does); path is the index.xml, end the bytes up to
-    and including its end (the root element's end tag), extra the bytes after it, plate the plate's name and GUID.
+    and including its end (the root element's end tag), extra the bytes after it; name and guid are the plate's.
     """
-    def __new__(cls, text, path, end, extra, plate):
+    def __new__(cls, text, path, end, extra, name, guid):
         warning = super().__new__(cls, text)
-        warning.path, warning.end, warning.extra, warning.plate = path, end, extra, plate
+        warning.path, warning.end, warning.extra, warning.name, warning.guid = path, end, extra, name, guid
         return warning
 
 def _document_end(index_path):  # an xml that can't be read -> bytes up to its root's end, if only what follows is bad
@@ -1856,7 +1856,6 @@ REPAIRS_LISTED = 10  # damaged index files listed by name in the repair popup (t
 
 def _ask(parent, title, text, action):  # a warning popup with action's button (e.g. 'Repair') and Cancel -> action
     box = QMessageBox(QMessageBox.Icon.Warning, title, text, QMessageBox.StandardButton.Cancel, parent)
-    box.setStyleSheet("QLabel#qt_msgbox_label { min-width: 560px; }")  # wide enough for a plate's name and GUID
     button = box.addButton(action, QMessageBox.ButtonRole.AcceptRole)
     box.setDefaultButton(QMessageBox.StandardButton.Cancel)
     box.exec()
@@ -1905,7 +1904,7 @@ class ArchiveChoice(QObject):  # a panel's archive: read in the background, its 
             try:
                 repair_index(damaged)
             except (OSError, ValueError) as error:
-                notes.append(f"Plate {damaged.plate}: {damaged.path} couldn't be repaired ({error})")
+                notes.append(f"Plate {damaged.name} ({damaged.guid}): {damaged.path} couldn't be repaired ({error})")
         try:
             plates, warnings = read_archive(folder, progress=partial(self._set_progress, number))
             result = plates, notes + warnings
@@ -1944,7 +1943,7 @@ class ArchiveChoice(QObject):  # a panel's archive: read in the background, its 
         self.reading = None
         if not isinstance(result, str) and not self._repairing:
             damaged = [warning for warning in result[1] if isinstance(warning, DamagedIndex)]
-            if damaged and self._ask_repair(damaged, len(result[0])):
+            if damaged and self._ask_repair(damaged):
                 self.choose(folder, damaged)  # read again once repaired
                 return
         kept = (f" The archive chosen before ({os.path.basename(self.folder) or self.folder}) is kept."
@@ -1965,22 +1964,19 @@ class ArchiveChoice(QObject):  # a panel's archive: read in the background, its 
                 show_warning(f"{self._title}: " + "; ".join(self.warnings))
         self.changed.emit()
 
-    def _ask_repair(self, damaged, n_read):  # a popup: the damaged index files, Repair or Cancel -> Repair clicked
+    def _ask_repair(self, damaged):  # a popup: the plates with damaged index files, Repair or Cancel -> Repair clicked
         """
-        damaged: DamagedIndex warnings; n_read: the plates read without them.
+        damaged: DamagedIndex warnings. Plates are listed by name, with the GUID where two share a name.
         """
-        n = len(damaged)
-        listed = "\n".join(f"\u2022 {d.plate}: {plural(d.extra, 'byte')} after its end"
+        n, names = len(damaged), [d.name for d in damaged]
+        listed = "\n".join(f"\u2022 {d.name}" + (f" ({d.guid})" if names.count(d.name) > 1 else "")
                            for d in damaged[:REPAIRS_LISTED])
         if n > REPAIRS_LISTED:
             listed += f"\n\u2022 and {n - REPAIRS_LISTED} more"
-        these = "this plate" if n == 1 else "these plates"
-        rest = f": only the other {plural(n_read, 'plate')} {'is' if n_read == 1 else 'are'} used" if n_read else ""
-        text = (f"The index.xml of {plural(n, 'plate')} can't be read: the file is whole, but data follows its end, "
-                f"most likely left from an older copy of the file (written over without being cut to its new length, "
-                f"e.g. by a sync client or an interrupted copy).\n\n{listed}\n\nRepair cuts that data off and checks "
-                f"the file can be read. The original is kept beside it, with {DAMAGED} added to its name.\n\nCancel "
-                f"skips {these}{rest}.")
+        one = n == 1
+        text = (f"{plural(n, 'plate')} can't be read because {'its' if one else 'their'} index.xml is damaged:\n"
+                f"{listed}\n\nRepair {'it' if one else 'them'}? The original{'' if one else 's'} "
+                f"{'is' if one else 'are'} kept as {'a backup' if one else 'backups'}.")
         return _ask(self._owner.window(), f"{self._title}: damaged index files", text, "Repair")
 
     def _clear_layout(self):  # no layout, and its windows closed (another archive was chosen)
