@@ -49,8 +49,9 @@
 #   - functions starting with _ are internal; immersa.py only uses CompilePanel; immersa_pipeline_tools.py uses
 #     ArchiveChoice (for the Batch analyse panel's archive widgets), HarmonySource, ArchiveError, LayoutError,
 #     looks_like_archive, thread_counts (the Threads both panels start at) and memory_warning (both progress windows')
-#   - widgets are only touched in the main (Qt) thread; the reading thread only reads an archive's metadata, and the
-#     worker threads (Batch analyse's and the compile's) only read planes and write files
+#   - widgets are only touched in the main (Qt) thread; the reading thread only reads an archive's metadata, the
+#     worker threads (Batch analyse's and the compile's) only read planes and write files, and the compile's log thread
+#     only writes its log
 #   - this file imports neither immersa.py nor immersa_pipeline_tools.py: the compile panel tells immersa.py where it
 #     wrote, and immersa.py hands that folder to Batch analyse
 
@@ -2019,7 +2020,9 @@ def _ome_metadata(field):  # Field -> tifffile's OME metadata for its (timepoint
 # blank), also written to a compile log in the hs folder:
 #   harmony_compile_log_<date>_<time>.txt     the archive, layout and settings, the archive's and the layout's
 #                                             warnings, a line per file, and a summary
-# Its timer collects the finished files from a queue every 250 ms, so the workers never touch a widget. A file that
+# Its timer collects the finished files from a queue every 250 ms, so the workers never touch a widget. The log's lines
+# are written by a thread of their own, in order, so the window never waits for the hs folder (often on a network
+# drive); a compile ends once they are all written. A file that
 # fails is logged, its traceback printed to the console (once for each different error), and the compile goes on. Stop,
 # or closing the window, starts no more files; those being written are finished. When a compile ends with every file
 # written, on_compiled(hs folder) is called: immersa.py makes that folder Batch analyse's image folder.
@@ -2037,7 +2040,8 @@ def _ome_metadata(field):  # Field -> tifffile's OME metadata for its (timepoint
 #     4. CompileRun(fields, hs folder, threads, ...).start()  => progress window; Compile! disabled
 #          for each field, queued on the thread pool:
 #            write_field(field, hs folder / field's name, maps, finder) => planes not found
-#          every 250 ms: _tick()                              => finished files logged; counts, times and bar updated
+#          every 250 ms: _tick()                              => finished files logged (the log file: by its thread);
+#                                                                 counts, times and bar updated
 #            |- memory_warning()                              free memory low: logged and shown, once
 #          once every file has ended: _end()                  => summary, Close button, _compile_finished
 #   compile ended          -> _compile_finished(complete)      => Compile! enabled; only if complete:
@@ -2203,6 +2207,7 @@ class CompileRun(QWidget):  # the progress window, which also writes the fields'
         self._log_path = os.path.join(folder, f"harmony_compile_log_{datetime.now():%Y-%m-%d_%H-%M-%S}.txt")
         self._maps = FlatfieldMaps()
         self._finder = PlaneFinder()  # finds planes not where their URLs say (lists a plate's images folder if needed)
+        self._writer = ThreadPoolExecutor(1, thread_name_prefix="harmony-log")  # one thread: the log's lines in order
         self._finished = queue.Queue()  # (field, future) of each file whose worker has ended, or was cancelled
         self._started = {}  # field name -> time.perf_counter() when its worker started it, while it is written
         self._lock = threading.Lock()  # held while _started is changed or read
@@ -2268,8 +2273,11 @@ class CompileRun(QWidget):  # the progress window, which also writes the fields'
             with self._lock:
                 del self._started[field.name]
 
-    def _log_line(self, text):  # a line in the window's log and in the compile log file (one that can't be is skipped)
+    def _log_line(self, text):  # a line in the window's log, and (by the log's thread) in the compile log file
         self._log.appendPlainText(text)
+        self._writer.submit(self._write_log, text)
+
+    def _write_log(self, text):  # adds a line to the compile log file (log thread; a line that can't be is skipped)
         try:
             with open(self._log_path, "a", encoding="utf-8") as file:
                 file.write(text + "\n")
@@ -2353,6 +2361,7 @@ class CompileRun(QWidget):  # the progress window, which also writes the fields'
         complete = not self._stopped and written == len(self._fields)
         if complete:
             self._log_line(f"Batch analyse's image folder is now {self.folder}")
+        self._writer.shutdown(wait=True)  # the log file complete before the compile is reported ended
         self._button.setText("Close")
         self._button.setEnabled(True)
         self._button.setToolTip("")
