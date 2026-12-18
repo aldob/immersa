@@ -46,10 +46,11 @@
 #   - IDs (ChannelID, FieldID, ...) are Harmony's, from the archive's index; channel 0, 1, ... is a channel's place in
 #     ChannelID order, as Immersa numbers channels
 #   - lengths are in µm and times in seconds
-#   - functions starting with _ are internal; immersa.py only uses CompilePanel; immersa_pipeline_tools.py uses
+#   - functions starting with _ are internal; immersa.py uses CompilePanel and plural; immersa_pipeline_tools.py uses
 #     ArchiveChoice (for the Batch analyse panel's archive widgets), HarmonySource, ArchiveError, LayoutError,
 #     looks_like_archive, thread_counts (the Threads both panels start at), memory_warning (both progress windows'),
-#     and the look both files' windows share: FLAG_COLOUR, highlight_colour, header_style, header_button, clock_text
+#     and what both files' windows share: FLAG_COLOUR, highlight_colour, header_style, header_button, clock_text and
+#     plural
 #   - widgets are only touched in the main (Qt) thread; the reading thread only reads an archive's metadata, the
 #     worker threads (Batch analyse's and the compile's) only read planes and write files, and the compile's log thread
 #     only writes its log
@@ -1102,7 +1103,7 @@ _folders = {}  # 'archive' / 'layout' -> the folder last used for it, where the 
 def _start_folder(kind, fallback=None):  # a dialog's folder: last used for this kind, else fallback, any, home
     return _folders.get(kind) or fallback or next(iter(_folders.values()), None) or os.path.expanduser("~")
 
-def _plural(n, word):  # 1, 'well' -> '1 well'; 3, 'well' -> '3 wells'
+def plural(n, word):  # 1, 'well' -> '1 well'; 3, 'well' -> '3 wells' (the three files' counts)
     return f"{n} {word}{'' if n == 1 else 's'}"
 
 def highlight_colour():  # napari theme's 'current' colour (that of the current layer): selected headers and wells
@@ -1305,8 +1306,8 @@ class PlateGrid(QWidget):  # plates' wells as one grid of circles, with row, col
                     imaging, n_out = self._excluded(well)
                     names = {well_name(self.layout, p.guid, well) for p in imaging}
                     name = names.pop() if len(names) == 1 else "various names"
-                    fields = _plural(sum(len(p.field_ids[well]) for p in imaging), "field")
-                    on = f" on {_plural(len(imaging), 'plate')}" if len(self.plates) > 1 else ""
+                    fields = plural(sum(len(p.field_ids[well]) for p in imaging), "field")
+                    on = f" on {plural(len(imaging), 'plate')}" if len(self.plates) > 1 else ""
                     out = (", excluded" if n_out == len(imaging) else
                            f", excluded on {n_out} of {len(imaging)} plates" if n_out else "")
                     tip = f"{row_label(row)}{column} ({well}): {name}, {fields}{on}{out}"
@@ -1513,12 +1514,12 @@ class LayoutWindow(QWidget):  # the layout window: plates (left), the selected p
             header.setChecked(any(plate is p for p in self._plates))
             header.setToolTip(f"Harmony's name: {plate.name}\nMeasurement: {plate.guid}\n"
                               + (f"Measured: {plate.measured}\n" if plate.measured else "")
-                              + f"{_plural(len(plate.wells), 'well')} imaged, {plate.rows} x {plate.columns} plate")
+                              + f"{plural(len(plate.wells), 'well')} imaged, {plate.rows} x {plate.columns} plate")
         plate_names = {self._layout.plate_names.get(p.guid, p.name) for p in self._plates}
         if not self._plate_name.hasFocus():  # setText: not a typed change (isModified off)
             self._plate_name.setText(next(iter(plate_names)) if len(plate_names) == 1 else "")
             self._plate_name.setPlaceholderText("various" if len(plate_names) > 1 else "")
-        imaged = _plural(len(self._grid.imaged), "well")
+        imaged = plural(len(self._grid.imaged), "well")
         self._title.setText(f"{next(iter(plate_names))}: {imaged} imaged" if len(self._plates) == 1
                             else f"{len(self._plates)} plates: {imaged} imaged")
         self._grid.update()
@@ -1532,9 +1533,9 @@ class LayoutWindow(QWidget):  # the layout window: plates (left), the selected p
         every = "" if selection else " all"  # no well selected: the button is for the whole plates
         self._exclude_button.setText(("Include" if keys <= self._layout.excluded else "Exclude") + every)
         n_plates, n_wells, n_images, n_excluded = layout_totals(self.plates, self._layout, self._split)
-        out = f" ({_plural(n_excluded, 'well')} excluded)" if n_excluded else ""
-        self._counts.setText(f"Used: {_plural(n_plates, 'plate')}, {_plural(n_wells, 'well')}, "
-                             f"{_plural(n_images, 'image')}{out}")
+        out = f" ({plural(n_excluded, 'well')} excluded)" if n_excluded else ""
+        self._counts.setText(f"Used: {plural(n_plates, 'plate')}, {plural(n_wells, 'well')}, "
+                             f"{plural(n_images, 'image')}{out}")
         self._refresh_view()
 
     def _refresh_view(self):  # View image: the selected wells' images listed (the one chosen kept), Add to match
@@ -1627,9 +1628,9 @@ class SummaryWindow(QWidget):  # each plate name and well name of a layout, with
         self.setWindowTitle(f"Layout summary: {title}")
         rows = layout_summary(plates, layout, split_timepoints)
         n_plates, n_wells, n_images, n_excluded = layout_totals(plates, layout, split_timepoints)
-        out = f"; {_plural(n_excluded, 'well')} excluded" if n_excluded else ""
-        totals = QLabel(f"Used: {_plural(n_plates, 'plate')}, {_plural(n_wells, 'well')}, "
-                        f"{_plural(n_images, 'image')}{out}")
+        out = f"; {plural(n_excluded, 'well')} excluded" if n_excluded else ""
+        totals = QLabel(f"Used: {plural(n_plates, 'plate')}, {plural(n_wells, 'well')}, "
+                        f"{plural(n_images, 'image')}{out}")
         table = QTableWidget(len(rows), 4)
         table.setHorizontalHeaderLabels(["Plate", "Sample name", "Wells", "Images"])
         table.verticalHeader().setVisible(False)
@@ -1808,7 +1809,7 @@ class ArchiveChoice(QObject):  # a panel's archive: read in the background, its 
         plates, wells, images, _ = self.totals()
         if not images:
             return "Every well is excluded by the layout"
-        return f"{_plural(plates, 'plate')}, {_plural(wells, 'well')}, {_plural(images, 'image')}"
+        return f"{plural(plates, 'plate')}, {plural(wells, 'well')}, {plural(images, 'image')}"
 
     def edit_layout(self):  # shows the archive's layout window (as left, if made before)
         if not self.folder or self.reading:
@@ -1936,8 +1937,7 @@ class HarmonySource:  # an archive's fields as Batch analyse's images: their pat
         only one.
         """
         stack, missing = read_field(self._fields[path], self._maps, self._finder)
-        n = len(missing)
-        notes = [f"{n} plane{'s' if n != 1 else ''} not found, read blank, e.g. {missing[0]}"] if missing else []
+        notes = [f"{plural(len(missing), 'plane')} not found, read blank, e.g. {missing[0]}"] if missing else []
         return stack[0], notes
 
 
@@ -2257,7 +2257,7 @@ class CompileRun(QWidget):  # the progress window, which also writes the fields'
         self._running = True
         for line in self._lines:
             self._log_line(line)
-        self._log_line(f"{_plural(len(self._fields), 'file')}, {self._threads} at a time, to {self.folder}")
+        self._log_line(f"{plural(len(self._fields), 'file')}, {self._threads} at a time, to {self.folder}")
         self._executor = ThreadPoolExecutor(self._threads, thread_name_prefix="harmony")
         for field in self._fields:
             future = self._executor.submit(self._write, field)
@@ -2304,7 +2304,7 @@ class CompileRun(QWidget):  # the progress window, which also writes the fields'
                 blank = ""
                 if missing:
                     self._n_blank += 1
-                    blank = f"   {_plural(len(missing), 'plane')} not found, written blank, e.g. {missing[0]}"
+                    blank = f"   {plural(len(missing), 'plane')} not found, written blank, e.g. {missing[0]}"
                 self._log_line(f"{field.name}   {seconds:.1f} s{blank}")
             else:
                 self._n_failed += 1
