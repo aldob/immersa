@@ -370,24 +370,22 @@ def set_choices(combo, choices):  # a magicgui dropdown's choices, in this order
 ###   2. PIPELINE WINDOW                                                                                             ###
 ###                                                                                                                  ###
 ########################################################################################################################
-# The window that makes a pipeline: two columns laid out like the main window's dock. The left column is split into
-# two halves by a separator, each with a header per function: Image analysis (the analysis panels) above, Data analysis
-# (group 5) below. The right holds the pipeline's steps in the same two halves (Image analysis steps, a separator,
-# then Data analysis steps), which scroll together; each step is a numbered header over its settings widgets: an image
-# step's are its panel's, without the button (Image fixed to each image); a data step's are its function's. Steps are
-# numbered in pipeline order, the image steps first. The arrow left of a step's header collapses or expands its
-# settings, as the main window's headers do: a step added is expanded, the steps of a file loaded start collapsed. A
-# click on a header selects it (highlighted in napari's theme colour for the current layer) or, if it was selected,
-# deselects
-# it; at most one per column.
+# The window that makes a pipeline: two columns laid out like the main window's dock. The left column is split into two
+# halves by a separator, each with a header per function: Image analysis (the analysis panels) above, Data analysis
+# (group 5) below. The right holds the pipeline's steps in the same two halves (Image analysis steps, a separator, then
+# Data analysis steps), which scroll together; each step is a numbered header over its settings widgets: an image step's
+# are its panel's, without the button (Image fixed to each image); a data step's are its function's. Steps are numbered
+# in pipeline order, the image steps first. The arrow left of a step's header collapses or expands its settings, as the
+# main window's headers do: a step added is expanded, the steps of a file loaded start collapsed. A click on a header
+# selects it (highlighted in napari's theme colour for the current layer) or, if it was selected, deselects it; at most
+# one per column.
 #   Add (bottom right of the left column) puts the selected function in as a new step, in its own half: above the
-#     selected step if that is in the same half, else at the bottom of the half. An image step's settings start from
-#     the main window panel's, and its name is
-#     the panel's result name made unique; a data step's settings start from its function's defaults. Each input
-#     starts as the result named as the main window's choice of objects (image steps) if a step above has that name,
-#     else that of the nearest image step above that it takes and the step's other inputs don't use. Find foci's
-#     Objects can also be None (none_allowed: the whole image, its result then has no parent), listed last: it starts
-#     as None only if no step above has a result.
+#     selected step if that is in the same half, else at the bottom of the half. An image step's settings start from the
+#     main window panel's, and its name is the panel's result name made unique; a data step's settings start from its
+#     function's defaults. Each input starts as the result named as the main window's choice of objects (image steps) if
+#     a step above has that name, else that of the nearest image step above that it takes and the step's other inputs
+#     don't use. Find foci's Objects can also be None (none_allowed: the whole image, its result then has no parent),
+#     listed last: it starts as None only if no step above has a result.
 #   Remove (bottom left of the right column) takes the selected step out. Steps below that used its result keep their
 #     place with that input not chosen.
 #   A step that can't run (step_problems) is flagged red: its header, with the reasons as the header's tooltip, and the
@@ -1062,7 +1060,6 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
         self._pipeline_label.setToolTip(path)
         self._update_run_button()
 
-
     def _select_images(self):  # Select images clicked: the folder (or archive) chosen is read for its images
         harmony_on = self._harmony_box.isChecked()
         title = "Select Harmony archive" if harmony_on else "Select image folder"
@@ -1344,13 +1341,12 @@ def _free_memory():  # bytes of memory programs can still take (psutil's availab
 # Each image is arranged as (channel, z, y, x) by its axes: the .tif's own, from its OME or ImageJ metadata, where the
 # data read has the shape tifffile gives (tif_layout); else by its number of dimensions: 2D (y, x), 3D (z, y, x), 4D
 # (channel, z, y, x), 5D (timepoint, channel, z, y, x). Missing axes get length 1, so a 2D image is analysed as one z
-# slice. A plain .tif with no axes metadata can't tell channels from z slices, so a 3D one is taken as (z, y, x). A
-# time series is listed as one image per timepoint, '<file> [t<k>]' (k = 1, 2, ...), each read on its own with
-# tifffile: memory-mapped where the file allows it (uncompressed, as Harmony compile writes), so only that timepoint
-# is read, else the whole file is read and the timepoint taken. A run
-# on a Harmony archive is given read (HarmonySource.read) instead, which reads each field from its planes and notes
-# any planes not found (read blank; logged on the image's line, and counted in the summary), and notes (the archive's
-# settings and warnings), logged at the start of the run.
+# slice. A plain .tif with no axes metadata can't tell channels from z slices, so a 3D one is taken as (z, y, x). A time
+# series is listed as one image per timepoint, '<file> [t<k>]' (k = 1, 2, ...), each read on its own with tifffile:
+# memory-mapped where the file allows it (uncompressed, as Harmony compile writes), so only that timepoint is read, else
+# the whole file is read and the timepoint taken. A run on a Harmony archive is given read (HarmonySource.read) instead,
+# which reads each field from its planes and notes any planes not found (read blank; logged on the image's line, and
+# counted in the summary), and notes (the archive's settings and warnings), logged at the start of the run.
 # A .tif's pixel size (pixel_size, from its OME or ImageJ metadata) isn't used by the run (the analysis is in voxels):
 # immersa.py makes it an image layer's scale.
 #
