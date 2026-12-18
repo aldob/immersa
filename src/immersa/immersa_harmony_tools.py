@@ -150,6 +150,7 @@ HARMONY_4_NOTE = ("No Harmony 5.x measurements (folders holding a .kw.txt file a
                   "hs folder or a measurement folder. Harmony 4.x archives are not supported.")
 HS_DEPTH = 10  # how many single subfolders deep hs is looked for
 INDEX_NAMES = ("index.xml", "Index.xml", "index.idx.xml", "Index.idx.xml")  # tried before listing the folder
+URL_SEPARATOR = re.compile(r"[\\/]")  # between the folders of a plane's URL in the index: / or \
 
 @dataclass
 class Plate:  # one measurement (plate) of an archive, as its kw.txt and images/index.xml describe it
@@ -277,7 +278,7 @@ def _read_measurement(measurement):  # measurement folder -> (Plate or None, war
     index_path = _find_index(images_dir)
     if index_path is None:
         return None, [f"Plate {name} ({guid}): no images/index.xml, so it is skipped"]
-    signature = tuple((os.stat(path).st_size, os.stat(path).st_mtime_ns) for path in (kw_path, index_path))
+    signature = tuple((stat.st_size, stat.st_mtime_ns) for stat in map(os.stat, (kw_path, index_path)))
     with _cache_lock:
         cached = _cache.get(measurement)
     if cached is not None and cached[0] == signature:
@@ -401,7 +402,7 @@ def _read_index(index_path):  # images/index.xml -> (planes, channels, z positio
             timepoint = int(children['TimepointID'].text) if 'TimepointID' in children else 0
             key = (well, int(children['FieldID'].text), int(children['PlaneID'].text), channel, timepoint)
             url = (children['URL'].text or "").strip()
-            images[key] = os.path.join(images_dir, *re.split(r"[\\/]", url)) if url else None
+            images[key] = os.path.join(images_dir, *URL_SEPARATOR.split(url)) if url else None
             if 'PositionZ' in children and children['PositionZ'].text:
                 z_positions[key] = _to_um(children['PositionZ'])
             if 'MeasurementTimeOffset' in children and children['MeasurementTimeOffset'].text:
@@ -1301,26 +1302,25 @@ class PlateGrid(QWidget):  # plates' wells as one grid of circles, with row, col
             painter.drawRect(rect)
             painter.setPen(text)
             painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, row_label(row))
-        radius = cell * 0.38
+        radius, width = cell * 0.38, max(2.0, cell * 0.08)
+        flag, imaged = QColor(FLAG_COLOUR), QColor(WELL_COLOUR)
+        # an excluded well that is selected keeps its red, with a ring in the selection colour; a well excluded on some
+        # of the plates only has a red ring
+        selected_ring, flag_ring = QPen(self._highlight, width), QPen(flag, width)
         for row in range(1, self.rows + 1):
             for column in range(1, self.columns + 1):
                 well = well_id(row, column)
                 centre = QPointF(x0 + (column - 0.5) * cell, y0 + (row - 0.5) * cell)
                 if well not in self.imaged:
-                    painter.setPen(QPen(QColor(EMPTY_COLOUR), 1))
+                    painter.setPen(outline)
                     painter.setBrush(Qt.BrushStyle.NoBrush)
                     painter.drawEllipse(centre, radius, radius)
                     continue
                 imaging, n_out = self._excluded(well)
                 excluded = n_out == len(imaging)  # on every plate that imaged it
                 selected = well in self.selection
-                fill = QColor(FLAG_COLOUR) if excluded else self._highlight if selected else QColor(WELL_COLOUR)
-                # an excluded well that is selected keeps its red, with a ring in the selection colour; a well excluded
-                # on some of the plates only has a red ring
-                width = max(2.0, cell * 0.08)
-                ring = (QPen(self._highlight, width) if excluded and selected else QPen(QColor(FLAG_COLOUR), width)
-                        if n_out else Qt.PenStyle.NoPen)
-                painter.setPen(ring)
+                fill = flag if excluded else self._highlight if selected else imaged
+                painter.setPen(selected_ring if excluded and selected else flag_ring if n_out else Qt.PenStyle.NoPen)
                 painter.setBrush(fill)
                 painter.drawEllipse(centre, radius, radius)
         painter.end()
