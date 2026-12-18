@@ -5,8 +5,10 @@
 #   <archive>/hs/<GUID>/flatfieldcorrection/flatfield.xml
 # Each field's planes are a make_image (conftest.py) stack: ChannelID 1 its nuclei channel, ChannelID 2 its foci.
 #   make_harmony_archive(root)   writes the archive and returns what it holds (PLATES, and the stacks written)
+#   copy_metadata(archive, dest) copies its kw.txt and Index.xml files (no planes), e.g. to damage them
 import json
 import os
+import shutil
 
 import numpy as np
 
@@ -101,3 +103,15 @@ def make_harmony_archive(root):  # writes root/archive -> (archive folder, {(GUI
     os.remove(os.path.join(archive, "hs", guid, "images", f"{row:02d}{col:02d}",
                            f"r{row:02d}c{col:02d}f{f:02d}p{z:02d}-ch{c}sk1fk1fl1.tiff"))
     return archive, stacks
+
+
+def copy_metadata(archive, dest):  # each measurement's kw.txt and Index.xml (no planes) -> {GUID: Index.xml path}
+    indexes = {}
+    for guid, *_ in PLATES:
+        source, target = os.path.join(archive, "hs", guid), os.path.join(dest, "hs", guid)
+        os.makedirs(os.path.join(target, "images"))
+        kw = next(name for name in os.listdir(source) if name.endswith(".kw.txt"))
+        shutil.copyfile(os.path.join(source, kw), os.path.join(target, kw))
+        indexes[guid] = os.path.join(target, "images", "Index.xml")
+        shutil.copyfile(os.path.join(source, "images", "Index.xml"), indexes[guid])
+    return indexes

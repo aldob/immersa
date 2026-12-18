@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 
 from conftest import N_IMAGES, SAMPLES
-from harmony_archive import PLATES
+from harmony_archive import PLATES, copy_metadata
 
 pytestmark = pytest.mark.gui
 tifffile = pytest.importorskip("tifffile")
@@ -1346,6 +1346,46 @@ def test_slow_archive_read(app, harmony_archive, monkeypatch):  # a slow read: p
     # nothing else happens in the app: the result is still taken in, by the timer
     assert wait(10, lambda: not choice.reading) and choice.folder == harmony_archive[0]
     assert choice.reading_text() == "" and not choice._timer.isActive()
+
+
+def test_damaged_index_popup(app, harmony_archive, tmp_path, monkeypatch):  # data after an index's end: asked once
+    need(app, "started")  # Cancel, Repair, and a repair that fails
+    harmony, batch = app.pipeline.harmony, app.batch
+    asked, answers = [], []
+
+    def ask(parent, title, text, action):  # the popup: recorded, answered with the next of answers
+        asked.append((title, text, action))
+        return answers.pop(0)
+
+    monkeypatch.setattr(harmony, "_ask", ask)
+    guid_b = PLATES[1][0]
+    for case in ("cancel", "repair", "fails"):
+        indexes = copy_metadata(harmony_archive[0], tmp_path / case)
+        whole = open(indexes[guid_b], "rb").read()
+        open(indexes[guid_b], "wb").write(whole + b'="m">1</PositionZ></Image></Images></EvaluationInputData>')
+        answers[:], asked[:] = [case != "cancel"], []
+        if case == "fails":
+            def no_space(damaged):  # e.g. a full or read-only drive
+                raise OSError("no space left on device")
+            monkeypatch.setattr(harmony, "repair_index", no_space)
+        choice = harmony.ArchiveChoice(batch.native, "Test", True)
+        choice.choose(str(tmp_path / case))
+        assert wait(10, lambda: not choice.reading) and choice.folder == str(tmp_path / case)
+        assert len(asked) == 1 and not answers  # asked once, also after a repair that failed
+        title, text, action = asked[0]
+        assert (title, action) == ("Test: damaged index files", "Repair")
+        assert f"Plate B ({guid_b}): 57 bytes after its end" in text and "only the other 2 plates are used" in text
+        names = sorted(plate.name for plate in choice.plates)
+        if case == "repair":
+            assert names == ["Plate A", "Plate B", "Time"] and open(indexes[guid_b], "rb").read() == whole
+            assert os.path.exists(indexes[guid_b] + ".damaged")
+            assert not any(isinstance(w, harmony.DamagedIndex) for w in choice.warnings)
+        else:
+            assert names == ["Plate A", "Time"] and not os.path.exists(indexes[guid_b] + ".damaged")
+            assert any(isinstance(w, harmony.DamagedIndex) for w in choice.warnings)
+        if case == "fails":
+            assert f"Plate Plate B ({guid_b}): {indexes[guid_b]} couldn't be repaired (no space left on device)" \
+                in choice.warnings
 
 
 

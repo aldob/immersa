@@ -51,9 +51,9 @@
 #     looks_like_archive, thread_counts (the Threads both panels start at), memory_warning and ProgressWindow (both
 #     progress windows'), and what both files' windows share: FLAG_COLOUR, highlight_colour, header_style,
 #     header_button, clock_text and plural
-#   - widgets are only touched in the main (Qt) thread; the reading thread only reads an archive's metadata, the
-#     worker threads (Batch analyse's and the compile's) only read planes and write files, and the compile's log thread
-#     only writes its log
+#   - widgets are only touched in the main (Qt) thread; the reading thread only reads an archive's metadata (and
+#     repairs damaged index files once the user agrees), the worker threads (Batch analyse's and the compile's) only
+#     read planes and write files, and the compile's log thread only writes its log
 #   - this file imports neither immersa.py nor immersa_pipeline_tools.py: the compile panel tells immersa.py where it
 #     wrote, and immersa.py hands that folder to Batch analyse
 
@@ -67,6 +67,7 @@ import queue
 import threading
 import traceback
 import xml.etree.ElementTree as ET
+from xml.parsers import expat
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -113,7 +114,11 @@ from superqt import QElidingLabel  # a label that shortens its text with '...' t
 # (same size and modification time), so reading the archive again, e.g. at Compile! or Run!, takes no time.
 # The index is compared with the kw.txt's counts and anything that doesn't match is returned as a warning (an
 # interrupted copy, or a measurement stopped early); nothing is changed. A measurement that can't be read is skipped
-# with a warning, so a folder with no usable measurement returns its reasons. Harmony 4.x archives (no hs folder, an
+# with a warning, so a folder with no usable measurement returns its reasons. An index.xml that is whole but has other
+# data after its end (written over a longer file without being cut to its new length, by a sync client, a network
+# drive or an interrupted copy) is found as such (_document_end), and its warning is a DamagedIndex, which a panel
+# offers to repair (ArchiveChoice, group 6): repair_index cuts the file at its end, checks it can be read, and keeps
+# the original beside it as <name>.damaged. Nothing else is repaired. Harmony 4.x archives (no hs folder, an
 # IMAGES.sqlite database and UUID named TIFFs) are not read. A plate's size is its index's PlateRows x PlateColumns;
 # an index without them (or with wells outside them) gets the smallest standard plate (6 to 1536 wells) holding its
 # wells.
@@ -131,6 +136,7 @@ from superqt import QElidingLabel  # a label that shortens its text with '...' t
 #          c. the cache, if the kw.txt and index.xml are unchanged => Plate, warnings: done
 #          d. _read_index(index)                          planes, channels, z positions, time offsets, plate details,
 #                                                         flatfield texts (|- _to_um, _to_seconds: units)
+#             bad xml: _document_end(index)               whole but with data after its end: a DamagedIndex warning
 #          e. channel names, wells, fields, planes, timepoints, voxel size; plate size (_plate_size) => Plate
 #          f. _cross_check(keywords, plate)               warnings
 #        only if flatfield: _flatfield_profiles(measurement folder, plate) => a copy of the Plate with its profiles
@@ -142,6 +148,8 @@ from superqt import QElidingLabel  # a label that shortens its text with '...' t
 #   archive_folders(folder)                            => (archive folder, hs folder)
 #     |- _is_measurement, _find_hs                        a measurement folder; hs down a chain of single subfolders
 #   looks_like_archive(folder)                         => whether it is (or is in) an archive: a hint for the user
+#   repair_index(DamagedIndex)                         => the original's new path; the index.xml cut at its end,
+#                                                         checked with _read_index (ArchiveChoice's reading thread)
 #   _no_measurements(folder, warnings)                 => the message for a folder with no usable measurement, with
 #                                                         the reasons (the warnings) for any found but not usable
 
@@ -151,6 +159,8 @@ HARMONY_4_NOTE = ("No Harmony 5.x measurements (folders holding a .kw.txt file a
 HS_DEPTH = 10  # how many single subfolders deep hs is looked for
 INDEX_NAMES = ("index.xml", "Index.xml", "index.idx.xml", "Index.idx.xml")  # tried before listing the folder
 URL_SEPARATOR = re.compile(r"[\\/]")  # between the folders of a plane's URL in the index: / or \
+CHUNK = 1 << 20  # bytes read at a time when a damaged index.xml is checked or repaired
+DAMAGED = ".damaged"  # added to the name of a repaired index.xml's original, kept beside it
 
 @dataclass
 class Plate:  # one measurement (plate) of an archive, as its kw.txt and images/index.xml describe it
@@ -286,6 +296,13 @@ def _read_measurement(measurement):  # measurement folder -> (Plate or None, war
     try:
         images, channels, z_positions, time_offsets, details, texts = _read_index(index_path)
     except (ET.ParseError, KeyError, ValueError, TypeError) as error:
+        end = _document_end(index_path) if isinstance(error, ET.ParseError) else None
+        if end is not None:  # whole, with data after its end: a DamagedIndex, which the panel offers to repair
+            extra = os.path.getsize(index_path) - end
+            return None, [DamagedIndex(f"Plate {name} ({guid}): {index_path} has {plural(extra, 'byte')} of data "
+                                       f"after its end (left from an older copy of the file), so it couldn't be read "
+                                       f"and the plate is skipped; choosing the archive again offers to repair it",
+                                       index_path, end, extra, f"{name} ({guid})")]
         return None, [f"Plate {name} ({guid}): {index_path} couldn't be read ({type(error).__name__}: {error}), so "
                       f"it is skipped"]
     if not images:
@@ -421,6 +438,107 @@ def _read_index(index_path):  # images/index.xml -> (planes, channels, z positio
         if tag == 'Image':
             element.clear()  # read: its children are no longer needed
     return images, channels, z_positions, time_offsets, details, texts
+
+class DamagedIndex(str):  # a warning about an index.xml with data after its end, which repair_index can cut off
+    """
+    The text is the warning (a str, so it goes wherever a warning does); path is the index.xml, end the bytes up to
+    and including its end (the root element's end tag), extra the bytes after it, plate the plate's name and GUID.
+    """
+    def __new__(cls, text, path, end, extra, plate):
+        warning = super().__new__(cls, text)
+        warning.path, warning.end, warning.extra, warning.plate = path, end, extra, plate
+        return warning
+
+def _document_end(index_path):  # an xml that can't be read -> bytes up to its root's end, if only what follows is bad
+    """
+    An index.xml written over a longer one without being cut to its new length (by a sync client, a network drive or an
+    interrupted copy) holds the whole document, then the old file's last bytes (or zeros). The file is read as a stream
+    until its root element ends: if the xml is well formed up to there and something other than white space follows,
+    returns the number of bytes up to and including the root's end tag. None if the xml is bad within the document or
+    is cut short (neither can be repaired), or if the file can't be read.
+    """
+    parser = expat.ParserCreate()
+    depth, end_tag = 0, None  # elements open; where the root's end tag starts
+
+    def start(name, attributes):
+        nonlocal depth
+        depth += 1
+
+    def end(name):
+        nonlocal depth, end_tag
+        depth -= 1
+        if depth == 0 and end_tag is None:
+            end_tag = parser.CurrentByteIndex
+
+    parser.StartElementHandler, parser.EndElementHandler = start, end
+    try:
+        with open(index_path, "rb") as file:
+            try:
+                while end_tag is None and (chunk := file.read(CHUNK)):
+                    parser.Parse(chunk, False)
+            except expat.ExpatError:  # bad xml: after the root's end (then end_tag is set), or within it
+                pass
+            if end_tag is None:
+                return None
+            file.seek(end_tag)
+            close = file.read(1024).find(b">")
+            if close < 0:
+                return None
+            end = end_tag + close + 1
+            file.seek(end)
+            while chunk := file.read(CHUNK):
+                if chunk.strip():  # (zeros aren't white space)
+                    return end
+    except OSError:
+        return None
+    return None  # only white space after the end: not this damage
+
+def repair_index(damaged):  # DamagedIndex -> path the original is kept at; the index.xml cut at its end, checked
+    """
+    The first damaged.end bytes are written to a temporary file beside it, which must read as an index with images
+    (_read_index); then the original is renamed <name>.damaged (.damaged.2, ... if taken), and the temporary file takes
+    its name. Raises ValueError if the file has changed since it was checked or the cut file can't be read, OSError if
+    a file can't be written or renamed; either way the index.xml is left as it was.
+    """
+    path, part = damaged.path, damaged.path + TEMPORARY
+    if os.path.getsize(path) != damaged.end + damaged.extra:
+        raise ValueError("it has changed since it was checked")
+    try:
+        with open(path, "rb") as source, open(part, "wb") as target:
+            left = damaged.end
+            while left > 0:
+                chunk = source.read(min(left, CHUNK))
+                if not chunk:
+                    raise ValueError("it has changed since it was checked")
+                target.write(chunk)
+                left -= len(chunk)
+        try:
+            images = _read_index(part)[0]
+        except (ET.ParseError, KeyError, ValueError, TypeError) as error:
+            raise ValueError(f"cut at its end it still can't be read ({type(error).__name__}: {error})") from None
+        if not images:
+            raise ValueError("cut at its end it lists no images")
+        backup, n = path + DAMAGED, 1
+        while os.path.exists(backup):
+            n += 1
+            backup = f"{path}{DAMAGED}.{n}"
+        os.replace(path, backup)
+    except BaseException:
+        _remove_quietly(part)
+        raise
+    try:
+        os.replace(part, path)
+    except OSError:
+        os.replace(backup, path)  # the original back
+        _remove_quietly(part)
+        raise
+    return backup
+
+def _remove_quietly(path):  # deletes a file if it is there and can be deleted
+    try:
+        os.remove(path)
+    except OSError:
+        pass
 
 def _plate_size(field_ids, rows, columns):  # (rows, columns) of a plate: the index's, else a standard plate's
     """
@@ -1698,23 +1816,30 @@ class SummaryWindow(QWidget):  # each plate name and well name of a layout, with
 # is another archive, the layout is cleared and its windows closed (a layout is for one archive). A folder that can't be
 # used leaves the archive chosen before (if any) as it was, with an error message that gives the reasons for any
 # measurement found but not usable.
+# A read whose warnings include a DamagedIndex (an index.xml with data after its end, group 1) asks, in a popup, whether
+# to repair those files: Repair reads the folder again, repairing them first in the reading thread (the panel says
+# 'Repairing index files...'), and a file that can't be repaired is said in a warning, not asked about again; Cancel
+# goes on without those plates, as for any other measurement that can't be read.
 # The layout is a file (layout_path, with its Layout kept as layout): Edit layout shows the layout window (group 5)
 # for the archive, made once per archive and starting from the layout in use (if any); its Save and Load, and
 # Load layout, make the file the layout, show the summary window, and send changed. Each time the archive, the reading
 # or the layout changes (and every 250 ms while reading), changed is sent, for the panel to update its labels and
-# buttons. All but the reading thread's work run in the main (Qt) thread: the reading thread only reads, and leaves
-# its result in a queue that a timer of the main thread empties every 250 ms (as Batch analyse's progress window does).
+# buttons. All but the reading thread's work run in the main (Qt) thread: the reading thread only reads (and repairs
+# index files after Repair), and leaves its result in a queue that a timer of the main thread empties every 250 ms (as
+# Batch analyse's progress window does).
 # The result isn't handed back through a Qt signal from the reading thread: such a signal isn't delivered reliably on
 # every system while napari is idle, which left the layout buttons greyed until some other event came.
 #
 # FLOW (in call order)
 #   panel: folder chosen  -> choose(folder)                => reading set; the timer started; changed
-#     reading thread: _read(read number, folder)           => (read number, folder, result) put in the queue
+#     reading thread: _read(read number, folder, repairs)  => (read number, folder, result) put in the queue
+#       |- repair_index (group 1), for each of repairs        (after Repair; a failure is a warning)
 #       |- read_archive(folder, progress)                     plates, warnings (OSError: a message)
 #            |- _set_progress                                 measurements read so far, for reading_text
 #     every 250 ms: _poll()                                => changed while reading (reading_text); the timer
 #                                                             stopped once the read has ended
 #     _finish(read number, folder, result), from _poll     (dropped unless the latest read)
+#       DamagedIndex warnings (not after a repair): _ask_repair => popup; Repair: choose(folder, repairs), done
 #       usable: the archive, its plates and warnings (shown); another archive: _clear_layout()
 #       not usable: refused; error with the reasons; the archive before kept
 #       => reading cleared; changed
@@ -1726,6 +1851,16 @@ class SummaryWindow(QWidget):  # each plate name and well name of a layout, with
 #   _layout_chosen(path, layout)                           => layout_path, layout; SummaryWindow shown; changed
 #   panel: Compile! / Run! -> confirm_layout(action)        => no layout: a popup asks whether to go on with every well
 #                             (then the panel reads layout_path again: _layout_or_default, group 2)
+
+REPAIRS_LISTED = 10  # damaged index files listed by name in the repair popup (the rest counted)
+
+def _ask(parent, title, text, action):  # a warning popup with action's button (e.g. 'Repair') and Cancel -> action
+    box = QMessageBox(QMessageBox.Icon.Warning, title, text, QMessageBox.StandardButton.Cancel, parent)
+    box.setStyleSheet("QLabel#qt_msgbox_label { min-width: 560px; }")  # wide enough for a plate's name and GUID
+    button = box.addButton(action, QMessageBox.ButtonRole.AcceptRole)
+    box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+    box.exec()
+    return box.clickedButton() is button
 
 class ArchiveChoice(QObject):  # a panel's archive: read in the background, its layout, the layout and summary windows
     changed = Signal()  # the archive, its reading or its layout changed: the panel updates its widgets
@@ -1743,6 +1878,7 @@ class ArchiveChoice(QObject):  # a panel's archive: read in the background, its 
         self.layout_path, self.layout = None, None  # the layout file and its Layout (None: every well, Harmony's)
         self.reading = None  # the folder being read; None when not reading
         self.refused = None  # the folder last chosen, if it couldn't be used (the archive before, if any, kept)
+        self._repairing = False  # the latest read repairs index files first (then it doesn't offer to again)
         self._reads = 0  # the latest read's number: an earlier read's result is dropped
         self._window = self._summary = None  # the layout window (made once per archive) and the last summary window
         self._results = queue.Queue()  # (read number, folder, result) of each read that has ended, for _poll
@@ -1752,17 +1888,27 @@ class ArchiveChoice(QObject):  # a panel's archive: read in the background, its 
         self._timer.setInterval(250)
         self._timer.timeout.connect(self._poll)
 
-    def choose(self, folder):  # reads the folder in a background thread; changed is sent now, while and when read
+    def choose(self, folder, repairs=()):  # reads the folder in a background thread; changed sent now, while, when read
+        """
+        repairs: DamagedIndex warnings whose index files are repaired first (in the same thread).
+        """
         self._reads += 1
-        self.reading, self.refused = folder, None
+        self.reading, self.refused, self._repairing = folder, None, bool(repairs)
         self._progress, self._started = (0, 0), time.perf_counter()
-        threading.Thread(target=self._read, args=(self._reads, folder), daemon=True).start()
+        threading.Thread(target=self._read, args=(self._reads, folder, tuple(repairs)), daemon=True).start()
         self._timer.start()
         self.changed.emit()
 
-    def _read(self, number, folder):  # reads the folder as an archive (reading thread); the result goes in the queue
+    def _read(self, number, folder, repairs):  # repairs, then reads the folder (reading thread); result in the queue
+        notes = []  # repairs that failed
+        for damaged in repairs:
+            try:
+                repair_index(damaged)
+            except (OSError, ValueError) as error:
+                notes.append(f"Plate {damaged.plate}: {damaged.path} couldn't be repaired ({error})")
         try:
-            result = read_archive(folder, progress=partial(self._set_progress, number))
+            plates, warnings = read_archive(folder, progress=partial(self._set_progress, number))
+            result = plates, notes + warnings
         except OSError as error:
             result = f"'{folder}' couldn't be read: {error}."
         self._results.put((number, folder, result))
@@ -1787,6 +1933,8 @@ class ArchiveChoice(QObject):  # a panel's archive: read in the background, its 
         if not self.reading:
             return ""
         done, total = self._progress
+        if self._repairing and not total:  # the repairs come before the read
+            return f"Repairing index files... {time.perf_counter() - self._started:.0f} s"
         plates = f" plate {min(done + 1, total)} of {total}," if total > 1 else ""
         return f"Reading archive...{plates} {time.perf_counter() - self._started:.0f} s"
 
@@ -1794,6 +1942,11 @@ class ArchiveChoice(QObject):  # a panel's archive: read in the background, its 
         if number != self._reads:  # another folder has been chosen since
             return
         self.reading = None
+        if not isinstance(result, str) and not self._repairing:
+            damaged = [warning for warning in result[1] if isinstance(warning, DamagedIndex)]
+            if damaged and self._ask_repair(damaged, len(result[0])):
+                self.choose(folder, damaged)  # read again once repaired
+                return
         kept = (f" The archive chosen before ({os.path.basename(self.folder) or self.folder}) is kept."
                 if self.folder else "")
         if isinstance(result, str):
@@ -1811,6 +1964,24 @@ class ArchiveChoice(QObject):  # a panel's archive: read in the background, its 
             if self.warnings:
                 show_warning(f"{self._title}: " + "; ".join(self.warnings))
         self.changed.emit()
+
+    def _ask_repair(self, damaged, n_read):  # a popup: the damaged index files, Repair or Cancel -> Repair clicked
+        """
+        damaged: DamagedIndex warnings; n_read: the plates read without them.
+        """
+        n = len(damaged)
+        listed = "\n".join(f"\u2022 {d.plate}: {plural(d.extra, 'byte')} after its end"
+                           for d in damaged[:REPAIRS_LISTED])
+        if n > REPAIRS_LISTED:
+            listed += f"\n\u2022 and {n - REPAIRS_LISTED} more"
+        these = "this plate" if n == 1 else "these plates"
+        rest = f": only the other {plural(n_read, 'plate')} {'is' if n_read == 1 else 'are'} used" if n_read else ""
+        text = (f"The index.xml of {plural(n, 'plate')} can't be read: the file is whole, but data follows its end, "
+                f"most likely left from an older copy of the file (written over without being cut to its new length, "
+                f"e.g. by a sync client or an interrupted copy).\n\n{listed}\n\nRepair cuts that data off and checks "
+                f"the file can be read. The original is kept beside it, with {DAMAGED} added to its name.\n\nCancel "
+                f"skips {these}{rest}.")
+        return _ask(self._owner.window(), f"{self._title}: damaged index files", text, "Repair")
 
     def _clear_layout(self):  # no layout, and its windows closed (another archive was chosen)
         self.layout_path = self.layout = None
