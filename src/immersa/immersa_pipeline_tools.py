@@ -45,7 +45,7 @@
 #   - an image's "path" is its file's path; for a field of a Harmony archive, <archive folder>/<field's name>, a name
 #     only (no file is there), read by HarmonySource.read
 #   - functions starting with _ are internal; immersa.py uses StepType, BatchPanel, link_enabled, set_choices,
-#     axes_for, pixel_size, divider, IMAGE_EXTENSIONS, POSITIONAL_AXES and NO_RESULT
+#     axes_for, pixel_size, divider, image_channel, IMAGE_EXTENSIONS, POSITIONAL_AXES and NO_RESULT
 #   - the windows' look is immersa_harmony_tools.py's, shared with its windows: FLAG_COLOUR, highlight_colour,
 #     header_style, header_button and clock_text; and so are plural's counts ('1 image', '3 images')
 #   - Harmony archives are read by immersa_harmony_tools.py (imported below), which imports neither this file nor
@@ -2131,6 +2131,15 @@ def sample_name(path):  # image -> (sample name, image number; None if it has no
 #                    |- _gcd              pixel centres on each hull edge, for Pick's theorem
 #                    |- _ferets           Max length and Min width (rotating callipers)
 
+def image_channel(image, c):  # one channel of a (channel, z, y, x) or (z, y, x) array; ValueError if it hasn't it
+    """
+    A 3D array is one channel (0). Used by the measurements here and by immersa.py's pipeline steps.
+    """
+    n_channels = image.shape[0] if image.ndim == 4 else 1
+    if not 0 <= c < n_channels:
+        raise ValueError(f"the image has {n_channels} channel{'s' if n_channels > 1 else ''}, so no channel {c}")
+    return image[c] if image.ndim == 4 else image
+
 class _ImageMeasures:  # one image's results, and measurements of them, each worked out once (worker thread)
     def __init__(self, image, results, layers):  # image: (channel, z, y, x) or (z, y, x); layers: name -> _Layer
         self._image, self._results, self._layers = image, results, layers
@@ -2141,11 +2150,8 @@ class _ImageMeasures:  # one image's results, and measurements of them, each wor
             self._done[key] = make()
         return self._done[key]
 
-    def channel(self, c):  # one channel's 3D (z, y, x) stack; ValueError if the image hasn't it
-        n_channels = self._image.shape[0] if self._image.ndim == 4 else 1
-        if not 0 <= c < n_channels:
-            raise ValueError(f"the image has {n_channels} channel{'s' if n_channels > 1 else ''}, so no channel {c}")
-        return self._image[c] if self._image.ndim == 4 else self._image
+    def channel(self, c):  # one channel's 3D (z, y, x) stack; ValueError if the image hasn't it (image_channel)
+        return image_channel(self._image, c)
 
     def n_labels(self, name):  # a result's highest label
         return self._once(("n_labels", name), lambda: int(self._results[name].max(initial=0)))
