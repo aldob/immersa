@@ -273,7 +273,7 @@ class NucleiInfo:  # Find nuclei settings, stored on the nuclei layer
 class FociInfo:  # Find foci settings, stored on the foci layer
     image_id: object        # layer_id() of the image layer
     channel: int
-    object_id: object       # layer_id() of the labels layer the foci were searched for in
+    object_id: object       # layer_id() of the labels layer the foci were searched for in (None: Objects None)
     threshold: int
     min_size: int           # Size range, in voxels: 0 is no limit
     max_size: int
@@ -836,16 +836,20 @@ def _run_sizes(runs, starts):  # number of voxels in each object's runs
 ###                                                                                                                  ###
 ########################################################################################################################
 # Foci are the 6-connected blobs above the foci threshold inside the objects (nuclei, or any labels layer), split where
-# they break into separate peaks as the threshold is raised. Works on the list of candidate voxels rather than whole
-# images: the only whole images made are the background normalised image (reused between clicks) and the final mask.
-# The Size range is min_size - max_size, where 0 means no limit. min_size is tested before splitting (and on each
-# piece); max_size only after, since touching foci can be over it until they are split. With Out of bounds, a focus
-# found inside an object carries on into the voxels outside every object, and its size is that of the whole focus;
-# splitting can leave a piece wholly outside the objects, which is kept (it belongs to a focus found inside one).
-# Split (0-100) sets how deep a dip between two peaks must be to split a focus there (group 7); 0 skips splitting.
+# they break into separate peaks as the threshold is raised. With Objects None, the whole image is one object: its
+# background (Background normalise) is the whole image's median without its foci. It is a mask of ones made for the
+# search (2 bytes a voxel, let go after), as the steps read the objects voxel by voxel; nothing is added to the viewer.
+# Works on the list of candidate voxels rather than whole images: the only whole images made are the background
+# normalised image (reused between clicks), the final mask, and with Objects None the mask of ones. The Size range is
+# min_size - max_size, where 0 means no limit. min_size is tested before splitting (and on each piece); max_size only
+# after, since touching foci can be over it until they are split. With Out of bounds, a focus found inside an object
+# carries on into the voxels outside every object, and its size is that of the whole focus; splitting can leave a piece
+# wholly outside the objects, which is kept (it belongs to a focus found inside one). Split (0-100) sets how deep a dip
+# between two peaks must be to split a focus there (group 7); 0 skips splitting.
 #
 # FLOW (in call order; "=>" is what each step passes on)
-#   findfoci_combined(image channel, objects labels from get_objects, settings)
+#   findfoci_combined(image channel, objects labels from get_objects (None: the whole image), settings)
+#     0. objects None: a mask of ones                    => the whole image as object 1
 #     1. candidate voxels (group 5):
 #          bgnorm on:  background_medians(image, objects)                 => background of each object (median
 #                                                                            without its foci), object voxel count
@@ -873,7 +877,8 @@ _normalised = threading.local()
 def findfoci_combined(dflist, nuclei, threshold=200, min_size=50, max_size=0,  # image + objects -> foci mask
                       bgnorm=True, out_of_bounds=False, split=100):
     """
-    Finds the foci inside the objects in `nuclei` (any labels the same shape as dflist, see get_objects). With bgnorm,
+    Finds the foci inside the objects in `nuclei` (any labels the same shape as dflist, see get_objects; None: the
+    whole image as one object). With bgnorm,
     each object's background (its median without its foci, see background_medians) is subtracted from its voxels first.
     With out_of_bounds, foci carry on outside the objects (see _add_out_of_bounds), and the sizes are of whole foci.
     min_size and max_size are in voxels, 0 for no limit. split: 0 no splitting (step 3 is skipped), 1-100 how deep a
@@ -881,6 +886,8 @@ def findfoci_combined(dflist, nuclei, threshold=200, min_size=50, max_size=0,  #
     Returns the foci label mask (uint16, or uint32 for 65535+ foci). A 2D image and objects are taken as one z slice,
     and the mask given back 2D.
     """
+    if nuclei is None:  # Objects None: the whole image is object 1 (uint16, as get_objects gives: no new compiling)
+        nuclei = np.ones(np.shape(dflist), np.uint16)
     if np.shape(nuclei) != np.shape(dflist):  # the numba functions read both images voxel by voxel
         raise ValueError(f"the objects ({' x '.join(map(str, np.shape(nuclei)))}) and the image channel "
                          f"({' x '.join(map(str, np.shape(dflist)))}) are not the same size")
@@ -2356,15 +2363,15 @@ def _reflect(i, n):  # index i mirrored into 0..n-1, as scipy.ndimage's 'reflect
 ########################################################################################################################
 # The three analysis panels (magicgui). A click runs the analysis (on the chosen image channel, or for Pad objects on
 # the chosen result layer) and adds the result as a labels layer, with its settings in the layer's metadata (see LAYER
-# INFORMATION). The dropdowns are filled from viewer.layers. The Size settings are SizeRange widgets ('min - max', 0
-# for no limit, large numbers as 1e6), defined first because the panels' decorators use it. Each panel's widget
-# options (its @magicgui arguments other than the button) are kept in a dict, FIND_NUCLEI_OPTIONS and so on, so that
-# the pipeline window can make the same widgets without the button (group 12). Each panel sits under a header button
-# (made in RUN) that shows or hides it; the fourth and fifth panels, Batch analyse and Harmony compile, are made by
+# INFORMATION). The dropdowns are filled from viewer.layers; Find foci's Objects also has None (the whole image), last,
+# which it starts on until a labels layer other than foci appears. The Size settings are SizeRange widgets ('min - max',
+# 0 for no limit, large numbers as 1e6), defined first because the panels' decorators use it. Each panel's widget
+# options (its @magicgui arguments other than the button) are kept in a dict, FIND_NUCLEI_OPTIONS and so on, so that the
+# pipeline window can make the same widgets without the button (group 12). Each panel sits under a header button (made
+# in RUN) that shows or hides it; the fourth and fifth panels, Batch analyse and Harmony compile, are made by
 # immersa_pipeline_tools.py and immersa_harmony_tools.py. A result layer takes the z, y and x scale and units of the
 # layer it was made from (its image, or for Pad objects the objects layer: _mask_scale), so it lines up with it, in µm
-# where that is (see LAYER INFORMATION).
-# PANEL_WIDTH and SIZE_BOX_WIDTH below set the widths.
+# where that is (see LAYER INFORMATION). PANEL_WIDTH and SIZE_BOX_WIDTH below set the widths.
 #
 # FLOW (in call order)
 #   Find nuclei click -> find_nuclei_widget(settings)
@@ -2375,7 +2382,8 @@ def _reflect(i, n):  # index i mirrored into 0..n-1, as scipy.ndimage's 'reflect
 #          |- _mask_scale                                               the image's z, y and x scale and units
 #   Find foci click -> find_foci_widget(settings)
 #     1. get_objects(objects layer, image layer, channel)            => objects labels, warning
-#                                                                       (unusable: error shown, stops here)
+#                                                                       (unusable: error shown, stops here; Objects
+#                                                                       None: no labels, the whole image)
 #     2. get_volume(image layer, channel)                            => image channel
 #     3. findfoci_combined(image channel, objects labels, settings)  => foci mask
 #     4. layer_id, FociInfo                                          => settings record
@@ -2388,7 +2396,8 @@ def _reflect(i, n):  # index i mirrored into 0..n-1, as scipy.ndimage's 'reflect
 #                                                                       scale
 #   Image dropdown changed        -> image_changed(panel, image name) => Channel choices, Threshold and size limits
 #                                      |- image_axes                     the image's channels and voxels
-#   layer added, removed, renamed -> update_dropdowns()               => Image and Objects choices of all panels
+#   layer added, removed, renamed -> update_dropdowns()               => Image and Objects choices of all panels (Find
+#                                                                        foci's: every labels layer, then None)
 #   panel header clicked          -> _show_panel(header, panel, title, shown) => panel shown or hidden, arrow to match
 
 # Widths in pixels: change these to suit the screen (the dock can still be dragged wider or narrower). A digit is ~8 px
@@ -2526,19 +2535,22 @@ def find_foci_widget(Image: str, Channel: str, Objects: str, Threshold: int = 20
     find_foci_widget.enabled = False  # no second click while running
     try:
         layer, c = viewer.layers[Image], int(Channel)
-        objects_layer = viewer.layers[Objects]  # any labels layer: foci are searched for inside its objects
-        try:
-            mask_data, warning = get_objects(objects_layer, layer, c)
-        except ValueError as error:  # e.g. objects made for another image: say so rather than run
-            napari.utils.notifications.show_error(f"Find foci: {error}")
-            return
-        if warning:
-            napari.utils.notifications.show_warning(f"Find foci: {warning}")
+        objects_layer = mask_data = None  # Objects None: the whole image (findfoci_combined)
+        if Objects != pipeline.NO_RESULT:
+            objects_layer = viewer.layers[Objects]  # any labels layer: foci are searched for inside its objects
+            try:
+                mask_data, warning = get_objects(objects_layer, layer, c)
+            except ValueError as error:  # e.g. objects made for another image: say so rather than run
+                napari.utils.notifications.show_error(f"Find foci: {error}")
+                return
+            if warning:
+                napari.utils.notifications.show_warning(f"Find foci: {warning}")
         min_size, max_size = Size
         foci = findfoci_combined(get_volume(layer, c), mask_data, threshold=Threshold, min_size=min_size,
                                  max_size=max_size, bgnorm=bgnorm, out_of_bounds=out_of_bounds, split=Split)
         _add_result(foci, name_user, 'Foci', 'foci', layer.name, c,
-                    FociInfo(image_id=layer_id(layer), channel=c, object_id=layer_id(objects_layer), threshold=Threshold,
+                    FociInfo(image_id=layer_id(layer), channel=c, threshold=Threshold,
+                             object_id=layer_id(objects_layer) if objects_layer is not None else None,
                              min_size=min_size, max_size=max_size, split=Split, bgnorm=bgnorm, out_of_bounds=out_of_bounds),
                     like=layer)
     finally:
@@ -2620,7 +2632,11 @@ def update_dropdowns(event=None):  # refreshes the Image and Objects dropdowns f
     find_nuclei_widget.Image.choices = images
     find_foci_widget.Image.choices = images
     labels = [l for l in viewer.layers if isinstance(l, napari.layers.Labels)]
-    find_foci_widget.Objects.choices = [l.name for l in labels]  # every labels layer
+    objects, had_none_only = find_foci_widget.Objects, list(find_foci_widget.Objects.choices) == [pipeline.NO_RESULT]
+    pipeline.set_choices(objects, [l.name for l in labels] + [pipeline.NO_RESULT])  # every labels layer, then None
+    found_in = [l.name for l in labels if l.metadata.get('type') != 'foci']  # (foci are not objects to search in)
+    if had_none_only and found_in:  # the first objects to search in: chosen, as before None was a choice
+        objects.value = found_in[0]
     pad_objects_widget.Objects.choices = [l.name for l in labels if 'type' in l.metadata]  # only layers made here
 
 def _show_panel(header, panel, title, shown):  # shows or hides a panel under its header button, with an arrow to match
@@ -2643,8 +2659,9 @@ def _show_panel(header, panel, title, shown):  # shows or hides a panel under it
 #   - result_name is the name a new step's result starts with;
 #   - inputs are the settings that pick an earlier step's result to work on (Objects);
 #   - parent is the input whose objects the result is found in (Find foci's Objects), so the tables count each
-#     object's foci; channel_from is the input whose channel the result is measured in, for Pad objects, which has no
-#     Channel of its own;
+#     object's foci; none_allowed are inputs that can be None (Find foci's Objects: the whole image, no parent);
+#     channel_from is the input whose channel the result is measured in, for Pad objects, which has no Channel of its
+#     own;
 #   - run analyses one image.
 # The run functions are called in worker threads, several images at once, so they must not touch the viewer or any
 # widget. Each image is read from its file, not from a layer, and its results are kept only until they are measured
@@ -2682,11 +2699,13 @@ def _batch_find_nuclei(image, results, settings):  # Find nuclei step on one ima
 
 def _batch_find_foci(image, results, settings):  # Find foci step on one image -> foci mask
     """
-    As _batch_find_nuclei; settings['Objects'] is the name of the result above whose objects the foci are found in.
-    The objects come from the same image, so they always match its size and need none of get_objects' checks.
+    As _batch_find_nuclei; settings['Objects'] is the name of the result above whose objects the foci are found in
+    (pipeline.NO_RESULT: the whole image). The objects come from the same image, so they always match its size and need
+    none of get_objects' checks.
     """
     min_size, max_size = settings['Size']
-    return findfoci_combined(_batch_channel(image, settings['Channel']), results[settings['Objects']],
+    objects = None if settings['Objects'] == pipeline.NO_RESULT else results[settings['Objects']]
+    return findfoci_combined(_batch_channel(image, settings['Channel']), objects,
                              threshold=settings['Threshold'], min_size=min_size, max_size=max_size,
                              bgnorm=settings['bgnorm'], out_of_bounds=settings['out_of_bounds'],
                              split=settings['Split'])
@@ -2699,7 +2718,8 @@ STEP_TYPES = (  # the image steps a pipeline can have, in the order the pipeline
     pipeline.StepType(key='find_nuclei', title='FIND NUCLEI', panel=find_nuclei_widget, options=FIND_NUCLEI_OPTIONS,
                       result_name='Nuclei', run=_batch_find_nuclei),
     pipeline.StepType(key='find_foci', title='FIND FOCI', panel=find_foci_widget, options=FIND_FOCI_OPTIONS,
-                      result_name='Foci', run=_batch_find_foci, inputs=('Objects',), parent='Objects'),
+                      result_name='Foci', run=_batch_find_foci, inputs=('Objects',), parent='Objects',
+                      none_allowed=('Objects',)),
     pipeline.StepType(key='pad_objects', title='PAD OBJECTS', panel=pad_objects_widget, options=PAD_OBJECTS_OPTIONS,
                       result_name='Padded', run=_batch_pad_objects, inputs=('Objects',), channel_from='Objects',
                       enabled_by={'Contact': 'merge'}),

@@ -193,6 +193,7 @@ def test_start_up(app):  # opened with the image given; main window settings for
     for icon in (QApplication.instance().windowIcon(), app.viewer.window._qt_window.windowIcon()):  # not napari's
         assert {s.width() for s in icon.availableSizes()} == {16, 24, 32, 48, 64, 128, 256}
     assert list(fn.Channel.choices) == [0, 1]  # the image given on the command line is open
+    assert list(ff.Objects.choices) == ["None"]  # no labels layers yet: only None (the whole image)
     # main window settings that new pipeline steps must start from
     fn.Threshold.value = 210
     fn.Size.value = (2500, 900000)
@@ -261,8 +262,15 @@ def test_steps_inherit_settings_and_link(app):  # new steps take the main window
     assert not app.module.pad_objects_widget.Contact.enabled
     assert s1.refs["Objects"] is s0 and s1.settings["Objects"].value == "Nuclei"  # nearest result above
     assert s2.refs["Objects"] is s1 and s2.settings["Objects"].value == "Foci"
-    assert list(s1.settings["Objects"].choices) == ["Nuclei"]  # only results above
+    assert list(s1.settings["Objects"].choices) == ["Nuclei", "None"]  # only results above (Find foci: and None)
     assert list(s2.settings["Objects"].choices) == ["Nuclei", "Foci"]
+    # Find foci's Objects None: the whole image, so its result has no parent; no flag
+    s1.settings["Objects"].value = "None"; wait(0.1)
+    assert s1.refs["Objects"] is app.pipeline._NO_RESULT_REF and s1.step().settings["Objects"] == "None"
+    assert app.pipeline.FLAG_COLOUR not in s1.header.styleSheet()
+    assert app.pipeline.result_layers([s.step() for s in steps])["Foci"].parent is None
+    s1.settings["Objects"].value = "Nuclei"; wait(0.1)
+    assert s1.refs["Objects"] is s0
     assert list(s0.settings["Image"].choices) == ["each image"] and not s0.settings["Image"].enabled
     assert all(s.settings.call_button is None for s in steps)
     s2.settings["Objects"].value = "Nuclei"; wait(0.1)
@@ -282,7 +290,7 @@ def test_add_above_remove_and_rename(app):  # adding above a step, removing one 
     assert [s.type.key for s in pw._steps] == ["find_nuclei", "find_nuclei", "find_foci", "pad_objects"]
     new = pw._steps[1]
     assert new.name == "Nuclei [1]"
-    assert s1.refs["Objects"] is s0 and list(s1.settings["Objects"].choices) == ["Nuclei", "Nuclei [1]"]
+    assert s1.refs["Objects"] is s0 and list(s1.settings["Objects"].choices) == ["Nuclei", "Nuclei [1]", "None"]
     s1.header.click(); wait(0.1)  # clicking a selected step deselects it
     assert not s1.header.isChecked() and not pw._remove_button.isEnabled()
     # removing the first Nuclei: Find foci and Pad objects lose their input and are flagged
@@ -814,6 +822,47 @@ def test_main_window_2d_and_5d(app, tmp_path):  # the panels on a time series an
     assert np.asarray(viewer.layers[-1].data).shape == (512, 512)
     for layer in list(viewer.layers)[1:]:  # as the tests before found it: the first image only
         viewer.layers.remove(layer)
+
+
+def test_find_foci_whole_image(app):  # Find foci with Objects None: the whole image as one object; Batch too
+    need(app, "started")
+    module, viewer, pipeline = app.module, app.viewer, app.pipeline
+    ff, fn = module.find_foci_widget, module.find_nuclei_widget
+    keys = ("Channel", "Threshold", "Size", "bgnorm", "out_of_bounds", "Split")
+    before = {key: getattr(ff, key).value for key in keys}  # put back at the end, for the tests after
+    image = viewer.layers[0]
+    assert len(viewer.layers) == 1 and list(ff.Objects.choices) == ["None"] and ff.Objects.value == "None"
+    settings = dict(threshold=200, min_size=50, max_size=0, bgnorm=True, out_of_bounds=False, split=100)
+    ff.Image.value, ff.Channel.value, ff.Threshold.value, ff.Size.value = image.name, 1, 200, (50, 0)
+    ff.bgnorm.value, ff.out_of_bounds.value, ff.Split.value = True, False, 100
+    ff(); wait(0.1)
+    foci, volume = viewer.layers[-1], module.get_volume(image, 1)
+    expected = module.findfoci_combined(volume, np.ones(volume.shape, np.uint16), **settings)
+    assert expected.max() > 0 and np.array_equal(foci.data, expected)
+    assert foci.metadata["analysis"].object_id is None  # no objects layer
+    # a Batch analyse step: the same foci; its result has no parent, so no foci-per-object table; saved and read back
+    step_settings = dict(Channel=1, Objects="None", Threshold=200, Size=(50, 0), bgnorm=True, out_of_bounds=False,
+                         Split=100)
+    assert np.array_equal(module._batch_find_foci(np.asarray(image.data), {}, step_settings), expected)
+    foci_type = next(t for t in module.STEP_TYPES if t.key == "find_foci")
+    path = os.path.join(app.work, "whole_image.json")
+    pipeline.write_pipeline(path, [pipeline.Step(foci_type, "Foci", dict(pipeline.setting_defaults(foci_type),
+                                                                         **step_settings))])
+    steps, _ = pipeline.read_pipeline(path, app.batch._step_types)
+    assert steps[0].settings["Objects"] == "None" and not pipeline.pipeline_problems(steps)
+    layers = pipeline.result_layers(steps)
+    assert layers["Foci"].parent is None
+    assert not [table for table in pipeline._default_tables(layers) if table.key.startswith("Foci_per")]
+    assert ff.Objects.value == "None" and list(ff.Objects.choices) == [foci.name, "None"]  # a foci layer: not chosen
+    # the first objects to search in (not foci) become Objects' choice; None stays, last
+    viewer.layers.remove(foci)
+    fn.Image.value, fn.Channel.value = image.name, 0
+    fn(); wait(0.1)
+    assert ff.Objects.value == viewer.layers[-1].name and list(ff.Objects.choices) == [ff.Objects.value, "None"]
+    for layer in list(viewer.layers)[1:]:  # as the tests before found it: the first image only
+        viewer.layers.remove(layer)
+    for key, value in before.items():
+        getattr(ff, key).value = value
 
 
 def grid_mouse(grid, action, row=None, column=None, where="well", modifiers=None):  # a mouse event on a plate grid

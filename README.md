@@ -97,7 +97,7 @@ analysis code compiles.
 | Panel | Does |
 |---|---|
 | **Find nuclei** | Finds nuclei in one channel |
-| **Find foci** | Finds foci inside nuclei (or any other objects) |
+| **Find foci** | Finds foci inside nuclei (or any other objects), or anywhere in the image (Objects: None) |
 | **Pad objects** | Grows objects outwards, or keeps only a ring around them; can merge objects that touch |
 | **Batch analyse** | Runs a pipeline on a folder of images, or on a Harmony archive |
 | **Harmony compile** | Writes a Harmony archive as one `.tiff` per field, ready for Batch analyse |
