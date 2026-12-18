@@ -885,8 +885,8 @@ def layout_totals(plates, layout, split_timepoints=False):  # (plates, wells, im
 # Flatfield correction is Harmony's: corrected = (raw - Mean * B) / F + Mean, where B and F are the background and
 # foreground polynomial maps (each about 1) and Mean the background mean in counts; with a background profile only, it
 # is raw - Mean * (B - 1), which has been checked against Harmony's own corrected images (the division by F has not).
-# The result is rounded and clipped to 0-65535 (uint16). The maps depend only on the profile and the image size, so
-# FlatfieldMaps works each out once and shares it between threads.
+# The result is rounded and clipped to 0-65535 (uint16). The maps (and Mean * B) depend only on the profile and the
+# image size, so FlatfieldMaps works each out once and shares it between threads; each plane then takes one array.
 #
 # FLOW (in call order; called by the panels' worker threads, and the layout window's reading thread for View image)
 #   read_field(field, maps, finder)
@@ -895,18 +895,18 @@ def layout_totals(plates, layout, split_timepoints=False):  # (plates, wells, im
 #       only if it isn't there: finder.find(images folder, file name) => its path elsewhere in the folder (none:
 #                                                         noted, left blank)
 #       only if the channel has a profile:
-#         maps.get(profile, plane size)                => (Mean, B map, F map), worked out the first time
-#           |- flatfield_maps                             Mean and the two maps
+#         maps.get(profile, plane size)                => (Mean, Mean * B, F map), worked out the first time
+#           |- flatfield_maps                             Mean, Mean * B and the F map
 #                |- _polynomial_map                       one polynomial profile over the image
 #         flatfield_correction(plane, maps)            => corrected plane
 #   => (timepoint, channel, z, y, x) array, the planes not found
 
 class FlatfieldMaps:  # each flatfield profile's maps, worked out once for each image size; shared by threads
     def __init__(self):  # no maps yet
-        self._maps = {}  # (id of the profile, image shape) -> (Mean, B map, F map)
+        self._maps = {}  # (id of the profile, image shape) -> (Mean, Mean * B, F map)
         self._lock = threading.Lock()  # held while the maps are looked up or added
 
-    def get(self, profile, shape):  # (Mean, B map or None, F map or None) of a profile over images of this shape
+    def get(self, profile, shape):  # flatfield_maps of a profile over images of this shape
         # the profiles are kept by their Plate for the whole run, so id() isn't reused while this is in use
         key = (id(profile), tuple(shape))
         with self._lock:
@@ -962,14 +962,18 @@ def read_field(field, maps, finder=None):  # Field -> ((timepoint, channel, z, y
         raise FileNotFoundError("none of this field's planes could be found")
     return stack, missing
 
-def flatfield_maps(profile, shape):  # a channel's profile -> (background Mean, B map or None, F map or None)
+def flatfield_maps(profile, shape):  # a channel's profile -> (background Mean, Mean * B map, F map or None)
+    """
+    Mean * B is the background a plane loses: a map, or Mean itself where the profile has no B map (B = 1).
+    """
     background = profile.get('Background') if isinstance(profile.get('Background'), dict) else {}
     foreground = profile.get('Foreground') if isinstance(profile.get('Foreground'), dict) else {}
     try:
         mean = float(background.get('Mean', 0.0))
     except (TypeError, ValueError):
         mean = 0.0
-    return mean, _polynomial_map(background.get('Profile'), shape), _polynomial_map(foreground.get('Profile'), shape)
+    b_map = _polynomial_map(background.get('Profile'), shape)
+    return mean, mean * (b_map if b_map is not None else 1.0), _polynomial_map(foreground.get('Profile'), shape)
 
 def _polynomial_map(profile, shape):  # one polynomial profile over a (y, x) image -> float64 map; None if not one
     """
@@ -993,11 +997,16 @@ def _polynomial_map(profile, shape):  # one polynomial profile over a (y, x) ima
     return f_map
 
 def flatfield_correction(image, maps):  # 2D plane -> flatfield corrected plane (uint16); maps from flatfield_maps
-    mean, b_map, f_map = maps
-    background = mean * (b_map if b_map is not None else 1.0)
-    foreground = f_map if f_map is not None else 1.0
-    corrected = (image.astype(np.float64) - background) / foreground + mean
-    return np.clip(np.rint(corrected), 0, 65535).astype(np.uint16)
+    # (raw - Mean * B) / F + Mean, worked out in one float64 array (no F map: F = 1, and dividing by 1 changes nothing)
+    mean, background, f_map = maps
+    corrected = image.astype(np.float64)
+    corrected -= background
+    if f_map is not None:
+        corrected /= f_map
+    corrected += mean
+    np.rint(corrected, out=corrected)
+    np.clip(corrected, 0, 65535, out=corrected)
+    return corrected.astype(np.uint16)
 
 
 ########################################################################################################################
