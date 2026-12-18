@@ -1374,7 +1374,8 @@ def test_damaged_index_popup(app, harmony_archive, tmp_path, monkeypatch):  # da
         assert len(asked) == 1 and not answers  # asked once, also after a repair that failed
         title, text, action = asked[0]
         assert (title, action) == ("Test: damaged index files", "Repair")
-        assert f"Plate B ({guid_b}): 57 bytes after its end" in text and "only the other 2 plates are used" in text
+        assert text == ("1 plate can't be read because its index.xml is damaged:\n\u2022 Plate B\n\n"
+                        "Repair it? The original is kept as a backup.")
         names = sorted(plate.name for plate in choice.plates)
         if case == "repair":
             assert names == ["Plate A", "Plate B", "Time"] and open(indexes[guid_b], "rb").read() == whole
@@ -1386,6 +1387,14 @@ def test_damaged_index_popup(app, harmony_archive, tmp_path, monkeypatch):  # da
         if case == "fails":
             assert f"Plate Plate B ({guid_b}): {indexes[guid_b]} couldn't be repaired (no space left on device)" \
                 in choice.warnings
+    # several plates: listed by name, with the GUID only where two share a name; past REPAIRS_LISTED, counted
+    names = ["A", "B", "A"] + list("CDEFGHIJK")
+    damaged = [harmony.DamagedIndex("", "", 1, 1, name, f"g{i}") for i, name in enumerate(names)]
+    answers[:], asked[:] = [False], []
+    assert not choice._ask_repair(damaged)
+    listed = "".join(f"\u2022 {name}\n" for name in ["A (g0)", "B", "A (g2)"] + list("CDEFGHI"))
+    assert asked[0][1] == ("12 plates can't be read because their index.xml is damaged:\n" + listed
+                           + "\u2022 and 2 more\n\nRepair them? The originals are kept as backups.")
 
 
 
