@@ -1063,6 +1063,7 @@ def flatfield_correction(image, maps):  # 2D plane -> flatfield corrected plane 
 #   Plate name left / Enter     -> _rename_plate()                    => each selected plate's name (clean_name);
 #                                                                        _refresh
 #   grid clicked / dragged      -> PlateGrid mouse events            => its selection; selection_changed -> _refresh
+#                                                                        (a drag: only when the selection changes)
 #                                    |- _hit                            what is under the mouse: well, row, column, all
 #                                    |- _select_to                      the selection from where the drag began
 #   Well name box left / Enter  -> _set_part(i)                       => part i of the selected wells, on each
@@ -1210,14 +1211,16 @@ class PlateGrid(QWidget):  # plates' wells as one grid of circles, with row, col
             return
         kind = self._drag[0]
         row, column = self._cell(_point(event), clamp=True)
-        self._select_to({"row": row, "column": column, "well": (row, column)}.get(kind))
+        self._select_to({"row": row, "column": column, "well": (row, column)}.get(kind), moved=True)
 
     def mouseReleaseEvent(self, event):  # the drag ends
         self._drag = None
 
-    def _select_to(self, end):  # selection: the drag's start to end (rows, columns or wells), added to the one before
+    def _select_to(self, end, moved=False):  # selection: the drag's start to end, added to the one it began with
         """
-        A Ctrl / Shift-click (no drag) on wells that are all selected already takes them out of the selection.
+        The wells from the drag's start to end are added to the selection the drag began with; a Ctrl / Shift-click (no
+        drag) on wells that are all selected already takes them out of it. moved: the mouse moved while dragging, and a
+        selection that hasn't changed (the mouse still over the same wells) isn't drawn or sent again.
         """
         kind, start, before = self._drag
         rows, columns = range(1, self.rows + 1), range(1, self.columns + 1)
@@ -1229,10 +1232,10 @@ class PlateGrid(QWidget):  # plates' wells as one grid of circles, with row, col
             rows = range(min(start[0], end[0]), max(start[0], end[0]) + 1)
             columns = range(min(start[1], end[1]), max(start[1], end[1]) + 1)
         chosen = self._imaged(rows, columns)
-        if before and start == end and chosen and chosen <= before:
-            self.selection = before - chosen
-        else:
-            self.selection = before | chosen
+        selection = before - chosen if before and start == end and chosen and chosen <= before else before | chosen
+        if moved and selection == self.selection:
+            return
+        self.selection = selection
         self.update()
         self.selection_changed.emit()
 

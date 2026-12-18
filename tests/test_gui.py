@@ -927,10 +927,17 @@ def edit_layout(window, counts):  # the layout the tests make in the layout wind
     grid_click(grid, row=2, where="row")
     assert parts[0].text() == "" and parts[0].placeholderText() == "various"  # ctrl and drug
     type_into(parts[1], "24h")
+    sent = []  # the selections the grid sends: only changes while dragging, not every move
+    record = lambda: sent.append(set(grid.selection))
+    grid.selection_changed.connect(record)
     grid_mouse(grid, "press", 1, 1)  # a drag from A1 to B2: the four imaged wells
+    grid_mouse(grid, "move", 1, 1)  # still over A1: the selection is the same, so nothing is sent
+    grid_mouse(grid, "move", 2, 2)
     grid_mouse(grid, "move", 2, 2)
     grid_mouse(grid, "release", 2, 2)
+    grid.selection_changed.disconnect(record)
     assert grid.selection == {"r01c01", "r01c02", "r02c01", "r02c02"}
+    assert sent == [{"r01c01"}, {"r01c01", "r01c02", "r02c01", "r02c02"}]
     grid_click(grid, 1, 1)
     grid_click(grid, 2, 2, modifiers=Qt.KeyboardModifier.ControlModifier)  # Ctrl-click adds
     assert grid.selection == {"r01c01", "r02c02"}
