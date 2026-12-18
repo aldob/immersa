@@ -1253,7 +1253,8 @@ def test_harmony_several_plates(app):  # Ctrl / Shift-click plates: one grid; na
 
 def test_harmony_compile(app, harmony_archive, monkeypatch):  # the archive compiled with the layout, into hs
     need(app, "layout")
-    warnings = iter([None, None, "memory is low (test)"])  # low from the third check on: warned once
+    # low from the first check on (as the compile starts: a fast compile may end before a later one): warned once
+    warnings = iter(["memory is low (test)"])
     monkeypatch.setattr(app.pipeline.harmony, "memory_warning", lambda items="files": next(warnings, "memory is low"))
     panel, batch = app.compile, app.batch
     archive, stacks = harmony_archive
