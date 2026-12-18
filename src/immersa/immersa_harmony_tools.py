@@ -756,6 +756,7 @@ def _layout_or_default(path, plates):  # -> (Layout, warnings): the layout file'
 # FLOW (in call order; called by the panel at Compile! / Run!)
 #   catalogue(plates, layout, flatfield, split_timepoints)
 #     1. _numbered_fields(plates, layout)       => each field of each well not excluded, with its names and n
+#          |- _plate_name                          each plate's name in image names (viewable_fields' too)
 #     2. for each, (split_timepoints) each timepoint:
 #        _field(plate, well, field, timepoints, name, profiles) => Field: planes and time offsets looked up by
 #                                                  (well, field, plane, channel, timepoint)
@@ -802,6 +803,9 @@ def catalogue(plates, layout=None, flatfield=False, split_timepoints=False):  # 
             fields.append(_field(plate, well, field_id, times, f"{name}_{plate_name}{time_part}_{n}.tiff", profiles))
     return fields
 
+def _plate_name(layout, plate):  # a plate's name in its images' names: the layout's (clean_name), else its GUID
+    return clean_name(layout.plate_names.get(plate.guid, plate.name)) or plate.guid
+
 def _numbered_fields(plates, layout):  # each field of each well not excluded -> (plate, well, FieldID, names, n)
     """
     Yields (plate, well, FieldID, well name, plate name, n) in plate, well and field order, n counting the fields of
@@ -809,7 +813,7 @@ def _numbered_fields(plates, layout):  # each field of each well not excluded ->
     """
     counts = {}  # (plate name, well name) -> fields named so far
     for plate in plates:
-        plate_name = clean_name(layout.plate_names.get(plate.guid, plate.name)) or plate.guid
+        plate_name = _plate_name(layout, plate)
         for well in plate.wells:
             if (plate.guid, well) in layout.excluded:
                 continue
@@ -836,7 +840,7 @@ def viewable_fields(plates, layout, plate, wells):  # View image's list -> [(lab
     named = {(well, field_id): f"{name}_{plate_name}_{n}"
              for p, well, field_id, name, plate_name, n in _numbered_fields(plates, layout)
              if p is plate and well in wells}
-    plate_name = clean_name(layout.plate_names.get(plate.guid, plate.name)) or plate.guid
+    plate_name = _plate_name(layout, plate)
     times = f", {len(plate.time_ids)} timepoints" if len(plate.time_ids) > 1 else ""
     entries = []
     for well in plate.wells:
@@ -868,7 +872,7 @@ def layout_summary(plates, layout, split_timepoints=False):  # [(plate name, wel
     """
     rows = {}
     for plate in plates:
-        plate_name = clean_name(layout.plate_names.get(plate.guid, plate.name)) or plate.guid
+        plate_name = _plate_name(layout, plate)
         for well in plate.wells:
             if (plate.guid, well) not in layout.excluded:
                 entry = rows.setdefault((plate_name, well_name(layout, plate.guid, well)), [0, 0])

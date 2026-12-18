@@ -2662,7 +2662,8 @@ def _show_panel(header, panel, title, shown):  # shows or hides a panel under it
 #
 # FLOW (separate helpers, not one chain; "=>" is what each returns)
 #   _batch_find_nuclei(image, results, settings)  => nuclei mask
-#     |- _batch_channel                              the chosen channel (ValueError if the image hasn't it)
+#     |- _batch_channel                              the chosen channel (ValueError if the image hasn't it:
+#                                                    pipeline.image_channel)
 #     |- nucleate
 #   _batch_find_foci(image, results, settings)    => foci mask
 #     |- _batch_channel
@@ -2676,10 +2677,7 @@ def _show_panel(header, panel, title, shown):  # shows or hides a panel under it
 def _batch_channel(image, channel):  # one channel's 3D (z, y, x) stack of an image array; ValueError if it has none
     if image.ndim not in (3, 4):
         raise ValueError(f"the image is {image.ndim}D, not (z, y, x) or (channel, z, y, x)")
-    n_channels = image.shape[0] if image.ndim == 4 else 1
-    if not 0 <= channel < n_channels:
-        raise ValueError(f"the image has {n_channels} channel{'s' if n_channels > 1 else ''}, so no channel {channel}")
-    return image[channel] if image.ndim == 4 else image
+    return pipeline.image_channel(image, channel)  # (the measurements' check too)
 
 def _batch_find_nuclei(image, results, settings):  # Find nuclei step on one image -> nuclei mask
     """
