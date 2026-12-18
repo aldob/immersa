@@ -1901,8 +1901,8 @@ def _touching_pairs(lab_box, unlabelled):  # pairs of labels (a < b) that touch,
 # Grows every object by n pixels in y and x, each z slice on its own (z is not padded). Each background pixel within n
 # pixels (straight-line distance) of an object in its slice joins the nearest object, so padding never covers another
 # object or its padding: objects closer than 2n meet halfway. n can be 0 (no padding: for merging alone). With Include
-# object off, the objects' own voxels are left out, leaving the ring around each; except when merging with n = 0, which
-# has no ring (it would leave nothing), so the merged objects are given whole, as if Include object were on.
+# object off, the objects' own voxels are left out, leaving the ring around each; except with n = 0, which has no ring
+# (it would leave nothing), so the objects (merged, with Merge objects) are given whole, as if Include object were on.
 # The distances are an exact Euclidean distance transform, x then y, carrying the label of each distance with it. Only
 # voxels that can be padded are visited: the background further than n from any object is never touched.
 # With Merge objects ticked, padded objects that touch are merged, so objects closer than 2n merge (with n = 0, only
@@ -1916,7 +1916,7 @@ def _touching_pairs(lab_box, unlabelled):  # pairs of labels (a < b) that touch,
 #
 # FLOW (in call order; called by pad_objects_widget and _batch_pad_objects)
 #   pad_objects(labels, n, included, merge, contact)
-#     0. merge with n = 0: included taken as True        (no padding: a ring would be empty)
+#     0. n = 0: included taken as True                   (no padding: a ring would be empty)
 #     1. _pad_planes(labels, n, included or merge, output of zeros) (in place), for each z slice:
 #          a. along x, row by row:
 #               |- _next_object                        skips the background to the next object voxel
@@ -1937,12 +1937,12 @@ def pad_objects(labels, n, included, merge=False, contact=1):  # labels -> padde
     Returns a new label mask in which each background voxel within n pixels of an object in the same z slice (straight-
     line distance in y and x) gets the label of the nearest object. With merge, padded objects that touch enough
     (contact, 1-100: see merge_touching) are then merged. With included False the objects' own voxels are 0, except
-    when merging with n = 0: there is no ring then, so included is taken as True (the merged objects, not nothing).
+    with n = 0: there is no ring then, so included is taken as True (the objects, merged with merge, not nothing).
     2D labels are taken as one z slice, and the mask given back 2D.
     """
     if labels.ndim == 2:  # 2D: a stack of one z slice
         return pad_objects(labels[np.newaxis], n, included, merge, contact)[0]
-    if merge and int(n) == 0:  # no padding: the ring would be empty
+    if int(n) == 0:  # no padding: the ring would be empty
         included = True
     out = np.zeros(labels.shape, labels.dtype)  # numpy's zeros: memory is only set up where padding is written
     _pad_planes(labels, int(n), included or merge, out)  # merging needs the objects themselves: they touch too
