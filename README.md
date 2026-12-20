@@ -125,14 +125,16 @@ Data analysis steps:
 
 Tick **Harmony archive** to analyse a Harmony 5.x archive (the folder holding `hs`, from PerkinElmer / Revvity's
 Harmony) without compiling it first: **Select images** then chooses the archive folder, its `hs` folder or one
-measurement folder (one plate), or a folder above the archive whose only subfolders lead to it (e.g. `exp1` for
-`exp1/rep1/run1/hs`, if `rep1` and `run1` are the only subfolders in their folders), and each field of each well is an
-image, read from the archive's planes. Leave it unticked for a folder of `.tif` files, even one next to an archive (a
+measurement folder (one plate), or a folder with archives below it: every archive up to 5 folders down is found (e.g.
+`exp/rep1/run1/hs` and `exp/rep2/hs` from `exp`) and all of their plates are used together, so several experiments can
+be analysed at once. Archive folders themselves aren't searched further, nor are hidden folders. Each field of each
+well is an image, read from the archive's planes. Leave it unticked for a folder of `.tif` files, even one next to an archive (a
 folder that looks like an archive says to tick it). Ticking it puts the layout buttons in place of **View images**.
 Harmony 4.x archives are not supported.
 
 The archive is read in the background (the panel says `Reading archive...`, and napari keeps responding), then the
-panel shows the plates, wells and images the layout uses (hover over it for the archive's folder). It is read only once:
+panel shows the plates, wells and images the layout uses (`3 archives: ...` when several were found; hover over it
+for the folder). It is read only once:
 ticking, layouts and Run! reuse what was read while its `index.xml` is unchanged. A folder that isn't a usable archive
 is refused with the reasons, and the archive chosen before is kept.
 
@@ -140,7 +142,8 @@ A plate whose `index.xml` is whole but has leftover data after its end (the file
 being cut to its new length, e.g. by a sync client or an interrupted copy) can't be read: `ParseError: not well-formed
 (invalid token)`. A popup lists such plates: **Repair** cuts the leftover data off, checks the file can be read,
 keeps the original beside it as `index.xml.damaged` and reads the archive again; **Cancel** goes on without those
-plates. Other damage, such as a file cut short, isn't repaired: the plate is skipped with a warning.
+plates. Other damage, such as a file cut short, isn't repaired: the plate is skipped with a warning. A measurement
+found in two archives (a copy) is read once, with a warning.
 
 - Images are named `<well name>_<plate name>_<n>.tiff`, as the Harmony compile panel names its files, so each well is
   a sample and each field an image of it, and the tables match those of a run on compiled files.
@@ -148,7 +151,8 @@ plates. Other damage, such as a file cut short, isn't repaired: the plate is ski
 - Every plane is flatfield corrected as Harmony does, with the archive's profiles (a plate without them is read as
   it is, with a warning).
 - Without a layout, **Run!** asks before analysing every well with Harmony's names.
-- The tables go in `<archive folder>/<pipeline name>/`, next to `hs`. The run log starts with the archive, layout and
+- The tables go in `<folder chosen>/<pipeline name>/` (for an `hs` or measurement folder, the archive folder above
+  it). The run log starts with the archive, layout and
   settings, and any mismatches with the archive's own counts.
 - The image files aren't checked until the run: planes missing from the archive are read as blank, and listed on
   that image's line in the progress window and run log, so you can exclude those wells and run again.
@@ -156,7 +160,9 @@ plates. Other damage, such as a file cut short, isn't repaired: the plate is ski
 #### Layout
 
 **Edit layout** opens the layout window. **Plates** (left) lists the archive's plates; the right shows the selected
-plate's wells as a grid (rows A, B, ..., columns 1, 2, ...), with imaged wells filled in.
+plate's wells as a grid (rows A, B, ..., columns 1, 2, ...), with imaged wells filled in. Under the plate's name, one
+line gives its experiment (the archive folder's name), fields per well, `z=` planes, channels and imaging date (for
+several plates: the values they share, else ranges; hover for the archive folders).
 
 - Select wells by clicking (Ctrl/Shift-click adds or removes), dragging across them, or clicking a row or column box
   (the corner box selects every well).
@@ -187,18 +193,22 @@ an empty cell excludes the well. Channels always come from the archive, by name,
 
 The other way to analyse a Harmony archive: compile it into `.tiff` files first, then analyse those as a folder of
 images (Harmony archive unticked). Each field becomes one OME-TIFF, `(timepoint, channel, z, y, x)`, with channel names,
-voxel size and plane times, written into the archive's `hs` folder and flatfield corrected as for Batch analyse.
+voxel size and plane times, written into the output folder and flatfield corrected as for Batch analyse.
 
 1. **Select archive**: chosen as for Batch analyse (above), and read in the background.
 2. Optionally a layout: **Edit layout** and **Load layout** work exactly as in Batch analyse (see Layout above), with
    their own layout, so the two panels can use different archives. Without one, **Compile!** asks before compiling
    every well with Harmony's names.
-3. Set **Threads** (fields written at once) and click **Compile!**
+3. Optionally **Output folder**: where the files are written. It starts as the folder chosen with **Select archive**
+   (for an `hs` or measurement folder, the archive folder above it), and goes back to it when another archive is
+   chosen. The path beside the button is cut short on its left when it doesn't fit, so the folder's own name always
+   shows (hover for the full path).
+4. Set **Threads** (fields written at once) and click **Compile!**
 
 Files are named `<well name>_<plate name>_<n>.tiff`, as Batch analyse names an archive's images, so the tables of a
 run on compiled files match those of a run on the archive. Planes missing from the archive are written blank and
-listed in the progress window and the compile log (`harmony_compile_log_<date>_<time>.txt`, in `hs`). Once every file
-is written, `hs` becomes Batch analyse's image folder (Harmony archive is unticked). A compiled time series is analysed
+listed in the progress window and the compile log (`harmony_compile_log_<date>_<time>.txt`, in the output folder).
+Once every file is written, the output folder becomes Batch analyse's image folder (Harmony archive is unticked). A compiled time series is analysed
 one timepoint at a time.
 
 ## Output

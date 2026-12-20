@@ -1083,7 +1083,7 @@ def test_harmony_archive_run(app, harmony_archive):  # the pipeline run on the a
     batch._harmony_box.setChecked(False); wait(0.1)  # as the tests before found it
 
 # ------------------------------------------------------------------------------------------------ harmony compile
-# (after the Harmony archive tests: the compile writes .tiff files into the archive's hs folder)
+# (after the Harmony archive tests)
 def test_harmony_layout_window(app, harmony_archive, tmp_path):  # the archive chosen; a layout made, saved and loaded
     need(app, "image_run")
     panel, choice = app.compile, app.compile._archive
@@ -1100,6 +1100,9 @@ def test_harmony_layout_window(app, harmony_archive, tmp_path):  # the archive c
     assert panel._archive_label.toolTip() == archive
     assert any("fewer than 2 fields" in message for _, message in app.errors)  # the archive's warnings
     assert panel._compile_button.isEnabled() and panel._layout_label.text() == "No layout: every well, Harmony's names"
+    # the output folder: the archive folder until another is chosen
+    assert panel.output_folder() == archive and panel._output_label.text() == archive
+    assert panel._output_button.isEnabled()
     # a folder that isn't a usable archive: the reasons, and the archive chosen before kept
     broken = tmp_path / "broken" / "hs" / "a-1-2"
     os.makedirs(broken / "images")
@@ -1261,14 +1264,19 @@ def test_harmony_several_plates(app):  # Ctrl / Shift-click plates: one grid; na
     window.close()
 
 
-def test_harmony_compile(app, harmony_archive, monkeypatch):  # the archive compiled with the layout, into hs
+def test_harmony_compile(app, harmony_archive, monkeypatch, tmp_path):  # the archive compiled with the layout
     need(app, "layout")
     # low from the first check on (as the compile starts: a fast compile may end before a later one): warned once
     warnings = iter(["memory is low (test)"])
     monkeypatch.setattr(app.pipeline.harmony, "memory_warning", lambda items="files": next(warnings, "memory is low"))
     panel, batch = app.compile, app.batch
     archive, stacks = harmony_archive
-    hs = os.path.join(archive, "hs")
+    hs = str(tmp_path / "compiled")  # the output folder chosen: the files go there, not in the archive's folder
+    os.makedirs(hs)
+    Dialogs.folder = hs
+    panel._output_button.click(); wait(0.1)
+    assert panel.output_folder() == hs and panel._output_label.text() == hs
+    assert panel._output_label.toolTip() == f"Compiled images are saved in {hs}"
     panel._threads.setValue(2)
     panel._compile_button.click()
     run = panel._run_window
@@ -1292,10 +1300,11 @@ def test_harmony_compile(app, harmony_archive, monkeypatch):  # the archive comp
     compiled, raw = tifffile.imread(os.path.join(hs, "ctrl_Plate A_2.tiff")), stacks[(guid_a, "r01c01", 2, 1)]
     assert compiled.shape == raw.shape and not np.array_equal(compiled, raw)
     assert np.abs(compiled.astype(int) - raw).max() < 30
-    # hs is now Batch analyse's image folder: the time series gives an image per timepoint
+    # the output folder is now Batch analyse's image folder: the time series gives an image per timepoint
     assert panel._compile_button.isEnabled() and panel._compile_button.text() == "Compile!"
     assert batch._image_folder == hs and batch._images_label.text() == "10 images from 9 files"
     shot(app.viewer.window._qt_window, "16_harmony_panel")
+    assert not any(name.endswith(".tiff") for name in os.listdir(archive))  # none in the archive's folder
     app.state["compiled"] = hs
 
 
@@ -1374,7 +1383,7 @@ def test_damaged_index_popup(app, harmony_archive, tmp_path, monkeypatch):  # da
         assert len(asked) == 1 and not answers  # asked once, also after a repair that failed
         title, text, action = asked[0]
         assert (title, action) == ("Test: damaged index files", "Repair")
-        assert text == ("1 plate can't be read because its index.xml is damaged:\n\u2022 Plate B\n\n"
+        assert text == ("1 plate can't be read because its index.xml is damaged:\n\n\u2022 Plate B\n\n"
                         "Repair it? The original is kept as a backup.")
         names = sorted(plate.name for plate in choice.plates)
         if case == "repair":
@@ -1393,7 +1402,7 @@ def test_damaged_index_popup(app, harmony_archive, tmp_path, monkeypatch):  # da
     answers[:], asked[:] = [False], []
     assert not choice._ask_repair(damaged)
     listed = "".join(f"\u2022 {name}\n" for name in ["A (g0)", "B", "A (g2)"] + list("CDEFGHI"))
-    assert asked[0][1] == ("12 plates can't be read because their index.xml is damaged:\n" + listed
+    assert asked[0][1] == ("12 plates can't be read because their index.xml is damaged:\n\n" + listed
                            + "\u2022 and 2 more\n\nRepair them? The originals are kept as backups.")
 
 

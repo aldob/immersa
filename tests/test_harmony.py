@@ -56,17 +56,19 @@ def test_plate_size():  # the index's size if it holds the wells, else the small
     assert H._plate_size({"r40c60": [1]}, None, None) == (40, 60)  # bigger than any standard plate
 
 
-def test_archive_folders(harmony_archive, plates, tmp_path):  # the archive, hs or a measurement folder; anything else
+def test_archive_root(harmony_archive, plates, tmp_path):  # the archive, hs or a measurement folder; anything else
     archive = harmony_archive[0]
     hs = os.path.join(archive, "hs")
     measurement = os.path.join(hs, GUID_B)
-    assert H.archive_folders(archive) == (archive, hs) and H.archive_folders(hs) == (archive, hs)
-    assert H.archive_folders(measurement) == (archive, hs)
+    assert H.archive_root(archive) == H.archive_root(hs) == H.archive_root(measurement) == archive
+    assert H.find_archives(archive) == H.find_archives(hs) == [archive] and H.find_archives(measurement) == [measurement]
     from_hs, _ = H.read_archive(hs)
     assert [p.guid for p in from_hs] == [p.guid for p in plates[0]]
+    assert all(p.archive == archive for p in from_hs)
     one, _ = H.read_archive(measurement)  # one measurement folder: that plate only
     assert [p.guid for p in one] == [GUID_B]
     assert H.read_archive(str(tmp_path)) == ([], [])  # not an archive: no plates
+    assert H.archive_root(str(tmp_path)) == str(tmp_path)
     assert all(H.looks_like_archive(f) for f in (archive, hs, measurement))
     assert not H.looks_like_archive(str(tmp_path)) and not H.looks_like_archive(os.path.join(measurement, "images"))
 
@@ -443,22 +445,59 @@ def test_harmony_source_not_an_archive(tmp_path):  # a folder with no Harmony 5.
         H.HarmonySource(str(tmp_path))
 
 
-# ------------------------------------------------------------------------------------------------ finding hs
-def test_hs_down_single_subfolders(harmony_archive, tmp_path):  # exp1/rep1/run1/hs found from exp1; not past a fork
+# ------------------------------------------------------------------------------------------------ finding archives
+def second_archive(harmony_archive, folder, mark):  # the archive's metadata (no planes), GUIDs starting mark -> GUIDs
+    from harmony_archive import copy_metadata
+    copy_metadata(harmony_archive[0], str(folder))
+    for guid, *_ in A.PLATES:
+        os.rename(folder / "hs" / guid, folder / "hs" / (mark + guid[1:]))  # (its kw.txt is found by its ending)
+    return sorted(mark + guid[1:] for guid, *_ in A.PLATES)
+
+
+def test_find_archives(harmony_archive, tmp_path):  # every archive down to 5 folders below; archives not searched
     hs = os.path.join(harmony_archive[0], "hs")
-    run = tmp_path / "exp1" / "rep1" / "run1"
+    exp = tmp_path / "exp"
+    run = exp / "rep1" / "run1"  # 2 folders below: the synthetic archive
     os.makedirs(run)
     os.symlink(hs, run / "hs")
-    os.makedirs(tmp_path / "exp1" / ".hidden")  # hidden folders don't count
-    (tmp_path / "exp1" / "notes.txt").write_text("files don't matter")
-    assert H.archive_folders(str(tmp_path / "exp1")) == (str(run), str(run / "hs"))
-    plates, _ = H.read_archive(str(tmp_path / "exp1"))
-    assert [p.guid for p in plates] == sorted(p[0] for p in A.PLATES)
-    assert H.looks_like_archive(str(tmp_path / "exp1"))
-    os.makedirs(tmp_path / "exp1" / "rep2")  # a second subfolder: exp1 no longer leads only to the archive
-    assert H.archive_folders(str(tmp_path / "exp1")) == (str(tmp_path / "exp1"),) * 2
-    assert H.read_archive(str(tmp_path / "exp1")) == ([], []) and not H.looks_like_archive(str(tmp_path / "exp1"))
-    assert H.archive_folders(str(tmp_path / "exp1" / "rep1")) == (str(run), str(run / "hs"))  # from below the fork
+    rep2 = second_archive(harmony_archive, exp / "rep2", "0")  # 1 folder below: another archive
+    deep = exp / "a" / "b" / "c" / "d"
+    e = second_archive(harmony_archive, deep / "e", "1")  # 5 folders below: found
+    second_archive(harmony_archive, deep / "e" / "f", "2")  # inside an archive folder: not searched
+    second_archive(harmony_archive, deep / "x" / "y", "3")  # 6 folders below: not searched
+    for skipped in (".hidden", "images"):  # hidden and images folders: not searched
+        second_archive(harmony_archive, exp / skipped, "4")
+    (exp / "notes.txt").write_text("files don't matter")
+    assert H.find_archives(str(exp)) == [str(deep / "e"), str(run), str(exp / "rep2")]  # path order
+    assert H.looks_like_archive(str(exp)) and H.archive_root(str(exp)) == str(exp)
+    plates, warnings = H.read_archive(str(exp))
+    assert [p.guid for p in plates] == e + sorted(p[0] for p in A.PLATES) + rep2  # archive, then GUID order
+    assert [os.path.basename(p.archive) for p in plates] == ["e"] * 3 + ["run1"] * 3 + ["rep2"] * 3
+    assert all("fewer than" in w for w in warnings)
+    # the same measurements in two archives: read once, from the first (in path order), with a warning
+    both = tmp_path / "both"
+    os.makedirs(both)
+    os.symlink(exp / "rep2", both / "x")
+    os.symlink(exp / "rep2", both / "y")
+    plates, warnings = H.read_archive(str(both))
+    assert [os.path.basename(p.archive) for p in plates] == ["x"] * 3
+    copies = [w for w in warnings if w.startswith("Measurement ")]
+    assert len(copies) == 3 and all(w.endswith("so the second copy is skipped") for w in copies)
+
+
+def test_plate_details(plates):  # experiment, fields, z, channels and date: shared values, else ranges
+    plates, _ = plates
+    by_name = {p.name: p for p in plates}
+    text, tip = H.plate_details([by_name["Plate A"]])
+    assert text == "archive  \u00b7  2 fields  \u00b7  z=6  \u00b7  HOECHST 33342, Alexa 488  \u00b7  2026-12-01"
+    assert tip.startswith("Experiment archive: ") and tip.endswith("Imaged: 2026-12-01T10:00:00")
+    text, _ = H.plate_details(plates)  # Plate B has 3 fields; Time has no start time
+    assert text.split(H.SEPARATOR) == ["archive", "1-3 fields", "z=6", "HOECHST 33342, Alexa 488",
+                                       "2026-12-01 to 2026-12-02"]
+    other = H.replace(by_name["Time"], archive="/data/exp2", plane_ids=[1], channel_names=["DAPI"])
+    text, tip = H.plate_details([by_name["Time"], other])
+    assert text.split(H.SEPARATOR) == ["2 experiments", "1 field", "z=1-6", "various channels"]
+    assert tip.count("Experiment ") == 2
 
 
 @pytest.mark.parametrize("cpus, start", [(1, 1), (2, 1), (4, 2), (8, 4), (9, 5), (12, 8), (32, 28), (None, 1)])
