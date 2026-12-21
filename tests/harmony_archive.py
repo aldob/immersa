@@ -10,8 +10,6 @@ import json
 import os
 import shutil
 
-import numpy as np
-
 from conftest import make_image
 
 SHAPE = (6, 512, 512)  # z, y, x of each field: smaller than a real 2160 x 2160 field, for speed

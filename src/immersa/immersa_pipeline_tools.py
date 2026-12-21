@@ -209,9 +209,13 @@ def write_pipeline(path, steps):  # saves the steps as a pipeline file (JSON)
                              for key, value in step.settings.items()}
         data["steps"].append(entry)
     temporary = path + ".tmp"
-    with open(temporary, "w", encoding="utf-8") as file:
-        json.dump(data, file, indent=2)
-    os.replace(temporary, path)  # written whole or not at all: a failed write leaves an older file as it was
+    try:
+        with open(temporary, "w", encoding="utf-8") as file:
+            json.dump(data, file, indent=2)
+        os.replace(temporary, path)  # written whole or not at all: a failed write leaves an older file as it was
+    except BaseException:
+        harmony.remove_quietly(temporary)
+        raise
 
 def read_pipeline(path, step_types):  # pipeline file -> (steps, notes); PipelineError if it isn't one
     """
@@ -1220,6 +1224,24 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
         self._update_run_button()
 
 
+def _memory_needed(paths):  # bytes the images' data take in memory: from each .tif's shape and type, else its size
+    total = 0
+    for path in paths:
+        try:
+            with tifffile.TiffFile(path) as tif:
+                series = tif.series[0]
+                total += int(np.prod(series.shape)) * series.dtype.itemsize
+        except Exception:  # not a .tif tifffile can read: its file's size (its reader reports any error)
+            total += os.path.getsize(path) if os.path.isfile(path) else 0
+    return total
+
+def _free_memory():  # bytes of memory programs can still take (psutil's available); None if psutil can't say
+    try:
+        import psutil  # (comes with napari)
+        return psutil.virtual_memory().available
+    except Exception:
+        return None
+
 class ImagesWindow(QWidget):  # View images' window: a folder's images listed by file, those chosen opened in napari
     def __init__(self, on_open, parent=None):  # on_open(path): opens an image file in napari (BatchPanel's)
         super().__init__(parent, Qt.WindowType.Window)  # its own window; parented so it takes napari's theme
@@ -1320,24 +1342,6 @@ class ImagesWindow(QWidget):  # View images' window: a folder's images listed by
             QApplication.restoreOverrideCursor()
             self._add_button.setText("Add")
             self._update_add()
-
-def _memory_needed(paths):  # bytes the images' data take in memory: from each .tif's shape and type, else its size
-    total = 0
-    for path in paths:
-        try:
-            with tifffile.TiffFile(path) as tif:
-                series = tif.series[0]
-                total += int(np.prod(series.shape)) * series.dtype.itemsize
-        except Exception:  # not a .tif tifffile can read: its file's size (its reader reports any error)
-            total += os.path.getsize(path) if os.path.isfile(path) else 0
-    return total
-
-def _free_memory():  # bytes of memory programs can still take (psutil's available); None if psutil can't say
-    try:
-        import psutil  # (comes with napari)
-        return psutil.virtual_memory().available
-    except Exception:
-        return None
 
 
 ########################################################################################################################
@@ -1558,7 +1562,10 @@ def read_image(path, reader):  # image (a file, or one timepoint of one) -> its 
     """
     file, t = image_file(path)
     if t is not None:
-        axes, shape = tif_layout(file)  # listed as a time series, so tifffile could read it
+        layout = tif_layout(file)  # listed as a time series, so tifffile could read it then
+        if layout is None:  # (removed or changed since)
+            raise ValueError("the file has changed since the folder was listed")
+        axes, shape = layout
         try:
             data = tifffile.memmap(file)  # uncompressed and in one piece: only the pages taken below are read
         except Exception:  # compressed, tiled, ...: read whole
@@ -1641,7 +1648,7 @@ def _analyse_image(path, steps, tables, layers, reader, state):  # pipeline run 
             if state.stop.is_set():
                 raise _Stopped()
             chunks[table.key] = table.measure(measures)
-        counts = {name: int(mask.max(initial=0)) for name, mask in results.items()}
+        counts = {name: measures.n_labels(name) for name in results}
         return counts, time.perf_counter() - t0, chunks, notes
     finally:
         with state.lock:
@@ -1724,7 +1731,7 @@ class BatchRun(harmony.ProgressWindow):  # the progress window: runs the pipelin
                 break
             error = future.exception()
             if error is not None:  # not an OSError of a table (_Output reports those): a bug
-                message = f"saving FAILED: {error or type(error).__name__}"
+                message = f"saving FAILED: {str(error) or type(error).__name__}"
                 self._print_error("Batch analyse: saving failed", message, error)
             messages = [message] if error is not None else future.result() or []
             if future is self._finish:
@@ -2125,11 +2132,11 @@ def sample_name(path):  # image -> (sample name, image number; None if it has no
         if name.lower().endswith(extension):
             name = name[:-len(extension)]
             break
-    time = "" if t is None else f"_t{t + 1}"  # one timepoint of a time series: a sample of its own
+    timepoint = "" if t is None else f"_t{t + 1}"  # one timepoint of a time series: a sample of its own
     match = re.fullmatch(r"(.*)[_\- ](\d+)", name)  # greedy: the last _, - or space before the number
     if match and match.group(1).rstrip("_- "):
-        return match.group(1).rstrip("_- ") + time, int(match.group(2))
-    return name + time, None
+        return match.group(1).rstrip("_- ") + timepoint, int(match.group(2))
+    return name + timepoint, None
 
 
 ########################################################################################################################
@@ -2781,9 +2788,8 @@ def _write_csv(path, header, rows):  # a whole .csv file: written to a temporary
             writer.writerow(header)
             writer.writerows(rows)
         os.replace(temporary, path)  # fails if path is open in a program that locks it (Excel): path is kept as it was
-    except OSError:
-        if os.path.exists(temporary):
-            os.remove(temporary)
+    except BaseException:
+        harmony.remove_quietly(temporary)
         raise
 
 def _append_csv(path, rows):  # adds rows to the end of a .csv file

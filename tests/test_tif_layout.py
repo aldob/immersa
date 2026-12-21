@@ -1,6 +1,7 @@
 # Tests of tif_layout (immersa_pipeline_tools.py, group 4): a .tif's axes and shape, read once while the file is
 # unchanged (Run! lists the images, and the run's workers ask again for each), read again once it has changed.
 import numpy as np
+import pytest
 import tifffile
 
 from immersa import immersa_pipeline_tools as P
@@ -38,3 +39,9 @@ def test_not_a_tif(tmp_path):  # a missing file, or one tifffile can't read: Non
     assert P.tif_layout(str(tmp_path / "missing.tif")) is None
     (tmp_path / "text.tif").write_text("not a tif")
     assert P.tif_layout(str(tmp_path / "text.tif")) is None
+
+
+def test_read_image_changed(monkeypatch, tmp_path):  # a time series' file no longer a .tif when read: 'changed'
+    monkeypatch.setattr(P, "tif_layout", lambda path: None)  # (as for a file removed or changed since it was listed)
+    with pytest.raises(ValueError, match="changed since the folder was listed"):
+        P.read_image(str(tmp_path / "series.tif") + " [t1]", None)

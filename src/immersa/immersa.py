@@ -88,7 +88,6 @@ from numba import njit  # compiles the speed-critical loops (no parallel functio
 
 from dataclasses import dataclass
 from functools import partial
-from uuid import uuid4
 
 if __package__:  # installed: part of the immersa package
     from . import immersa_pipeline_tools as pipeline  # Batch analyse panel, pipeline window, batch run, its tables
@@ -307,10 +306,8 @@ class PadInfo:  # Pad objects settings, stored on the padded layer
     merge: bool = False     # touching objects merged
     contact: int = 1        # Contact (1-100): how much they must touch to merge (group 8)
 
-def layer_id(layer):  # id that survives renaming: layer.unique_id (napari 0.5+), else one kept in the metadata
-    if hasattr(layer, 'unique_id'):
-        return layer.unique_id
-    return layer.metadata.setdefault('id', uuid4())
+def layer_id(layer):  # id that survives renaming: layer.unique_id (napari 0.5+; pyproject.toml asks for 0.6+)
+    return layer.unique_id
 
 _layer_axes = {}  # (layer_id, data shape) -> the axes image_axes found: each layer's file is read once
 
@@ -557,7 +554,8 @@ def nucleate(dflist, threshold=200, min_size=3000, max_size=0, remove_edges=Fals
         new_label = new_label.astype(out.dtype)
         _paint_runs(out, runs, starts, new_label)
         _paint_runs(out, hole_runs, hole_starts, new_label)
-        return out
+        # (the type was chosen from the blobs found: back to uint16 if fewer than 65535 are kept, as the header says)
+        return out.astype(np.uint16) if len(kept_in_order) < 65535 and out.dtype != np.uint16 else out
 
     # 5b. some nuclei were split: size and edge test from the mask's voxels
     voxels = np.flatnonzero(out)  # every nucleus voxel, holes included, in raster order
@@ -578,7 +576,7 @@ def nucleate(dflist, threshold=200, min_size=3000, max_size=0, remove_edges=Fals
     new_label = np.zeros(n_ids + 1, dtype=out.dtype)
     new_label[kept_in_order] = np.arange(1, len(kept_in_order) + 1)
     flat[voxels] = new_label[labels]
-    return out
+    return out.astype(np.uint16) if len(kept_in_order) < 65535 and out.dtype != np.uint16 else out  # (as in 5a)
 
 @njit(cache=True, nogil=True)
 def _seed_flood(img, threshold, n, min_size, visited):  # grid seeds -> runs of each blob

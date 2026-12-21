@@ -50,13 +50,13 @@
 #   - lengths are in µm and times in seconds
 #   - functions starting with _ are internal; immersa.py uses CompilePanel and plural; immersa_pipeline_tools.py uses
 #     ArchiveChoice (for the Batch analyse panel's archive widgets), HarmonySource, ArchiveError, LayoutError,
-#     looks_like_archive, thread_counts (the Threads both panels start at), memory_warning and ProgressWindow (both
-#     progress windows'), and what both files' windows share: FLAG_COLOUR, highlight_colour, header_style,
-#     header_button, clock_text and plural
+#     looks_like_archive, thread_counts (the Threads both panels start at), ProgressWindow (both progress windows', with
+#     its memory_warning), remove_quietly (a temporary file's clean-up), and what both files' windows share:
+#     FLAG_COLOUR, highlight_colour, header_style, header_button, clock_text and plural
 #   - widgets are only touched in the main (Qt) thread; an ArchiveChoice's reading thread only searches for archives and
 #     reads their metadata (and repairs damaged index files once the user agrees), View image's reading thread only
-#     reads a field's planes, this file's code on the worker threads (Batch analyse's and the compile's) only reads
-#     planes and writes files, and the compile's writer thread only writes its log
+#     reads a field's planes and profiles, this file's code on the worker threads (Batch analyse's and the compile's)
+#     only reads planes and writes files, and the compile's writer thread only writes its log
 #   - this file imports neither immersa.py nor immersa_pipeline_tools.py: the compile panel tells immersa.py where it
 #     wrote, and immersa.py hands that folder to Batch analyse
 
@@ -131,12 +131,12 @@ from superqt import QElidingLabel  # a label that shortens its text with '...' t
 # wells.
 #
 # FLOW (in call order; "=>" is what each step passes on)
-#   read_archive(folder, flatfield, progress, searching)
-#     1. _measurements(folder, searching)              => the measurement folders: the one chosen, or those in the hs
+#   read_archive(folder, flatfield, progress)
+#     1. _measurements(folder)                         => the measurement folders: the one chosen, or those in the hs
 #                                                         folder of each archive found; warnings (an ArchiveChoice
 #                                                         keeps them: Compile! and Run! start at step 2)
-#          |- find_archives(folder, searching)            the archive folders found, in path order (searching: folders
-#                                                         searched, archives found)
+#          |- find_archives(folder)                       the archive folders found, in path order (an ArchiveChoice
+#                                                         passes its progress: folders searched, archives found)
 #               |- _is_measurement                        whether a folder is a measurement (one outside an hs folder
 #                                                         counts as an archive)
 #     2. _read_measurements(measurement folders, warnings, flatfield, progress), for each measurement folder, in
@@ -168,6 +168,9 @@ from superqt import QElidingLabel  # a label that shortens its text with '...' t
 #   repair_index(DamagedIndex)                         => the original's new path; the index.xml cut at its end,
 #                                                         checked with _read_index
 #                                                         called by ArchiveChoice._read (its reading thread)
+#   remove_quietly(path)                               => (none): the file deleted, if it is there and can be
+#                                                         called by repair_index, write_field (group 8) and
+#                                                         immersa_pipeline_tools.py's write_pipeline and _write_csv
 #   _no_measurements(folder, warnings)                 => the message for a folder with no usable measurement, with
 #                                                         the reasons (the warnings) for any found but not usable
 #                                                         called by ArchiveChoice._finish, HarmonySource and
@@ -182,6 +185,7 @@ INDEX_NAMES = ("index.xml", "Index.xml", "index.idx.xml", "Index.idx.xml")  # tr
 URL_SEPARATOR = re.compile(r"[\\/]")  # between the folders of a plane's URL in the index: / or \
 CHUNK = 1 << 20  # bytes read at a time when a damaged index.xml is checked or repaired
 DAMAGED = ".damaged"  # added to the name of a repaired index.xml's original, kept beside it
+TEMPORARY = ".part"  # ends a file's name while it is written
 
 @dataclass
 class Plate:  # one measurement (plate) of an archive, as its kw.txt and images/index.xml describe it
@@ -219,7 +223,10 @@ def well_position(well):  # 'r02c11' -> (2, 11): its row and column, counted fro
 def well_id(row, column):  # (2, 11) -> 'r02c11': Harmony's name for a well
     return "r%02dc%02d" % (row, column)
 
-def read_archive(folder, flatfield=False, progress=None, searching=None):  # folder chosen -> ([Plate], warnings)
+def plural(n, word):  # 1, 'well' -> '1 well'; 3, 'well' -> '3 wells' (the three files' counts)
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+def read_archive(folder, flatfield=False, progress=None):  # folder chosen -> ([Plate], warnings)
     """
     folder: an archive folder, its hs folder, a measurement folder, or a folder with archives below it (find_archives):
     every archive found is read, into one list of plates; a measurement (GUID) found twice is read once. flatfield:
@@ -227,11 +234,10 @@ def read_archive(folder, flatfield=False, progress=None, searching=None):  # fol
     read, measurements), called before each measurement and at the end (from the thread reading). Returns the plates
     in archive (folder path) order, then GUID (folder name) order, and the warnings about each, as text for the user.
     An empty list means no usable Harmony 5.x measurement was found: the warnings then say why for any measurement
-    found but not usable (HARMONY_4_NOTE says why none may be found). searching: progress(folders searched, archives
-    found) while archives are searched for below the folder (find_archives). Raises OSError if the folder can't be
-    read. Safe to call from several threads.
+    found but not usable (HARMONY_4_NOTE says why none may be found). Raises OSError if the folder can't be read. Safe
+    to call from several threads.
     """
-    return _read_measurements(_measurements(folder, searching), flatfield, progress)
+    return _read_measurements(_measurements(folder), flatfield, progress)
 
 def _measurements(folder, progress=None):  # folder chosen -> (the measurement folders to read, warnings)
     """
@@ -284,14 +290,16 @@ def find_archives(folder, progress=None):  # folder chosen -> [archive folders f
                 with os.scandir(parent) as entries:
                     subfolders = [entry.path for entry in entries if entry.is_dir()
                                   and not entry.name.startswith(".") and entry.name.lower() not in NOT_SEARCHED]
-                for subfolder in subfolders:
-                    if os.path.isdir(os.path.join(subfolder, "hs")) or _is_measurement(subfolder):
-                        found.append(subfolder)
-                    else:
-                        below.append(subfolder)
             except OSError:
                 if parent == folder:
                     raise
+                subfolders = []
+            for subfolder in subfolders:
+                try:
+                    archive = os.path.isdir(os.path.join(subfolder, "hs")) or _is_measurement(subfolder)
+                except OSError:  # (_is_measurement lists it): skipped, as a folder that can't be listed is
+                    continue
+                (found if archive else below).append(subfolder)
             searched += 1
             if progress:
                 progress(searched, len(found))
@@ -321,11 +329,15 @@ def _read_measurements(found, flatfield=False, progress=None):  # (measurement f
                             f"skipped")
             continue
         seen[guid] = measurement
-        plate, notes = _read_measurement(measurement)
+        try:
+            plate, notes = _read_measurement(measurement)
+            if plate is not None and flatfield:
+                plate, more = _flatfield_profiles(measurement, plate)
+                notes = notes + more
+        except (OSError, ValueError) as error:  # e.g. its index.xml can't be opened: skipped, as group 1 says
+            plate, notes = None, [f"Measurement {guid} couldn't be read ({type(error).__name__}: {error}), so it is "
+                                  f"skipped"]
         warnings += notes
-        if plate is not None and flatfield:
-            plate, notes = _flatfield_profiles(measurement, plate)
-            warnings += notes
         if plate is not None:
             plates.append(plate)
     if progress:
@@ -415,11 +427,10 @@ def _read_kw(measurement, guid):  # measurement folder -> (its kw.txt keywords, 
     if kw_file not in kw_files:
         kw_file = kw_files[0]
     path = os.path.join(measurement, kw_file)
-    # a Version line comes before the JSON, and Timestamp / Checksum lines after it: only the {...} is read
-    text = Path(path).read_text(encoding="utf-8-sig")
-    try:
+    try:  # a Version line comes before the JSON, and Timestamp / Checksum lines after it: only the {...} is read
+        text = Path(path).read_text(encoding="utf-8-sig")
         keywords = json.loads(text[text.find("{"):text.rfind("}") + 1])
-    except ValueError:
+    except (OSError, ValueError):  # (ValueError: not JSON, or not text at all)
         return None, path, f"{kw_file} in {guid} couldn't be read, so this measurement is skipped"
     if not (isinstance(keywords, dict) and keywords.get("OBJECTTYPE") == "MEASUREMENT"):
         return None, path, None
@@ -549,53 +560,6 @@ def _document_end(index_path):  # an xml that can't be read -> bytes up to its r
     except OSError:
         return None
     return None  # only white space after the end: not this damage
-
-def repair_index(damaged):  # DamagedIndex -> path the original is kept at; the index.xml cut at its end, checked
-    """
-    The first damaged.end bytes are written to a temporary file beside it, which must read as an index with images
-    (_read_index); then the original is renamed <name>.damaged (.damaged.2, ... if taken), and the temporary file takes
-    its name. Raises ValueError if the file's size has changed since it was checked or the cut file can't be read,
-    OSError if a file can't be written or renamed; either way the index.xml is left as it was.
-    """
-    path, part = damaged.path, damaged.path + TEMPORARY
-    if os.path.getsize(path) != damaged.end + damaged.extra:
-        raise ValueError("it has changed since it was checked")
-    try:
-        with open(path, "rb") as source, open(part, "wb") as target:
-            left = damaged.end
-            while left > 0:
-                chunk = source.read(min(left, CHUNK))
-                if not chunk:
-                    raise ValueError("it has changed since it was checked")
-                target.write(chunk)
-                left -= len(chunk)
-        try:
-            images = _read_index(part)[0]
-        except (ET.ParseError, KeyError, ValueError, TypeError) as error:
-            raise ValueError(f"cut at its end it still can't be read ({type(error).__name__}: {error})") from None
-        if not images:
-            raise ValueError("cut at its end it lists no images")
-        backup, n = path + DAMAGED, 1
-        while os.path.exists(backup):
-            n += 1
-            backup = f"{path}{DAMAGED}.{n}"
-        os.replace(path, backup)
-    except BaseException:
-        _remove_quietly(part)
-        raise
-    try:
-        os.replace(part, path)
-    except OSError:
-        os.replace(backup, path)  # the original back
-        _remove_quietly(part)
-        raise
-    return backup
-
-def _remove_quietly(path):  # deletes a file if it is there and can be deleted
-    try:
-        os.remove(path)
-    except OSError:
-        pass
 
 def _plate_size(field_ids, rows, columns):  # (rows, columns) of a plate: the index's, else a standard plate's
     """
@@ -790,6 +754,53 @@ def looks_like_archive(folder):  # whether a folder is, or leads to, an archive:
         return False
     return False
 
+def repair_index(damaged):  # DamagedIndex -> path the original is kept at; the index.xml cut at its end, checked
+    """
+    The first damaged.end bytes are written to a temporary file beside it, which must read as an index with images
+    (_read_index); then the original is renamed <name>.damaged (.damaged.2, ... if taken), and the temporary file takes
+    its name. Raises ValueError if the file's size has changed since it was checked or the cut file can't be read,
+    OSError if a file can't be written or renamed; either way the index.xml is left as it was.
+    """
+    path, part = damaged.path, damaged.path + TEMPORARY
+    if os.path.getsize(path) != damaged.end + damaged.extra:
+        raise ValueError("it has changed since it was checked")
+    try:
+        with open(path, "rb") as source, open(part, "wb") as target:
+            left = damaged.end
+            while left > 0:
+                chunk = source.read(min(left, CHUNK))
+                if not chunk:
+                    raise ValueError("it has changed since it was checked")
+                target.write(chunk)
+                left -= len(chunk)
+        try:
+            images = _read_index(part)[0]
+        except (ET.ParseError, KeyError, ValueError, TypeError) as error:
+            raise ValueError(f"cut at its end it still can't be read ({type(error).__name__}: {error})") from None
+        if not images:
+            raise ValueError("cut at its end it lists no images")
+        backup, n = path + DAMAGED, 1
+        while os.path.exists(backup):
+            n += 1
+            backup = f"{path}{DAMAGED}.{n}"
+        os.replace(path, backup)
+    except BaseException:
+        remove_quietly(part)
+        raise
+    try:
+        os.replace(part, path)
+    except OSError:
+        os.replace(backup, path)  # the original back
+        remove_quietly(part)
+        raise
+    return backup
+
+def remove_quietly(path):  # deletes a file if it is there and can be deleted (an error that led here isn't hidden)
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
 def _no_measurements(folder, warnings=()):  # message: no usable measurement in folder; the reasons, if warnings
     reasons = f" Measurements found but not used: {'; '.join(warnings)}." if warnings else ""
     return HARMONY_4_NOTE.format(folder=folder, depth=ARCHIVE_DEPTH) + reasons
@@ -838,6 +849,7 @@ def _no_measurements(folder, warnings=()):  # message: no usable measurement in 
 
 NAME_PARTS = 4  # parts of a well's name, joined with _
 LAYOUT_FILTER = "Layout (*.csv)"  # the layout file dialogs' file type
+NO_LAYOUT = "none (every well, Harmony's names)"  # the run log's and compile log's layout line with no layout file
 UNSAFE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')  # characters a file name can't hold (on Windows)
 
 class LayoutError(Exception):  # a layout file that can't be used with the archive; the message is for the user
@@ -1330,11 +1342,13 @@ def flatfield_correction(image, maps):  # 2D plane -> flatfield corrected plane 
 #                                    |- _refresh_view                    View image's list and Add
 #                                         |- viewable_fields             the selected wells' images: labels, names
 #   Add click                   -> _view()
-#     1. field_image(plate, well, field, name)                        => Field with every timepoint, flatfield profiles
-#     2. in a thread of its own: _read_view(field)                    => (name, array, notes and voxel size, or the
+#     1. in a thread of its own: _read_view(plate, well, field, name) => (name, array, notes and voxel size, or the
 #                                                                        error), queued
+#          |- _flatfield_profiles (group 1)                              the plate's profiles (the panel's plates have
+#                                                                        none); none: a warning among the notes
+#          |- field_image(plate, well, field, name)                      Field with every timepoint, its profiles
 #          |- read_field(field, maps, finder)                            its planes, flatfield corrected (group 4)
-#     3. every 250 ms: _poll_view()                                   => on_view(name, array, notes, pixel size); an
+#     2. every 250 ms: _poll_view()                                   => on_view(name, array, notes, pixel size); an
 #                                                                        error: message
 #   Save click                  -> _save()
 #     1. write_layout(path, layout, plates)                           => layout .csv
@@ -1350,6 +1364,7 @@ FLAG_COLOUR = "#e5534b"  # red for excluded wells and pipeline steps that can't 
 WELL_COLOUR = "#8f8f8f"  # an imaged well, neither selected nor excluded
 EMPTY_COLOUR = "#6a6a6a"  # the outline of a well that wasn't imaged
 _folders = {}  # 'archive' / 'layout' -> the folder last used for it, where the next file dialog opens
+SEPARATOR = "  \u00b7  "  # between the items of the layout window's details line
 
 def _start_folder(kind, fallback=None):  # a dialog's folder: last used for this kind, else fallback, any, home
     return _folders.get(kind) or fallback or next(iter(_folders.values()), None) or os.path.expanduser("~")
@@ -1373,9 +1388,6 @@ def _load_layout_file(parent, folder, title, plates):  # Load: a layout file cho
     _folders["layout"] = os.path.dirname(path)
     return path, layout
 
-def plural(n, word):  # 1, 'well' -> '1 well'; 3, 'well' -> '3 wells' (the three files' counts)
-    return f"{n} {word}{'' if n == 1 else 's'}"
-
 def highlight_colour():  # napari theme's 'current' colour (that of the current layer): selected headers and wells
     try:
         from napari.settings import get_settings
@@ -1398,8 +1410,6 @@ def header_button(text, highlight):  # a header button (layout and pipeline wind
     button.setCheckable(True)
     button.setStyleSheet(header_style(highlight))
     return button
-
-SEPARATOR = "  \u00b7  "  # between the items of the layout window's details line
 
 def _number_first(text):  # a sort key: numbers in order ('10' before '63'), then other text
     try:
@@ -1444,6 +1454,9 @@ def _bold(text):  # a bold label: a column's title
     label = QLabel(text)
     label.setStyleSheet("font-weight: bold;")
     return label
+
+def _point(event):  # a mouse event's position (QPointF), in Qt 6 and Qt 5
+    return event.position() if hasattr(event, "position") else QPointF(event.pos())
 
 class PlateGrid(QWidget):  # plates' wells as one grid of circles, with row, column and corner boxes, to select wells
     selection_changed = Signal()  # sent whenever the selection may have changed, and by set_plates
@@ -1631,9 +1644,6 @@ class PlateGrid(QWidget):  # plates' wells as one grid of circles, with row, col
 
 def _index_of(items, item):  # the position of this very object in a list (not of one equal to it)
     return next(i for i, other in enumerate(items) if other is item)
-
-def _point(event):  # a mouse event's position (QPointF), in Qt 6 and Qt 5
-    return event.position() if hasattr(event, "position") else QPointF(event.pos())
 
 class LayoutWindow(QWidget):  # the layout window: plates (left), the selected plates' wells and names (right)
     def __init__(self, plates, layout, split_timepoints, on_layout, folder,  # on_layout(path, layout): at Save / Load
@@ -1884,17 +1894,24 @@ class LayoutWindow(QWidget):  # the layout window: plates (left), the selected p
             return
         label, name, tooltip, excluded, well, field_id = self._view_entries[i]
         self._viewing = name
-        field = field_image(self._plates[0], well, field_id, name)
-        threading.Thread(target=self._read_view, args=(field,), daemon=True).start()
+        threading.Thread(target=self._read_view, args=(self._plates[0], well, field_id, name), daemon=True).start()
         self._view_timer.start()
         self._refresh_view()
 
-    def _read_view(self, field):  # reads a field (reading thread) -> queued: (name, (array, notes, voxel size) / error)
+    def _read_view(self, plate, well, field_id, name):  # reads a field, flatfield corrected (reading thread); queued
+        """
+        Queued: (name, (array, notes, voxel size)), or (name, the error). The plate's flatfield profiles are read first:
+        an ArchiveChoice's plates are read without them (they are only needed here, at Compile! and at Run!). A plate
+        with none is shown as it is, its warning among the notes.
+        """
         try:
-            result = (*read_field(field, self._maps, self._finder), field.voxel_size)
+            plate, warnings = _flatfield_profiles(os.path.dirname(plate.images_dir), plate)
+            field = field_image(plate, well, field_id, name)
+            image, notes = read_field(field, self._maps, self._finder)
+            result = (image, warnings + notes, field.voxel_size)
         except Exception as error:  # e.g. no plane found, out of memory: shown by _poll_view
             result = error
-        self._views.put((field.name, result))
+        self._views.put((name, result))
 
     def _poll_view(self):  # every 250 ms while reading: an ended read goes to on_view (its error to a message)
         try:
@@ -1905,7 +1922,7 @@ class LayoutWindow(QWidget):  # the layout window: plates (left), the selected p
         self._viewing = None
         self._refresh_view()
         if isinstance(result, Exception):
-            show_error(f"Layout: {name} couldn't be read ({result or type(result).__name__})")
+            show_error(f"Layout: {name} couldn't be read ({str(result) or type(result).__name__})")
             return
         data, notes, voxel = result
         self._on_view(name, data[0] if data.shape[0] == 1 else data, notes,  # one timepoint: (channel, z, y, x)
@@ -2085,6 +2102,9 @@ class ArchiveChoice(QObject):  # a panel's archive: read in the background, its 
             result = plates, notes + warnings, found
         except OSError as error:
             result = f"'{folder}' couldn't be read: {error}."
+        except Exception as error:  # a bug: still a result, or the panel would show it reading for ever
+            traceback.print_exc()
+            result = f"'{folder}' couldn't be read ({type(error).__name__}: {error})."
         self._results.put((number, folder, result))
 
     def _set_progress(self, number, stage, done, total):  # (reading thread) if the latest read: where it has got to
@@ -2132,8 +2152,7 @@ class ArchiveChoice(QObject):  # a panel's archive: read in the background, its 
             if damaged and self._ask_repair(damaged):
                 self.choose(folder, damaged)  # read again once repaired
                 return
-        kept = (f" The archive chosen before ({os.path.basename(self.folder) or self.folder}) is kept."
-                if self.folder else "")
+        kept = f" The archive chosen before ({self.name()}) is kept." if self.folder else ""
         if isinstance(result, str):
             self.refused = folder
             show_error(f"{self._title}: {result}{kept}")
@@ -2287,7 +2306,7 @@ class HarmonySource:  # an archive's fields as Batch analyse's images: their pat
         fields = catalogue(self.plates, layout, flatfield, split_timepoints=True)
         self.images = [os.path.join(self.folder, field.name) for field in fields]
         self.warnings = archive_warnings + layout_warnings
-        layout_text = layout_path or "none (every well, Harmony's names)"
+        layout_text = layout_path or NO_LAYOUT
         self.notes = [f"Harmony archive: {self.folder}", f"Layout: {layout_text}",
                       f"Flatfield correction: {'on' if flatfield else 'off'}"]
         self.notes += [f"Warning: {warning}" for warning in self.warnings]
@@ -2328,8 +2347,6 @@ class HarmonySource:  # an archive's fields as Batch analyse's images: their pat
 #     3. tifffile.imwrite(temporary file, array, metadata), then renamed to path
 #   => the planes not found (written blank)
 
-TEMPORARY = ".part"  # ends a file's name while it is written
-
 def write_field(field, path, maps, finder=None):  # Field -> OME-TIFF file at path; -> planes not found (blank)
     stack, missing = read_field(field, maps, finder)
     temporary = path + TEMPORARY
@@ -2337,8 +2354,7 @@ def write_field(field, path, maps, finder=None):  # Field -> OME-TIFF file at pa
         tifffile.imwrite(temporary, stack, ome=True, photometric='minisblack', metadata=_ome_metadata(field))
         os.replace(temporary, path)
     except BaseException:
-        if os.path.exists(temporary):
-            os.remove(temporary)
+        remove_quietly(temporary)
         raise
     return missing
 
@@ -2587,7 +2603,7 @@ class CompilePanel:  # the Harmony compile panel; .native is its Qt widget, as f
             show_error(f"Harmony compile: '{archive.folder}' couldn't be read: {error}")
             return
         if not plates:
-            show_error("Harmony compile: " + _no_measurements(archive.folder))
+            show_error("Harmony compile: " + _no_measurements(archive.source, warnings))
             return
         try:
             layout, notes = _layout_or_default(archive.layout_path, plates)
@@ -2611,7 +2627,7 @@ class CompilePanel:  # the Harmony compile panel; .native is its Qt widget, as f
                                  f"WARNING: {plural(existing, 'file')} in the output folder will be overwritten.",
                                  "Overwrite"):
             return
-        layout_text = archive.layout_path or "none (every well, Harmony's names)"
+        layout_text = archive.layout_path or NO_LAYOUT
         lines = [f"Archive: {archive.folder}", f"Layout: {layout_text}"]
         lines += [f"Warning: {warning}" for warning in warnings + notes]
         self._running = True

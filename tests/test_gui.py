@@ -1001,7 +1001,7 @@ def test_harmony_archive_options(app, harmony_archive, tmp_path):  # ticking, ch
     assert straight_above_run(batch._view_button) and not batch._options.isVisibleTo(batch.native)
     batch._view_button.click(); wait(0.1)
     assert batch._images_window.isVisible()
-    previous = batch._chosen_folder  # a folder of .tif images: no archive, so Run! is disabled while ticked
+    # the folder chosen is one of .tif images: no archive, so Run! is disabled while ticked
     choice = batch._archive
     batch._harmony_box.setChecked(True)
     assert wait(30, lambda: not choice.reading)
@@ -1204,10 +1204,13 @@ def test_harmony_view_image(app, harmony_archive):  # View image: the selected w
     assert tips[2].endswith("_Plate A field 1 (excluded)")
     shot(window, "13b_layout_view_image")
     layer = added(1, 4)  # (channel, z, y, x), flatfield corrected as analysed
-    plate = window.plates[0]
-    field = next(f for f in H.catalogue(window.plates, window._layout, flatfield=True)
-                 if f.name == "ctrl_Plate A_2.tiff")
+    # the plates as Run! reads them, with their profiles (the window's are read without): the same array; without
+    # the profiles, a different one (so the view is corrected)
+    corrected = [H._flatfield_profiles(os.path.dirname(p.images_dir), p)[0] for p in window.plates]
+    field, raw = (next(f for f in H.catalogue(plates, window._layout, flatfield=True)
+                       if f.name == "ctrl_Plate A_2.tiff") for plates in (corrected, window.plates))
     assert np.array_equal(layer.data, H.read_field(field, H.FlatfieldMaps())[0][0])
+    assert not np.array_equal(layer.data, H.read_field(raw, H.FlatfieldMaps())[0][0])
     assert layer.name in list(app.module.find_nuclei_widget.Image.choices)  # the panels can analyse it
     added(2, 4)  # an excluded well's image can be viewed too
     window._plate_headers[1][0].click(); wait(0.1)  # Plate B (named Plate A): field 2 has a plane missing

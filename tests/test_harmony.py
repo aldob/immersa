@@ -92,6 +92,24 @@ def test_unusable_measurements(tmp_path):  # measurements found but not usable: 
     assert "couldn't be read (ParseError" in warnings[2] and warnings[3].endswith("lists no images, so it is skipped")
 
 
+def test_unreadable_measurement(harmony_archive, tmp_path, monkeypatch):  # skipped with a warning; the rest read
+    A.copy_metadata(harmony_archive[0], tmp_path)
+    kw = next(name for name in os.listdir(tmp_path / "hs" / GUID_A) if name.endswith(".kw.txt"))
+    (tmp_path / "hs" / GUID_A / kw).write_bytes(b"\xff\xfe not text")  # not UTF-8: the kw.txt's warning
+    real_iterparse = H.ET.iterparse
+
+    def iterparse(path, *args, **kwargs):  # Plate B's index.xml can't be opened (e.g. no permission on a share)
+        if os.path.basename(os.path.dirname(os.path.dirname(path))) == GUID_B:
+            raise PermissionError("no permission")
+        return real_iterparse(path, *args, **kwargs)
+
+    monkeypatch.setattr(H.ET, "iterparse", iterparse)
+    plates, warnings = H.read_archive(str(tmp_path))
+    assert [p.guid for p in plates] == [GUID_T]
+    assert any(f"in {GUID_A} couldn't be read" in w for w in warnings)
+    assert any(w.startswith(f"Measurement {GUID_B} couldn't be read (PermissionError") for w in warnings)
+
+
 def test_cache(harmony_archive):  # a measurement is read once while its files are unchanged
     measurement = os.path.join(harmony_archive[0], "hs", GUID_A)
     first, _ = H.read_archive(measurement)
@@ -187,6 +205,79 @@ def test_parse_profile_text():  # Harmony's {Key: value} text: nesting, numbers 
     value, end = H._parse_profile_text("{A: 1.5, B: [2, x y], C: {D: Acapella:2013}}")
     assert value == {"A": 1.5, "B": [2.0, "x y"], "C": {"D": "Acapella:2013"}}
     assert H._parse_flatfield_profile("{A: [1, 2}") is None and H._parse_flatfield_profile("{A: 1") is None
+
+
+# ------------------------------------------------------------------------------------------------ finding archives
+def second_archive(harmony_archive, folder, mark):  # the archive's metadata (no planes), GUIDs starting mark -> GUIDs
+    A.copy_metadata(harmony_archive[0], str(folder))
+    for guid, *_ in A.PLATES:
+        os.rename(folder / "hs" / guid, folder / "hs" / (mark + guid[1:]))  # (its kw.txt is found by its ending)
+    return sorted(mark + guid[1:] for guid, *_ in A.PLATES)
+
+
+def test_find_archives(harmony_archive, tmp_path):  # every archive down to 5 folders below; archives not searched
+    hs = os.path.join(harmony_archive[0], "hs")
+    exp = tmp_path / "exp"
+    run = exp / "rep1" / "run1"  # 2 folders below: the synthetic archive
+    os.makedirs(run)
+    os.symlink(hs, run / "hs")
+    rep2 = second_archive(harmony_archive, exp / "rep2", "0")  # 1 folder below: another archive
+    deep = exp / "a" / "b" / "c" / "d"
+    e = second_archive(harmony_archive, deep / "e", "1")  # 5 folders below: found
+    second_archive(harmony_archive, deep / "e" / "f", "2")  # inside an archive folder: not searched
+    second_archive(harmony_archive, deep / "x" / "y", "3")  # 6 folders below: not searched
+    for skipped in (".hidden", "images"):  # hidden and images folders: not searched
+        second_archive(harmony_archive, exp / skipped, "4")
+    (exp / "notes.txt").write_text("files don't matter")
+    counts = []  # progress: (folders searched, archives found) as each folder is listed
+    assert H.find_archives(str(exp), progress=lambda *c: counts.append(c)) == [str(deep / "e"), str(run),
+                                                                             str(exp / "rep2")]  # path order
+    assert [n for n, _ in counts] == list(range(1, len(counts) + 1)) and counts[-1][1] == 3
+    assert H.archive_root(str(exp)) == str(exp)
+    # the hint (Batch analyse, unticked) doesn't search: an archive down single subfolders only, not past a fork
+    assert H.looks_like_archive(str(exp / "rep1")) and not H.looks_like_archive(str(exp))
+    plates, warnings = H.read_archive(str(exp))
+    assert [p.guid for p in plates] == e + sorted(p[0] for p in A.PLATES) + rep2  # archive, then GUID order
+    assert [os.path.basename(p.archive) for p in plates] == ["e"] * 3 + ["run1"] * 3 + ["rep2"] * 3
+    assert all("fewer than" in w for w in warnings)
+    measurements, notes = H._measurements(str(exp))  # as an ArchiveChoice keeps them: read again with no search
+    source = H.HarmonySource(str(exp), found=(measurements[:3], ["a note"]), flatfield=False)
+    assert [p.guid for p in source.plates] == e and source.warnings[0] == "a note"
+    # the same measurements in two archives: read once, from the first (in path order), with a warning
+    both = tmp_path / "both"
+    os.makedirs(both)
+    os.symlink(exp / "rep2", both / "x")
+    os.symlink(exp / "rep2", both / "y")
+    plates, warnings = H.read_archive(str(both))
+    assert [os.path.basename(p.archive) for p in plates] == ["x"] * 3
+    copies = [w for w in warnings if w.startswith("Measurement ")]
+    assert len(copies) == 3 and all(w.endswith("so the second copy is skipped") for w in copies)
+
+
+def test_find_archives_unlistable(harmony_archive, tmp_path, monkeypatch):  # a folder that can't be listed: skipped
+    exp = tmp_path / "exp"
+    second_archive(harmony_archive, exp / "rep1", "0")
+    os.makedirs(exp / "locked" / "images")  # looks like a measurement, so it is listed (for a .kw.txt): that fails
+    real_listdir = os.listdir
+
+    def listdir(path):  # the locked folder can't be listed (e.g. no permission on a share)
+        if os.path.basename(path) == "locked":
+            raise PermissionError("no permission")
+        return real_listdir(path)
+
+    monkeypatch.setattr(H.os, "listdir", listdir)
+    assert H.find_archives(str(exp)) == [str(exp / "rep1")]  # rep1, after it in the same folder, still found
+
+
+def test_hs_other_entries(harmony_archive, tmp_path):  # hs's measurement folders only: files and hidden folders skipped
+    A.copy_metadata(harmony_archive[0], str(tmp_path))
+    hs = tmp_path / "hs"
+    for name in (".DS_Store", f"._{GUID_A}", "Icon\r", "r01c01_Plate A_1.tiff", "harmony_compile_log_1.txt"):
+        (hs / name).write_bytes(b"")  # a Mac's files on a shared drive, and files compiled into hs by 0.2.9
+    os.makedirs(hs / ".TemporaryItems" / "images")
+    (hs / ".TemporaryItems" / "x.kw.txt").write_text("{}")
+    measurements, warnings = H._measurements(str(tmp_path))
+    assert [os.path.basename(m) for m in measurements] == sorted(p[0] for p in A.PLATES) and not warnings
 
 
 # ------------------------------------------------------------------------------------------------ layout
@@ -357,47 +448,28 @@ def test_flatfield_correction(harmony_archive):  # raw - Mean * (B - 1) with a b
     assert H._polynomial_map({"Type": "Identity"}, (4, 4)) is None
 
 
-# ------------------------------------------------------------------------------------------------ writing fields
-def test_write_field(harmony_archive, plates, tmp_path):  # an OME-TIFF per field: its planes and metadata
-    import tifffile
-    from immersa import immersa_pipeline_tools as P
-    _, stacks = harmony_archive
-    fields = H.catalogue(plates[0])
-    maps = H.FlatfieldMaps()
-    for field in fields:
-        H.write_field(field, str(tmp_path / field.name), maps)
-    assert sorted(os.listdir(tmp_path)) == sorted(f.name for f in fields)  # no temporary files left
-    path = str(tmp_path / "r01c01_Plate A_1.tiff")
-    with tifffile.TiffFile(path) as tif:
-        assert tif.is_ome and tif.series[0].axes == "CZYX"  # the length 1 T axis dropped when read
-        ome = tif.ome_metadata
-    assert np.array_equal(tifffile.imread(path), stacks[(GUID_A, "r01c01", 1, 1)])
-    assert 'Name="HOECHST 33342"' in ome and 'Name="Alexa 488"' in ome and "Color=" not in ome  # no colours
-    assert 'PhysicalSizeX="0.299' in ome and 'PhysicalSizeZ="1.0"' in ome and 'PhysicalSizeZUnit="µm"' in ome
-    assert '<Plane TheC="1" TheZ="2" TheT="0" DeltaT="0.7" DeltaTUnit="s"/>' in ome
-    with tifffile.TiffFile(str(tmp_path / "r03c01_Time_1.tiff")) as tif:  # the time series: 5D
-        assert tif.series[0].axes == "TCZYX" and 'TimeIncrement="60.0"' in tif.ome_metadata
-    # Batch analyse reads a compiled file as (channel, z, y, x), and takes its well as the sample
-    assert np.array_equal(P.read_image(path, None), stacks[(GUID_A, "r01c01", 1, 1)])
-    assert P.sample_name(path) == ("r01c01_Plate A", 1)
-
-
-def test_compiled_2d_and_time_series(harmony_archive, plates, tmp_path):  # read by Batch analyse by their axes
-    from immersa import immersa_pipeline_tools as P
-    _, stacks = harmony_archive
-    fields = H.catalogue(plates[0])
-    one_plane = fields[0]  # r01c01 field 1, cut to its plane 3: a 2D field with 2 channels, read back as (C, Y, X)
-    one_plane.planes = [[channel[2:3] for channel in timepoint] for timepoint in one_plane.planes]
-    one_plane.offsets = [[channel[2:3] for channel in timepoint] for timepoint in one_plane.offsets]
-    H.write_field(one_plane, str(tmp_path / "flat_Plate A_1.tiff"), H.FlatfieldMaps())
-    H.write_field(fields[-1], str(tmp_path / "r03c01_Time_1.tiff"), H.FlatfieldMaps())
-    images = P.list_images(str(tmp_path))
-    assert [os.path.basename(p) for p in images] == ["flat_Plate A_1.tiff", "r03c01_Time_1.tiff [t1]",
-                                                     "r03c01_Time_1.tiff [t2]"]
-    flat = P.read_image(images[0], None)
-    assert flat.shape == (2, 1, 512, 512) and np.array_equal(flat[:, 0], stacks[(GUID_A, "r01c01", 1, 1)][:, 2])
-    assert np.array_equal(P.read_image(images[2], None), stacks[(GUID_T, "r03c01", 1, 2)])  # memory-mapped
-    assert [P.sample_name(p) for p in images[1:]] == [("r03c01_Time_t1", 1), ("r03c01_Time_t2", 1)]
+# ------------------------------------------------------------------------------------------------ layout window
+def test_plate_details(plates):  # experiment, magnification, fields, z, channels, date, size: shared, else ranges
+    plates, _ = plates
+    by_name = {p.name: p for p in plates}
+    plate_a = by_name["Plate A"]  # 12 files per field (2 channels x 6 planes), 6 fields
+    assert (plate_a.experiment, plate_a.magnification, plate_a.data_size) == (A.EXPERIMENT, "63", 72 * A.FILE_SIZE)
+    text, channels = H.plate_details([plate_a])
+    assert text == f"{A.EXPERIMENT}  \u00b7  63x  \u00b7  2 fields  \u00b7  z=6  \u00b7  2026-12-01  \u00b7  43 MB"
+    assert channels == "Channels: HOECHST 33342, Alexa 488"  # a line of their own
+    time = by_name["Time"]  # no EXPERIMENT, MAGNIFICATION or __IMAGEFILESIZE: the archive folder's name, the rest out
+    assert (time.experiment, time.magnification, time.data_size) == ("archive", "", None)
+    assert H.plate_details([time])[0].split(H.SEPARATOR) == ["archive", "1 field", "z=6"]
+    text, channels = H.plate_details(plates)  # Plate B has 3 fields (36 files); sizes added up (Time's unknown)
+    assert text.split(H.SEPARATOR) == ["2 experiments", "63x", "1-3 fields", "z=6", "2026-12-01 to 2026-12-02",
+                                       "65 MB"]
+    assert channels == "Channels: HOECHST 33342, Alexa 488"
+    other = H.replace(time, plane_ids=[1], channel_names=["DAPI"], magnification="20", data_size=10 ** 12)
+    text, channels = H.plate_details([plate_a, other])
+    assert text.split(H.SEPARATOR) == ["2 experiments", "20x, 63x", "1-2 fields", "z=1-6", "2026-12-01", "1 TB"]
+    assert channels == "Channels: various"
+    assert [H.size_text(n) for n in (0, 999, 999_600, 34382691856, 4.2e15)] == ["0 bytes", "999 bytes", "1 MB",
+                                                                               "34 GB", "4200 TB"]
 
 
 # ------------------------------------------------------------------------------------------------ harmony source
@@ -448,93 +520,56 @@ def test_harmony_source_not_an_archive(tmp_path):  # a folder with no Harmony 5.
         H.HarmonySource(str(tmp_path))
 
 
-# ------------------------------------------------------------------------------------------------ finding archives
-def second_archive(harmony_archive, folder, mark):  # the archive's metadata (no planes), GUIDs starting mark -> GUIDs
-    A.copy_metadata(harmony_archive[0], str(folder))
-    for guid, *_ in A.PLATES:
-        os.rename(folder / "hs" / guid, folder / "hs" / (mark + guid[1:]))  # (its kw.txt is found by its ending)
-    return sorted(mark + guid[1:] for guid, *_ in A.PLATES)
+# ------------------------------------------------------------------------------------------------ writing fields
+def test_write_field(harmony_archive, plates, tmp_path):  # an OME-TIFF per field: its planes and metadata
+    import tifffile
+    from immersa import immersa_pipeline_tools as P
+    _, stacks = harmony_archive
+    fields = H.catalogue(plates[0])
+    maps = H.FlatfieldMaps()
+    for field in fields:
+        H.write_field(field, str(tmp_path / field.name), maps)
+    assert sorted(os.listdir(tmp_path)) == sorted(f.name for f in fields)  # no temporary files left
+    path = str(tmp_path / "r01c01_Plate A_1.tiff")
+    with tifffile.TiffFile(path) as tif:
+        assert tif.is_ome and tif.series[0].axes == "CZYX"  # the length 1 T axis dropped when read
+        ome = tif.ome_metadata
+    assert np.array_equal(tifffile.imread(path), stacks[(GUID_A, "r01c01", 1, 1)])
+    assert 'Name="HOECHST 33342"' in ome and 'Name="Alexa 488"' in ome and "Color=" not in ome  # no colours
+    assert 'PhysicalSizeX="0.299' in ome and 'PhysicalSizeZ="1.0"' in ome and 'PhysicalSizeZUnit="µm"' in ome
+    assert '<Plane TheC="1" TheZ="2" TheT="0" DeltaT="0.7" DeltaTUnit="s"/>' in ome
+    with tifffile.TiffFile(str(tmp_path / "r03c01_Time_1.tiff")) as tif:  # the time series: 5D
+        assert tif.series[0].axes == "TCZYX" and 'TimeIncrement="60.0"' in tif.ome_metadata
+    # Batch analyse reads a compiled file as (channel, z, y, x), and takes its well as the sample
+    assert np.array_equal(P.read_image(path, None), stacks[(GUID_A, "r01c01", 1, 1)])
+    assert P.sample_name(path) == ("r01c01_Plate A", 1)
 
 
-def test_find_archives(harmony_archive, tmp_path):  # every archive down to 5 folders below; archives not searched
-    hs = os.path.join(harmony_archive[0], "hs")
-    exp = tmp_path / "exp"
-    run = exp / "rep1" / "run1"  # 2 folders below: the synthetic archive
-    os.makedirs(run)
-    os.symlink(hs, run / "hs")
-    rep2 = second_archive(harmony_archive, exp / "rep2", "0")  # 1 folder below: another archive
-    deep = exp / "a" / "b" / "c" / "d"
-    e = second_archive(harmony_archive, deep / "e", "1")  # 5 folders below: found
-    second_archive(harmony_archive, deep / "e" / "f", "2")  # inside an archive folder: not searched
-    second_archive(harmony_archive, deep / "x" / "y", "3")  # 6 folders below: not searched
-    for skipped in (".hidden", "images"):  # hidden and images folders: not searched
-        second_archive(harmony_archive, exp / skipped, "4")
-    (exp / "notes.txt").write_text("files don't matter")
-    counts = []  # progress: (folders searched, archives found) as each folder is listed
-    assert H.find_archives(str(exp), progress=lambda *c: counts.append(c)) == [str(deep / "e"), str(run),
-                                                                             str(exp / "rep2")]  # path order
-    assert [n for n, _ in counts] == list(range(1, len(counts) + 1)) and counts[-1][1] == 3
-    assert H.archive_root(str(exp)) == str(exp)
-    # the hint (Batch analyse, unticked) doesn't search: an archive down single subfolders only, not past a fork
-    assert H.looks_like_archive(str(exp / "rep1")) and not H.looks_like_archive(str(exp))
-    plates, warnings = H.read_archive(str(exp))
-    assert [p.guid for p in plates] == e + sorted(p[0] for p in A.PLATES) + rep2  # archive, then GUID order
-    assert [os.path.basename(p.archive) for p in plates] == ["e"] * 3 + ["run1"] * 3 + ["rep2"] * 3
-    assert all("fewer than" in w for w in warnings)
-    measurements, notes = H._measurements(str(exp))  # as an ArchiveChoice keeps them: read again with no search
-    source = H.HarmonySource(str(exp), found=(measurements[:3], ["a note"]), flatfield=False)
-    assert [p.guid for p in source.plates] == e and source.warnings[0] == "a note"
-    # the same measurements in two archives: read once, from the first (in path order), with a warning
-    both = tmp_path / "both"
-    os.makedirs(both)
-    os.symlink(exp / "rep2", both / "x")
-    os.symlink(exp / "rep2", both / "y")
-    plates, warnings = H.read_archive(str(both))
-    assert [os.path.basename(p.archive) for p in plates] == ["x"] * 3
-    copies = [w for w in warnings if w.startswith("Measurement ")]
-    assert len(copies) == 3 and all(w.endswith("so the second copy is skipped") for w in copies)
+def test_compiled_2d_and_time_series(harmony_archive, plates, tmp_path):  # read by Batch analyse by their axes
+    from immersa import immersa_pipeline_tools as P
+    _, stacks = harmony_archive
+    fields = H.catalogue(plates[0])
+    one_plane = fields[0]  # r01c01 field 1, cut to its plane 3: a 2D field with 2 channels, read back as (C, Y, X)
+    one_plane.planes = [[channel[2:3] for channel in timepoint] for timepoint in one_plane.planes]
+    one_plane.offsets = [[channel[2:3] for channel in timepoint] for timepoint in one_plane.offsets]
+    H.write_field(one_plane, str(tmp_path / "flat_Plate A_1.tiff"), H.FlatfieldMaps())
+    H.write_field(fields[-1], str(tmp_path / "r03c01_Time_1.tiff"), H.FlatfieldMaps())
+    images = P.list_images(str(tmp_path))
+    assert [os.path.basename(p) for p in images] == ["flat_Plate A_1.tiff", "r03c01_Time_1.tiff [t1]",
+                                                     "r03c01_Time_1.tiff [t2]"]
+    flat = P.read_image(images[0], None)
+    assert flat.shape == (2, 1, 512, 512) and np.array_equal(flat[:, 0], stacks[(GUID_A, "r01c01", 1, 1)][:, 2])
+    assert np.array_equal(P.read_image(images[2], None), stacks[(GUID_T, "r03c01", 1, 2)])  # memory-mapped
+    assert [P.sample_name(p) for p in images[1:]] == [("r03c01_Time_t1", 1), ("r03c01_Time_t2", 1)]
 
 
-def test_hs_other_entries(harmony_archive, tmp_path):  # hs's measurement folders only: files and hidden folders skipped
-    A.copy_metadata(harmony_archive[0], str(tmp_path))
-    hs = tmp_path / "hs"
-    for name in (".DS_Store", f"._{GUID_A}", "Icon\r", "r01c01_Plate A_1.tiff", "harmony_compile_log_1.txt"):
-        (hs / name).write_bytes(b"")  # a Mac's files on a shared drive, and files compiled into hs by 0.2.9
-    os.makedirs(hs / ".TemporaryItems" / "images")
-    (hs / ".TemporaryItems" / "x.kw.txt").write_text("{}")
-    measurements, warnings = H._measurements(str(tmp_path))
-    assert [os.path.basename(m) for m in measurements] == sorted(p[0] for p in A.PLATES) and not warnings
-
-
+# ------------------------------------------------------------------------------------------------ compile panel
 def test_files_there(tmp_path):  # Compile!'s Overwrite popup: names compared as macOS and Windows compare them
     import unicodedata
     for name in ("ctrl_Plate A_1.tiff", unicodedata.normalize("NFD", "Café_Plate A_1.tiff"), "notes.txt"):
         (tmp_path / name).write_bytes(b"")  # (é as e + an accent, as macOS HFS+ and SMB shares can list it)
     names = ["CTRL_plate a_1.tiff", "Café_Plate A_1.tiff", "ctrl_Plate A_2.tiff"]
     assert H._files_there(str(tmp_path), names) == 2
-
-
-def test_plate_details(plates):  # experiment, magnification, fields, z, channels, date, size: shared, else ranges
-    plates, _ = plates
-    by_name = {p.name: p for p in plates}
-    plate_a = by_name["Plate A"]  # 12 files per field (2 channels x 6 planes), 6 fields
-    assert (plate_a.experiment, plate_a.magnification, plate_a.data_size) == (A.EXPERIMENT, "63", 72 * A.FILE_SIZE)
-    text, channels = H.plate_details([plate_a])
-    assert text == f"{A.EXPERIMENT}  \u00b7  63x  \u00b7  2 fields  \u00b7  z=6  \u00b7  2026-12-01  \u00b7  43 MB"
-    assert channels == "Channels: HOECHST 33342, Alexa 488"  # a line of their own
-    time = by_name["Time"]  # no EXPERIMENT, MAGNIFICATION or __IMAGEFILESIZE: the archive folder's name, the rest out
-    assert (time.experiment, time.magnification, time.data_size) == ("archive", "", None)
-    assert H.plate_details([time])[0].split(H.SEPARATOR) == ["archive", "1 field", "z=6"]
-    text, channels = H.plate_details(plates)  # Plate B has 3 fields (36 files); sizes added up (Time's unknown)
-    assert text.split(H.SEPARATOR) == ["2 experiments", "63x", "1-3 fields", "z=6", "2026-12-01 to 2026-12-02",
-                                       "65 MB"]
-    assert channels == "Channels: HOECHST 33342, Alexa 488"
-    other = H.replace(time, plane_ids=[1], channel_names=["DAPI"], magnification="20", data_size=10 ** 12)
-    text, channels = H.plate_details([plate_a, other])
-    assert text.split(H.SEPARATOR) == ["2 experiments", "20x, 63x", "1-2 fields", "z=1-6", "2026-12-01", "1 TB"]
-    assert channels == "Channels: various"
-    assert [H.size_text(n) for n in (0, 999, 999_600, 34382691856, 4.2e15)] == ["0 bytes", "999 bytes", "1 MB",
-                                                                               "34 GB", "4200 TB"]
 
 
 @pytest.mark.parametrize("cpus, start", [(1, 1), (2, 1), (4, 2), (8, 4), (9, 5), (12, 8), (32, 28), (None, 1)])
