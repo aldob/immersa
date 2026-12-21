@@ -219,29 +219,45 @@ def well_position(well):  # 'r02c11' -> (2, 11): its row and column, counted fro
 def well_id(row, column):  # (2, 11) -> 'r02c11': Harmony's name for a well
     return "r%02dc%02d" % (row, column)
 
-def _is_measurement(folder):  # whether a folder is a measurement: an images folder and a .kw.txt
-    # the images folder first: the folder is only listed (to find a .kw.txt) if it has one
-    if not os.path.isdir(os.path.join(folder, "images")):
-        return False
-    return any(name.endswith(".kw.txt") for name in os.listdir(folder))
-
-def _archive_of(measurement):  # a measurement folder -> its archive folder: the one holding its hs (else its folder)
-    hs = os.path.dirname(os.path.normpath(measurement))
-    return os.path.dirname(hs) if os.path.basename(hs).lower() == "hs" else hs
-
-def archive_root(folder):  # folder chosen -> the folder compiled files and Batch analyse's tables go in by default
+def read_archive(folder, flatfield=False, progress=None, searching=None):  # folder chosen -> ([Plate], warnings)
     """
-    The archive folder where the folder chosen is an archive's hs folder or one of its measurement folders; else the
-    folder chosen itself (an archive folder, or a folder with archives below it). Nothing below it is searched.
+    folder: an archive folder, its hs folder, a measurement folder, or a folder with archives below it (find_archives):
+    every archive found is read, into one list of plates; a measurement (GUID) found twice is read once. flatfield:
+    give each Plate its channels' flatfield profiles (each a copy of the cached Plate). progress: progress(measurements
+    read, measurements), called before each measurement and at the end (from the thread reading). Returns the plates
+    in archive (folder path) order, then GUID (folder name) order, and the warnings about each, as text for the user.
+    An empty list means no usable Harmony 5.x measurement was found: the warnings then say why for any measurement
+    found but not usable (HARMONY_4_NOTE says why none may be found). searching: progress(folders searched, archives
+    found) while archives are searched for below the folder (find_archives). Raises OSError if the folder can't be
+    read. Safe to call from several threads.
     """
-    folder = os.path.normpath(folder)
-    if os.path.isdir(os.path.join(folder, "hs")):
-        return folder
-    if os.path.basename(folder).lower() == "hs":
-        return os.path.dirname(folder)
-    if _is_measurement(folder):
-        return _archive_of(folder)
-    return folder
+    return _read_measurements(_measurements(folder, searching), flatfield, progress)
+
+def _measurements(folder, progress=None):  # folder chosen -> (the measurement folders to read, warnings)
+    """
+    The measurement folders in the hs folder of each archive found (find_archives, with its progress), or the one
+    chosen. Raises OSError if the folder chosen can't be listed, or it is (or leads to) one archive whose hs folder
+    can't be; with several archives, one whose hs folder can't be listed is a warning.
+    """
+    measurements, warnings = [], []
+    archives = find_archives(folder, progress=progress)
+    for archive in archives:
+        if _is_measurement(archive):
+            measurements.append(archive)
+            continue
+        hs = os.path.join(archive, "hs")
+        # its measurement folders from the listing itself, which gives each entry's type on Windows, macOS and Linux
+        # (hs may also hold thousands of files, e.g. files compiled into it, not each checked); a hidden folder (e.g.
+        # one a Mac leaves on a shared drive) isn't a measurement
+        try:
+            with os.scandir(hs) as entries:
+                measurements += sorted(entry.path for entry in entries
+                                       if entry.is_dir() and not entry.name.startswith("."))
+        except OSError as error:
+            if len(archives) == 1:
+                raise
+            warnings.append(f"{hs} couldn't be read ({error}), so its plates are skipped")
+    return measurements, warnings
 
 def find_archives(folder, progress=None):  # folder chosen -> [archive folders found], in path order
     """
@@ -281,72 +297,11 @@ def find_archives(folder, progress=None):  # folder chosen -> [archive folders f
         level = below
     return sorted(found)
 
-def looks_like_archive(folder):  # whether a folder is, or leads to, an archive: Batch analyse's hint (no search)
-    """
-    True if the folder is an archive, hs or measurement folder, or leads to one down a chain of folders each its
-    parent's only subfolder (hidden folders don't count), up to ARCHIVE_DEPTH below it. It stops at a folder with no
-    subfolder or several, so it is quick enough for Batch analyse to ask on the main thread; ticking Harmony archive
-    searches every subfolder (find_archives), in the reading thread. False if a folder can't be listed.
-    """
-    folder = os.path.normpath(folder)
-    if os.path.basename(folder).lower() == "hs":
-        return True
-    try:
-        for _ in range(ARCHIVE_DEPTH + 1):  # the folder itself, then up to ARCHIVE_DEPTH below it
-            if os.path.isdir(os.path.join(folder, "hs")) or _is_measurement(folder):
-                return True
-            with os.scandir(folder) as entries:
-                subfolders = [entry.path for entry in entries if entry.is_dir() and not entry.name.startswith(".")]
-            if len(subfolders) != 1:
-                return False
-            folder = subfolders[0]
-    except OSError:
+def _is_measurement(folder):  # whether a folder is a measurement: an images folder and a .kw.txt
+    # the images folder first: the folder is only listed (to find a .kw.txt) if it has one
+    if not os.path.isdir(os.path.join(folder, "images")):
         return False
-    return False
-
-def _no_measurements(folder, warnings=()):  # message: no usable measurement in folder; the reasons, if warnings
-    reasons = f" Measurements found but not used: {'; '.join(warnings)}." if warnings else ""
-    return HARMONY_4_NOTE.format(folder=folder, depth=ARCHIVE_DEPTH) + reasons
-
-def _measurements(folder, progress=None):  # folder chosen -> (the measurement folders to read, warnings)
-    """
-    The measurement folders in the hs folder of each archive found (find_archives, with its progress), or the one
-    chosen. Raises OSError if the folder chosen can't be listed, or it is (or leads to) one archive whose hs folder
-    can't be; with several archives, one whose hs folder can't be listed is a warning.
-    """
-    measurements, warnings = [], []
-    archives = find_archives(folder, progress=progress)
-    for archive in archives:
-        if _is_measurement(archive):
-            measurements.append(archive)
-            continue
-        hs = os.path.join(archive, "hs")
-        # its measurement folders from the listing itself, which gives each entry's type on Windows, macOS and Linux
-        # (hs may also hold thousands of files, e.g. files compiled into it, not each checked); a hidden folder (e.g.
-        # one a Mac leaves on a shared drive) isn't a measurement
-        try:
-            with os.scandir(hs) as entries:
-                measurements += sorted(entry.path for entry in entries
-                                       if entry.is_dir() and not entry.name.startswith("."))
-        except OSError as error:
-            if len(archives) == 1:
-                raise
-            warnings.append(f"{hs} couldn't be read ({error}), so its plates are skipped")
-    return measurements, warnings
-
-def read_archive(folder, flatfield=False, progress=None, searching=None):  # folder chosen -> ([Plate], warnings)
-    """
-    folder: an archive folder, its hs folder, a measurement folder, or a folder with archives below it (find_archives):
-    every archive found is read, into one list of plates; a measurement (GUID) found twice is read once. flatfield:
-    give each Plate its channels' flatfield profiles (each a copy of the cached Plate). progress: progress(measurements
-    read, measurements), called before each measurement and at the end (from the thread reading). Returns the plates
-    in archive (folder path) order, then GUID (folder name) order, and the warnings about each, as text for the user.
-    An empty list means no usable Harmony 5.x measurement was found: the warnings then say why for any measurement
-    found but not usable (HARMONY_4_NOTE says why none may be found). searching: progress(folders searched, archives
-    found) while archives are searched for below the folder (find_archives). Raises OSError if the folder can't be
-    read. Safe to call from several threads.
-    """
-    return _read_measurements(_measurements(folder, searching), flatfield, progress)
+    return any(name.endswith(".kw.txt") for name in os.listdir(folder))
 
 def _read_measurements(found, flatfield=False, progress=None):  # (measurement folders, warnings) -> ([Plate], warnings)
     """
@@ -668,6 +623,10 @@ def _whole(value):  # a count (from the kw.txt or the index) as a whole number; 
     except (TypeError, ValueError):
         return None
 
+def _archive_of(measurement):  # a measurement folder -> its archive folder: the one holding its hs (else its folder)
+    hs = os.path.dirname(os.path.normpath(measurement))
+    return os.path.dirname(hs) if os.path.basename(hs).lower() == "hs" else hs
+
 def _magnification(value):  # the kw.txt's MAGNIFICATION -> '63' (a whole number without '.0'); '' if none
     try:
         number = float(value)
@@ -792,6 +751,47 @@ def _parse_profile_text(text, pos=0):  # Harmony's profile text from pos -> (val
         return float(value), end
     except ValueError:
         return value, end
+
+def archive_root(folder):  # folder chosen -> the folder compiled files and Batch analyse's tables go in by default
+    """
+    The archive folder where the folder chosen is an archive's hs folder or one of its measurement folders; else the
+    folder chosen itself (an archive folder, or a folder with archives below it). Nothing below it is searched.
+    """
+    folder = os.path.normpath(folder)
+    if os.path.isdir(os.path.join(folder, "hs")):
+        return folder
+    if os.path.basename(folder).lower() == "hs":
+        return os.path.dirname(folder)
+    if _is_measurement(folder):
+        return _archive_of(folder)
+    return folder
+
+def looks_like_archive(folder):  # whether a folder is, or leads to, an archive: Batch analyse's hint (no search)
+    """
+    True if the folder is an archive, hs or measurement folder, or leads to one down a chain of folders each its
+    parent's only subfolder (hidden folders don't count), up to ARCHIVE_DEPTH below it. It stops at a folder with no
+    subfolder or several, so it is quick enough for Batch analyse to ask on the main thread; ticking Harmony archive
+    searches every subfolder (find_archives), in the reading thread. False if a folder can't be listed.
+    """
+    folder = os.path.normpath(folder)
+    if os.path.basename(folder).lower() == "hs":
+        return True
+    try:
+        for _ in range(ARCHIVE_DEPTH + 1):  # the folder itself, then up to ARCHIVE_DEPTH below it
+            if os.path.isdir(os.path.join(folder, "hs")) or _is_measurement(folder):
+                return True
+            with os.scandir(folder) as entries:
+                subfolders = [entry.path for entry in entries if entry.is_dir() and not entry.name.startswith(".")]
+            if len(subfolders) != 1:
+                return False
+            folder = subfolders[0]
+    except OSError:
+        return False
+    return False
+
+def _no_measurements(folder, warnings=()):  # message: no usable measurement in folder; the reasons, if warnings
+    reasons = f" Measurements found but not used: {'; '.join(warnings)}." if warnings else ""
+    return HARMONY_4_NOTE.format(folder=folder, depth=ARCHIVE_DEPTH) + reasons
 
 
 ########################################################################################################################
@@ -2271,7 +2271,9 @@ class HarmonySource:  # an archive's fields as Batch analyse's images: their pat
         """
         self.folder = archive_root(folder)  # Batch analyse saves its tables in <this>/<pipeline>
         try:
-            self.plates, archive_warnings = _read_measurements(found or _measurements(folder), flatfield)
+            if found is None:  # not given by a panel: searched now
+                found = _measurements(folder)
+            self.plates, archive_warnings = _read_measurements(found, flatfield)
         except OSError as error:
             raise ArchiveError(f"'{folder}' couldn't be read: {error}")
         if not self.plates:
