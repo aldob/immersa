@@ -200,11 +200,12 @@ voxel size and plane times, written into the output folder and flatfield correct
 2. Optionally a layout: **Edit layout** and **Load layout** work exactly as in Batch analyse (see Layout above), with
    their own layout, so the two panels can use different archives. Without one, **Compile!** asks before compiling
    every well with Harmony's names.
-3. Optionally **Output folder**: where the files are written. It starts as the folder chosen with **Select archive**
-   (for an `hs` or measurement folder, the archive folder above it), and goes back to it when another archive is
-   chosen. The path beside the button is cut short on its left when it doesn't fit, so the folder's own name always
-   shows (hover for the full path).
-4. Set **Threads** (fields written at once) and click **Compile!**
+3. Optionally **Output folder**: where the files are written. Until you choose one, it is the folder chosen with
+   **Select archive** (for an `hs` or measurement folder, the archive folder above it), and it follows the archive when
+   another is chosen; a folder you choose is kept when another archive is chosen. The path beside the button is cut
+   short on its left when it doesn't fit, so the folder's own name always shows (hover for the full path).
+4. Set **Threads** (fields written at once) and click **Compile!** If files of the same names are already in the output
+   folder, a popup says how many will be overwritten: **Overwrite** or **Cancel**.
 
 Files are named `<well name>_<plate name>_<n>.tiff`, as Batch analyse names an archive's images, so the tables of a run
 on compiled files match those of a run on the archive. Planes missing from the archive are written blank and listed in

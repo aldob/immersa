@@ -67,6 +67,7 @@ import time
 import queue
 import threading
 import traceback
+import unicodedata
 import xml.etree.ElementTree as ET
 from xml.parsers import expat
 from concurrent.futures import ThreadPoolExecutor
@@ -159,7 +160,8 @@ from superqt import QElidingLabel  # a label that shortens its text with '...' t
 #   archive_root(folder)                               => the folder files and tables go in by default: the archive
 #                                                         folder of an hs or measurement folder chosen, else the folder
 #     |- _archive_of                                      a measurement's archive folder (each Plate's archive too)
-#   looks_like_archive(folder)                         => whether it is (or has below it) an archive: a hint for users
+#   looks_like_archive(folder)                         => whether it is, or leads down single subfolders to, an
+#                                                         archive: Batch analyse's hint (no search)
 #   repair_index(DamagedIndex)                         => the original's new path; the index.xml cut at its end,
 #                                                         checked with _read_index (ArchiveChoice's reading thread)
 #   _no_measurements(folder, warnings)                 => the message for a folder with no usable measurement, with
@@ -235,15 +237,15 @@ def archive_root(folder):  # folder chosen -> the folder compiled files and Batc
         return _archive_of(folder)
     return folder
 
-def find_archives(folder, first=False, progress=None):  # folder chosen -> [archive folders found], in path order
+def find_archives(folder, progress=None):  # folder chosen -> [archive folders found], in path order
     """
     The folder chosen may be an archive folder (holding hs), its hs folder or one measurement folder: that archive (or
     measurement) only. Else its subfolders, theirs and so on down to ARCHIVE_DEPTH folders below it are searched, a
     level at a time: a folder holding hs is an archive, and isn't searched itself (its hs folder holds every plane,
     often on a network drive); a measurement folder not in an hs folder is taken as an archive of one measurement,
     and isn't searched either. Hidden folders (names starting with '.') and NOT_SEARCHED folders are never searched. A
-    folder below the one chosen that can't be listed is skipped. first: stop at the first found (looks_like_archive).
-    progress: progress(folders searched, archives found), called as each folder is listed (from the thread searching).
+    folder below the one chosen that can't be listed is skipped. progress: progress(folders searched, archives found),
+    called as each folder is listed (from the thread searching).
     Raises OSError if the folder chosen can't be listed.
     """
     folder = os.path.normpath(folder)
@@ -264,8 +266,6 @@ def find_archives(folder, first=False, progress=None):  # folder chosen -> [arch
                 for subfolder in subfolders:
                     if os.path.isdir(os.path.join(subfolder, "hs")) or _is_measurement(subfolder):
                         found.append(subfolder)
-                        if first:
-                            return found
                     else:
                         below.append(subfolder)
             except OSError:
@@ -277,11 +277,28 @@ def find_archives(folder, first=False, progress=None):  # folder chosen -> [arch
         level = below
     return sorted(found)
 
-def looks_like_archive(folder):  # whether a folder is, or has below it, an archive, as find_archives finds it
+def looks_like_archive(folder):  # whether a folder is, or leads to, an archive: Batch analyse's hint (no search)
+    """
+    The folder is an archive, hs or measurement folder, or leads to one down a chain of folders each its parent's only
+    subfolder (hidden folders don't count), up to ARCHIVE_DEPTH below it, as before archives were searched for: it
+    stops at a folder with no subfolder or several, so Batch analyse can ask it on the main thread. (Ticking Harmony
+    archive searches every subfolder, in the background: find_archives.)
+    """
+    folder = os.path.normpath(folder)
+    if os.path.basename(folder).lower() == "hs":
+        return True
     try:
-        return bool(find_archives(folder, first=True))
+        for _ in range(ARCHIVE_DEPTH + 1):  # the folder itself, then up to ARCHIVE_DEPTH below it
+            if os.path.isdir(os.path.join(folder, "hs")) or _is_measurement(folder):
+                return True
+            with os.scandir(folder) as entries:
+                subfolders = [entry.path for entry in entries if entry.is_dir() and not entry.name.startswith(".")]
+            if len(subfolders) != 1:
+                return False
+            folder = subfolders[0]
     except OSError:
         return False
+    return False
 
 def _no_measurements(folder, warnings=()):  # message: no usable measurement in folder; the reasons, if warnings
     reasons = f" Measurements found but not used: {'; '.join(warnings)}." if warnings else ""
@@ -300,9 +317,13 @@ def _measurements(folder, progress=None):  # folder chosen -> (the measurement f
             measurements.append(archive)
             continue
         hs = os.path.join(archive, "hs")
-        try:  # (folders from the listing itself: hs may also hold thousands of files, e.g. files compiled into it)
+        # its measurement folders from the listing itself, which gives each entry's type on Windows, macOS and Linux
+        # (hs may also hold thousands of files, e.g. files compiled into it, not each checked); a hidden folder (e.g.
+        # one a Mac leaves on a shared drive) isn't a measurement
+        try:
             with os.scandir(hs) as entries:
-                measurements += sorted(entry.path for entry in entries if entry.is_dir())
+                measurements += sorted(entry.path for entry in entries
+                                       if entry.is_dir() and not entry.name.startswith("."))
         except OSError as error:
             if len(archives) == 1:
                 raise
@@ -2341,9 +2362,11 @@ def _ome_metadata(field):  # Field -> tifffile's OME metadata for its (timepoint
 # ArchiveChoice's (group 6): the panel holds only its widgets, kept up to date by _show_archive each time the
 # ArchiveChoice sends changed. The layout buttons, Output folder and Compile! are enabled once an archive is read (not
 # while a compile is going on: Output folder and Compile!). Without a layout, every well is used with Harmony's names,
-# once a popup has asked whether to go on. The files are written into the output folder: the archive's folder (its
-# archive_root: the folder chosen, or the archive folder of an hs or measurement folder chosen) until another is chosen
-# with Output folder; choosing another archive goes back to its folder.
+# once a popup has asked whether to go on. The files are written into the output folder: one chosen with Output folder
+# is kept when another archive is chosen; until one is, it is the archive's folder (its archive_root: the folder chosen,
+# or the archive folder of an hs or measurement folder chosen), which follows the archive. Before any file is written,
+# if files of the names the compile writes are already in the output folder, a popup ('WARNING: 9 files in the output
+# folder will be overwritten.') asks whether to Overwrite them or Cancel.
 # Compile! reads the measurements found when the archive was chosen and the layout file again (no search; quick: an
 # unchanged measurement isn't read again; the layout file may have changed), lists the fields (group 3) and opens the
 # progress window (CompileRun), which writes them on Threads worker threads, a field at a time each. Threads start at
@@ -2366,8 +2389,8 @@ def _ome_metadata(field):  # Field -> tifffile's OME metadata for its (timepoint
 # FLOW (in call order)
 #   Select archive click   -> _select_archive()            => ArchiveChoice.choose(folder): read in the background
 #   ArchiveChoice changed  -> _show_archive()              => totals (or 'Reading ...'), layout, output folder, buttons
-#                                                             as they are (another archive: its folder the output)
-#   Output folder click    -> _select_output()             => the folder Compile! writes into, until another archive
+#                                                             as they are (none chosen: the archive's folder)
+#   Output folder click    -> _select_output()             => the folder Compile! writes into, for any archive
 #   Edit layout click      -> ArchiveChoice.edit_layout()
 #   Load layout click      -> ArchiveChoice.load_layout()
 #   Compile! click         -> _compile()
@@ -2376,7 +2399,8 @@ def _ome_metadata(field):  # Field -> tifffile's OME metadata for its (timepoint
 #     2. _layout_or_default(layout file, plates)              => layout, warnings (LayoutError: message)
 #     3. catalogue(plates, layout, flatfield)                 => fields (none: message)
 #     4. CompileRun(fields, output folder, threads, ...).start() => progress window; Compile! disabled
-#        (the output folder not there: message)
+#        (the output folder not there: message; files there of the names it writes, _files_there: a popup,
+#        Overwrite or Cancel)
 #          for each field, queued on the thread pool:
 #            write_field(field, output folder / field's name, maps, finder) => planes not found
 #          every 250 ms: _tick()                              => finished files logged (the log file: by its thread);
@@ -2391,6 +2415,7 @@ def _ome_metadata(field):  # Field -> tifffile's OME metadata for its (timepoint
 #                               called by CompilePanel and immersa_pipeline_tools.py's BatchPanel
 #   memory_warning(items)    => a warning if the computer's free memory is below LOW_MEMORY of its total, else None
 #                               called by ProgressWindow._check_memory (both progress windows)
+#   _files_there(folder, names) => how many of the names are files there already (Compile!'s Overwrite popup)
 
 LOW_MEMORY = 0.1  # a run or compile warns once the computer's free memory is below this share of its total
 
@@ -2424,6 +2449,17 @@ def clock_text(seconds):  # 83 -> '1:23', 3723 -> '1:02:03' (both progress windo
     hours, minutes = divmod(minutes, 60)
     return f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
 
+def _files_there(folder, names):  # how many of these file names the folder already holds (one listing)
+    """
+    Names are compared as macOS and Windows compare them: letter case ignored, and accented letters the same however
+    they are encoded (macOS HFS+ and SMB shares can list é as e + an accent).
+    """
+    def key(name):
+        return unicodedata.normalize("NFC", name).casefold()
+    names = {key(name) for name in names}
+    with os.scandir(folder) as entries:
+        return sum(key(entry.name) in names for entry in entries)
+
 class CompilePanel:  # the Harmony compile panel; .native is its Qt widget, as for the magicgui panels
     def __init__(self, on_compiled, on_view=None):  # on_compiled(folder): called after a compile that wrote every file
         """
@@ -2447,7 +2483,7 @@ class CompilePanel:  # the Harmony compile panel; .native is its Qt widget, as f
         self._edit.clicked.connect(self._archive.edit_layout)
         self._load.clicked.connect(self._archive.load_layout)
         self._layout_label = QElidingLabel()
-        self._output = None  # (archive folder, the output folder chosen for it); None: the archive's folder
+        self._output = None  # the folder chosen with Output folder, kept for any archive; None: the archive's folder
         self._output_button = QPushButton("Output folder")
         self._output_button.setToolTip("Choose the folder the compiled images are saved in")
         self._output_button.clicked.connect(self._select_output)
@@ -2487,17 +2523,16 @@ class CompilePanel:  # the Harmony compile panel; .native is its Qt widget, as f
         _folders["archive"] = folder
         self._archive.choose(folder)
 
-    def _select_output(self):  # Output folder clicked: the folder chosen is where Compile! writes, for this archive
-        archive = self._archive.folder
+    def _select_output(self):  # Output folder clicked: the folder chosen is where Compile! writes, for any archive
         folder = QFileDialog.getExistingDirectory(self.native.window(), "Select output folder",
                                                   self.output_folder() or _start_folder("archive"))
-        if not folder or not archive:  # cancelled (or the archive went meanwhile)
+        if not folder:  # cancelled
             return
-        self._output = (archive, os.path.normpath(folder))
+        self._output = os.path.normpath(folder)
         self._show_archive()
 
     def output_folder(self):  # where Compile! writes: the folder chosen with Output folder, else the archive's folder
-        return self._output[1] if self._output else self._archive.folder  # (None: no archive)
+        return self._output or self._archive.folder  # (None: neither)
 
     def _show_archive(self):  # the archive's totals (or 'Reading ...'), the layout and the buttons, as they are now
         archive = self._archive
@@ -2514,11 +2549,10 @@ class CompilePanel:  # the Harmony compile panel; .native is its Qt widget, as f
             self._archive_label.setText("No archive chosen")
         self._layout_label.setText(archive.layout_text())
         self._layout_label.setToolTip(archive.layout_path or "")
-        if self._output and self._output[0] != archive.folder:  # another archive chosen: back to its own folder
-            self._output = None
-        output = self.output_folder()
+        output = self.output_folder()  # (the default, the archive's folder, follows the archive)
         self._output_label.setText(output or "The archive's folder")
-        self._output_label.setToolTip(f"Compiled images are saved in {output}" if output else "")
+        default = "" if self._output else " (the archive's folder)"
+        self._output_label.setToolTip(f"Compiled images are saved in {output}{default}" if output else "")
         ready = bool(archive.folder) and not archive.reading
         self._edit.setEnabled(ready)
         self._load.setEnabled(ready)
@@ -2549,6 +2583,15 @@ class CompilePanel:  # the Harmony compile panel; .native is its Qt widget, as f
         output = self.output_folder()
         if not os.path.isdir(output):
             show_error(f"Harmony compile: the output folder '{output}' isn't there: choose another")
+            return
+        try:
+            existing = _files_there(output, [field.name for field in fields])
+        except OSError as error:
+            show_error(f"Harmony compile: the output folder '{output}' couldn't be read: {error}")
+            return
+        if existing and not _ask(self.native.window(), "Harmony compile: overwrite files?",
+                                 f"WARNING: {plural(existing, 'file')} in the output folder will be overwritten.",
+                                 "Overwrite"):
             return
         layout_text = archive.layout_path or "none (every well, Harmony's names)"
         lines = [f"Archive: {archive.folder}", f"Layout: {layout_text}"]

@@ -1317,6 +1317,18 @@ def test_harmony_compile(app, harmony_archive, monkeypatch, tmp_path):  # the ar
     assert batch._image_folder == hs and batch._images_label.text() == "10 images from 9 files"
     shot(app.viewer.window._qt_window, "16_harmony_panel")
     assert not any(name.endswith(".tiff") for name in os.listdir(archive))  # none in the archive's folder
+    # Compile! again into the same folder: a popup first (Cancel: nothing written; Overwrite: compiled again)
+    asked, answers = [], [False, True]
+    monkeypatch.setattr(app.pipeline.harmony, "_ask", lambda parent, title, text, action:
+                        asked.append((title, text, action)) or answers.pop(0))
+    panel._compile_button.click(); wait(0.1)
+    assert asked == [("Harmony compile: overwrite files?", "WARNING: 9 files in the output folder will be overwritten.",
+                      "Overwrite")] and panel._run_window is run and not panel._running
+    panel._compile_button.click()
+    again = panel._run_window
+    assert len(asked) == 2 and again is not run
+    assert wait(120, lambda: not again._running), "compile didn't finish"
+    assert again._n_failed == 0 and batch._image_folder == hs
     app.state["compiled"] = hs
 
 
@@ -1353,10 +1365,10 @@ def test_slow_archive_read(app, harmony_archive, monkeypatch):  # a slow search 
     harmony, batch = app.pipeline.harmony, app.batch
     real_find, real_read = harmony.find_archives, harmony._read_measurements
 
-    def slow_find(folder, first=False, progress=None):  # as many folders on a network drive: 40 searched, 1 found
+    def slow_find(folder, progress=None):  # as many folders on a network drive: 40 searched, 1 found
         progress(40, 1)
         time.sleep(1.5)
-        return real_find(folder, first)
+        return real_find(folder)
 
     def slow_read(found, flatfield=False, progress=None):  # as a big archive on a network drive: on plate 2 of 3
         progress(1, 3)
@@ -1426,7 +1438,7 @@ def test_damaged_index_popup(app, harmony_archive, tmp_path, monkeypatch):  # da
                            + "\u2022 and 2 more\n\nRepair them? The originals are kept as backups.")
 
 
-def test_output_folder(app, harmony_archive, tmp_path):  # Output folder: kept for its archive; another: its own folder
+def test_output_folder(app, harmony_archive, tmp_path):  # Output folder: the archive's until one is chosen, then kept
     need(app, "started")
     archive, other, chosen = harmony_archive[0], str(tmp_path / "other"), str(tmp_path / "out")
     copy_metadata(archive, other)  # a second archive (its kw.txt and index files: enough to read it)
@@ -1438,16 +1450,16 @@ def test_output_folder(app, harmony_archive, tmp_path):  # Output folder: kept f
         assert wait(10, lambda: not panel._archive.reading) and panel._archive.folder == folder
 
     choose(archive)
-    assert panel.output_folder() == archive  # the archive's folder at first
+    assert panel.output_folder() == archive  # the default: the archive's folder
+    assert panel._output_label.toolTip() == f"Compiled images are saved in {archive} (the archive's folder)"
+    choose(other)  # another archive: the default follows it
+    assert panel.output_folder() == other and panel._output_label.text() == other
     Dialogs.folder = chosen
     panel._output_button.click(); wait(0.1)
     assert panel.output_folder() == chosen
-    choose(archive)  # the same archive again: the folder chosen kept
-    assert panel.output_folder() == chosen
-    choose(other)  # another archive: its own folder
-    assert panel.output_folder() == other and panel._output_label.text() == other
-    choose(archive)  # back to the first: its own folder, not the one chosen for it before
-    assert panel.output_folder() == archive and panel._output_label.text() == archive
+    for folder in (archive, other):  # a folder chosen is kept, whichever archive is chosen
+        choose(folder)
+        assert panel.output_folder() == chosen and panel._output_label.text() == chosen
 
 
 

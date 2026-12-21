@@ -472,7 +472,9 @@ def test_find_archives(harmony_archive, tmp_path):  # every archive down to 5 fo
     assert H.find_archives(str(exp), progress=lambda *c: counts.append(c)) == [str(deep / "e"), str(run),
                                                                              str(exp / "rep2")]  # path order
     assert [n for n, _ in counts] == list(range(1, len(counts) + 1)) and counts[-1][1] == 3
-    assert H.looks_like_archive(str(exp)) and H.archive_root(str(exp)) == str(exp)
+    assert H.archive_root(str(exp)) == str(exp)
+    # the hint (Batch analyse, unticked) doesn't search: an archive down single subfolders only, not past a fork
+    assert H.looks_like_archive(str(exp / "rep1")) and not H.looks_like_archive(str(exp))
     plates, warnings = H.read_archive(str(exp))
     assert [p.guid for p in plates] == e + sorted(p[0] for p in A.PLATES) + rep2  # archive, then GUID order
     assert [os.path.basename(p.archive) for p in plates] == ["e"] * 3 + ["run1"] * 3 + ["rep2"] * 3
@@ -489,6 +491,25 @@ def test_find_archives(harmony_archive, tmp_path):  # every archive down to 5 fo
     assert [os.path.basename(p.archive) for p in plates] == ["x"] * 3
     copies = [w for w in warnings if w.startswith("Measurement ")]
     assert len(copies) == 3 and all(w.endswith("so the second copy is skipped") for w in copies)
+
+
+def test_hs_other_entries(harmony_archive, tmp_path):  # hs's measurement folders only: files and hidden folders skipped
+    A.copy_metadata(harmony_archive[0], str(tmp_path))
+    hs = tmp_path / "hs"
+    for name in (".DS_Store", f"._{GUID_A}", "Icon\r", "r01c01_Plate A_1.tiff", "harmony_compile_log_1.txt"):
+        (hs / name).write_bytes(b"")  # a Mac's files on a shared drive, and files compiled into hs by 0.2.9
+    os.makedirs(hs / ".TemporaryItems" / "images")
+    (hs / ".TemporaryItems" / "x.kw.txt").write_text("{}")
+    measurements, warnings = H._measurements(str(tmp_path))
+    assert [os.path.basename(m) for m in measurements] == sorted(p[0] for p in A.PLATES) and not warnings
+
+
+def test_files_there(tmp_path):  # Compile!'s Overwrite popup: names compared as macOS and Windows compare them
+    import unicodedata
+    for name in ("ctrl_Plate A_1.tiff", unicodedata.normalize("NFD", "Café_Plate A_1.tiff"), "notes.txt"):
+        (tmp_path / name).write_bytes(b"")  # (é as e + an accent, as macOS HFS+ and SMB shares can list it)
+    names = ["CTRL_plate a_1.tiff", "Café_Plate A_1.tiff", "ctrl_Plate A_2.tiff"]
+    assert H._files_there(str(tmp_path), names) == 2
 
 
 def test_plate_details(plates):  # experiment, magnification, fields, z, channels, date, size: shared, else ranges
