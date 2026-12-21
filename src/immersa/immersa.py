@@ -2416,7 +2416,8 @@ def _reflect(i, n):  # index i mirrored into 0..n-1, as scipy.ndimage's 'reflect
 #     3. _add_result(mask, name, settings record, objects layer)     => 'Padded' labels layer, at the objects'
 #                                                                       scale
 #   Image dropdown changed        -> image_changed(panel, image name) => Channel choices, Threshold and size limits;
-#                                                                        Find nuclei: its Size max the image's size
+#                                                                        Find nuclei: its Size max the image's size,
+#                                                                        until one is typed
 #                                      |- image_axes                     the image's channels and voxels
 #   layer added, removed, renamed -> update_dropdowns()               => Image and Objects choices of all panels (Find
 #                                                                        foci's: every labels layer, then None)
@@ -2454,7 +2455,7 @@ class SizeRange(ValuedContainerWidget):  # 'min - max' number boxes used as one 
     The boxes are text boxes, not spin boxes, so that a large number can be typed and shown as 1e6, 2.5e5, ... (see
     _size_text), and so they need no room for -/+ buttons. A number is rounded to a whole number and limited to .max.
     When its box is left or Enter is pressed, it is rewritten in the short form, and anything that isn't a number
-    puts the box's last number back.
+    puts the box's last number back. max_typed: a max has been typed in its box (not only set by the program).
     """
     def __init__(self, value=(0, 0), **kwargs):  # kwargs: name, label, tooltip, ... as magicgui passes them
         self.low, self.high = LineEdit(), LineEdit()
@@ -2462,6 +2463,7 @@ class SizeRange(ValuedContainerWidget):  # 'min - max' number boxes used as one 
         self.margins = (0, 0, 0, 0)
         self._numbers = [0, 0]  # the boxes' numbers, as last read
         self._max = 1000000000
+        self.max_typed = False  # a max typed by hand: image_changed keeps it (Find nuclei)
         for i, box in enumerate((self.low, self.high)):
             # only digits, '.', ',' and one 'e' can be typed (a half-typed number such as '1e' is allowed until read)
             box.native.setValidator(QRegularExpressionValidator(QRegularExpression(r"[0-9.,]*([eE][0-9]*)?")))
@@ -2475,6 +2477,8 @@ class SizeRange(ValuedContainerWidget):  # 'min - max' number boxes used as one 
         return self._numbers[i] if number is None else min(number, self._max)
 
     def _read_box(self, i):  # box i left or Enter pressed: reads its number, rewrites it in the short form
+        if i == 1 and self.high.native.isModified():  # (Qt marks a box modified only when it is typed in)
+            self.max_typed = True
         self._numbers[i] = self._number(i)
         (self.low, self.high)[i].value = _size_text(self._numbers[i])
         self.changed.emit(self.value)
@@ -2502,7 +2506,7 @@ FIND_NUCLEI_OPTIONS = dict(  # Find nuclei panel's widget options (tooltips: a f
     Threshold={"min": 0, "max": 1000000000, "step": 1, "value": 200, "tooltip": "Minimum intensity for nuclei"},
     Size={"widget_type": SizeRange, "value": (3000, 1000000),
           "tooltip": "Size range for nuclei, in voxels (0: no limit). In the panel, choosing an image sets the max to "
-                     "its size"},
+                     "its size, until you type a max"},
     name_user={"label": "Name", "widget_type": "LineEdit", "value": "Auto", "tooltip": "Name of the result layer"},
     remove_edges={"label": "Remove Edges", "widget_type": "CheckBox", "value": True,
                   "tooltip": "Remove nuclei touching the image's edges"},
@@ -2626,8 +2630,9 @@ def _mask_scale(layer, ndim):  # (scale, units) of a layer's z, y, x axes (y, x 
 
 def image_changed(widget, image_name, size_to_image=False):  # a panel's Channel choices and limits for the image
     """
-    size_to_image: the Size range's max set to the image's size (its voxels) too, each time an image is chosen
-    (Find nuclei: no nucleus is left out by size until the max is lowered by hand); its min kept (up to that).
+    size_to_image: the Size range's max set to the image's size (its voxels) too, each time an image is chosen, until
+    a max is typed in its box: from then on that max is kept for every image, even above an image's size (Find nuclei:
+    no nucleus is left out by size until a max is set by hand). The min is kept (up to the image's size).
     """
     if not image_name:
         return
@@ -2642,9 +2647,12 @@ def image_changed(widget, image_name, size_to_image=False):  # a panel's Channel
     widget.Channel.enabled = 'C' in axes
     widget.Threshold.max = np.iinfo(data.dtype).max if np.issubdtype(data.dtype, np.integer) else int(data.max())
     voxels = int(np.prod([sizes.get(a, 1) for a in 'ZYX']))
-    widget.Size.max = voxels  # (the boxes take no more: a number above it is lowered to it)
-    if size_to_image:
-        widget.Size.value = (widget.Size.value[0], voxels)
+    if size_to_image and widget.Size.max_typed:  # the max typed by hand kept, even above this image's size
+        widget.Size.max = max(voxels, widget.Size.value[1])
+    else:
+        widget.Size.max = voxels  # (the boxes take no more: a number above it is lowered to it)
+        if size_to_image:
+            widget.Size.value = (widget.Size.value[0], voxels)
 
 def update_dropdowns(event=None):  # refreshes the Image and Objects dropdowns from viewer.layers
     images = [l.name for l in viewer.layers if isinstance(l, napari.layers.Image)]

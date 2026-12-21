@@ -1675,21 +1675,29 @@ def test_channel_looks(app, tmp_path):  # each channel keeps its look; a new ima
     wait(0.1)
 
 
-def test_size_max_follows_image(app):  # Find nuclei's Size max: the size of the image chosen, each time one is chosen
+def test_size_max_follows_image(app):  # Find nuclei's Size max: the image's size, each time, until one is typed
     need(app, "started")
     viewer, fn = app.viewer, app.module.find_nuclei_widget
-    before = fn.Image.value
+    before, size = fn.Image.value, fn.Size
     small = viewer.add_image(np.zeros((2, 16, 16), np.uint16), name="small (512 voxels)")
     big = viewer.add_image(np.zeros((4, 64, 64), np.uint16), name="big (16384 voxels)")
     fn.Image.value = small.name; wait(0.1)
     fn.Image.value = big.name; wait(0.1)
-    assert fn.Size.value[1] == 4 * 64 * 64 == fn.Size.max
-    fn.Size.value = (10, 100)  # lowered by hand: kept while the image stays chosen
-    assert fn.Size.value == (10, 100)
+    assert size.value[1] == 4 * 64 * 64 == size.max
+    size.value = (10, size.value[1])  # set by the program: not typed
     fn.Image.value = small.name; wait(0.1)
-    assert fn.Size.value == (10, 2 * 16 * 16)
+    assert size.value == (10, 2 * 16 * 16) and not size.max_typed  # the max follows the image chosen
     fn.Image.value = big.name; wait(0.1)
-    assert fn.Size.value == (10, 4 * 64 * 64)  # back up for the bigger image (it used to stay at the smaller's)
+    assert size.value == (10, 4 * 64 * 64)  # back up for the bigger image (it used to stay at the smaller's)
+    box = size.high.native  # a max typed by hand: kept for every image chosen after
+    box.setText("1000")
+    box.setModified(True)
+    box.editingFinished.emit()
+    assert size.value == (10, 1000) and size.max_typed
+    for image in (small, big):
+        fn.Image.value = image.name; wait(0.1)
+        assert size.value == (10, 1000)  # (above the small image's 512 voxels too)
+    size.max_typed = False  # as the tests before found it
     viewer.layers.remove(small)
     viewer.layers.remove(big)
     fn.Image.value = before; wait(0.1)
