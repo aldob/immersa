@@ -485,19 +485,28 @@ def test_find_archives(harmony_archive, tmp_path):  # every archive down to 5 fo
     assert len(copies) == 3 and all(w.endswith("so the second copy is skipped") for w in copies)
 
 
-def test_plate_details(plates):  # experiment, fields, z, channels and date: shared values, else ranges
+def test_plate_details(plates):  # experiment, magnification, fields, z, channels, date, size: shared, else ranges
     plates, _ = plates
     by_name = {p.name: p for p in plates}
-    text, tip = H.plate_details([by_name["Plate A"]])
-    assert text == "archive  \u00b7  2 fields  \u00b7  z=6  \u00b7  HOECHST 33342, Alexa 488  \u00b7  2026-12-01"
-    assert tip.startswith("Experiment archive: ") and tip.endswith("Imaged: 2026-12-01T10:00:00")
-    text, _ = H.plate_details(plates)  # Plate B has 3 fields; Time has no start time
-    assert text.split(H.SEPARATOR) == ["archive", "1-3 fields", "z=6", "HOECHST 33342, Alexa 488",
-                                       "2026-12-01 to 2026-12-02"]
-    other = H.replace(by_name["Time"], archive="/data/exp2", plane_ids=[1], channel_names=["DAPI"])
-    text, tip = H.plate_details([by_name["Time"], other])
-    assert text.split(H.SEPARATOR) == ["2 experiments", "1 field", "z=1-6", "various channels"]
+    plate_a = by_name["Plate A"]  # 12 files per field (2 channels x 6 planes), 6 fields
+    assert (plate_a.experiment, plate_a.magnification, plate_a.data_size) == (A.EXPERIMENT, "63", 72 * A.FILE_SIZE)
+    text, tip = H.plate_details([plate_a])
+    assert text == (f"{A.EXPERIMENT}  \u00b7  63x  \u00b7  2 fields  \u00b7  z=6  \u00b7  HOECHST 33342, Alexa 488  "
+                    f"\u00b7  2026-12-01  \u00b7  43 MB")
+    assert tip.startswith(text + f"\nExperiment {A.EXPERIMENT}: ") and tip.endswith("Imaged: 2026-12-01T10:00:00")
+    time = by_name["Time"]  # no EXPERIMENT, MAGNIFICATION or __IMAGEFILESIZE: the archive folder's name, the rest out
+    assert (time.experiment, time.magnification, time.data_size) == ("archive", "", None)
+    assert H.plate_details([time])[0].split(H.SEPARATOR) == ["archive", "1 field", "z=6", "HOECHST 33342, Alexa 488"]
+    text, _ = H.plate_details(plates)  # Plate B has 3 fields (36 files); sizes added up (Time's unknown)
+    assert text.split(H.SEPARATOR) == ["2 experiments", "63x", "1-3 fields", "z=6", "HOECHST 33342, Alexa 488",
+                                       "2026-12-01 to 2026-12-02", "65 MB"]
+    other = H.replace(time, plane_ids=[1], channel_names=["DAPI"], magnification="20", data_size=10 ** 12)
+    text, tip = H.plate_details([plate_a, other])
+    assert text.split(H.SEPARATOR) == ["2 experiments", "20x, 63x", "1-2 fields", "z=1-6", "various channels",
+                                       "2026-12-01", "1 TB"]
     assert tip.count("Experiment ") == 2
+    assert [H.size_text(n) for n in (0, 999, 999_600, 34382691856, 4.2e15)] == ["0 bytes", "999 bytes", "1 MB",
+                                                                               "34 GB", "4200 TB"]
 
 
 @pytest.mark.parametrize("cpus, start", [(1, 1), (2, 1), (4, 2), (8, 4), (9, 5), (12, 8), (32, 28), (None, 1)])

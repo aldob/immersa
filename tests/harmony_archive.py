@@ -20,6 +20,8 @@ PIXEL_M = 2.99e-7  # pixel size in metres, as Harmony writes it
 Z_STEP_M = 1e-6  # plane spacing in metres
 CHANNELS = {1: "HOECHST 33342", 2: "Alexa 488"}  # ChannelID -> name
 NAMESPACE = "http://www.perkinelmer.com/PEHH/HarmonyV5"
+EXPERIMENT = "ab_spj_test_exp"  # the kw.txt's EXPERIMENT of the plates with a start time
+FILE_SIZE = 600_000  # bytes per plane file, as the kw.txt's __IMAGEFILESIZE counts them (not the files' own size)
 # one measurement each: GUID, PLATENAME, {well: number of fields}, timepoints, whether planes are in well folders, and
 # the index's PlateRows x PlateColumns and MeasurementStartTime (None: not in the index)
 PLATES = [
@@ -87,6 +89,8 @@ def make_harmony_archive(root):  # writes root/archive -> (archive folder, {(GUI
         keywords = {"OBJECTTYPE": "MEASUREMENT", "PLATENAME": name, "MEASWELLS": len(wells),
                     "FIELDS": max(wells.values()), "PLANES": SHAPE[0], "TIMEPOINTS": n_times,
                     "CHANNEL": list(CHANNELS.values()), "__NROFIMAGEFILES": n_files}
+        if measured:  # as Harmony writes them; the third plate has none (an older version, or a copy)
+            keywords.update({"EXPERIMENT": EXPERIMENT, "MAGNIFICATION": "63", "__IMAGEFILESIZE": n_files * FILE_SIZE})
         kw_name = "-".join(guid.split("-")[:-1]) + ".kw.txt"
         with open(os.path.join(measurement, kw_name), "w", encoding="utf-8") as file:
             file.write("Version 1.0\n" + json.dumps(keywords) + "\nTimestamp: 2026-12-01\nChecksum: 0\n")

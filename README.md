@@ -161,8 +161,9 @@ found in two archives (a copy) is read once, with a warning.
 
 **Edit layout** opens the layout window. **Plates** (left) lists the archive's plates; the right shows the selected
 plate's wells as a grid (rows A, B, ..., columns 1, 2, ...), with imaged wells filled in. Under the plate's name, one
-line gives its experiment (the archive folder's name), fields per well, `z=` planes, channels and imaging date (for
-several plates: the values they share, else ranges; hover for the archive folders).
+line gives its experiment (Harmony's `EXPERIMENT`, else the archive folder's name), magnification, fields per well,
+`z=` planes, channels, imaging date and the size of its image files (for several plates: the values they share, else
+ranges, and their total size; hover for the archive folders).
 
 - Select wells by clicking (Ctrl/Shift-click adds or removes), dragging across them, or clicking a row or column box
   (the corner box selects every well).

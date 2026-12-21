@@ -110,8 +110,9 @@ from superqt import QElidingLabel  # a label that shortens its text with '...' t
 # list of plates (in archive folder order, then GUID order), so several experiments can be compiled or analysed at
 # once. An archive folder found isn't searched further (its hs folder may hold 100,000+ files), nor are hidden folders
 # (names starting with '.'), images and flatfieldcorrection folders; files don't matter. A measurement found in two
-# places (a copied archive) is read once, with a warning. Each Plate keeps its archive folder, whose name is the
-# experiment's (the layout window shows it). Reading
+# places (a copied archive) is read once, with a warning. Each Plate keeps its archive folder and, from its kw.txt,
+# its EXPERIMENT (the archive folder's name if it has none), MAGNIFICATION and __IMAGEFILESIZE (the layout window
+# shows them). Reading
 # index.xml means no file name is guessed, and each ChannelID is matched to its name directly. The index is read as a
 # stream, keeping only the values above and dropping each <Image> once read: a full 384-well plate (138,240 planes)
 # takes a few seconds and little memory. Each plane's file is taken to be where its URL says (relative to images/);
@@ -192,7 +193,10 @@ class Plate:  # one measurement (plate) of an archive, as its kw.txt and images/
     rows: int              # the plate's rows (A, B, ...) and columns (1, 2, ...): its size, not only its wells'
     columns: int
     measured: str = ""     # MeasurementStartTime as the index gives it ('' if it has none)
-    archive: str = ""      # the archive folder it is in (the folder holding hs): its name is the experiment's
+    archive: str = ""      # the archive folder it is in (the folder holding hs)
+    experiment: str = ""   # the kw.txt's EXPERIMENT (the archive folder's name if it has none)
+    magnification: str = ""  # the kw.txt's MAGNIFICATION, e.g. '63' ('' if it has none)
+    data_size: int = None  # the kw.txt's __IMAGEFILESIZE: bytes of its image files (None if it has none)
     flatfield_texts: dict = None  # ChannelID -> FlatfieldProfile text in the index (used without a
                                   # flatfieldcorrection folder)
 
@@ -390,7 +394,10 @@ def _read_measurement(measurement):  # measurement folder -> (Plate or None, war
                   plane_ids=sorted({key[2] for key in images}), time_ids=sorted({key[4] for key in images}),
                   voxel_size=voxel_size, flatfield={}, rows=rows, columns=columns,
                   measured=details.get('MeasurementStartTime', ""), archive=_archive_of(measurement),
-                  flatfield_texts=texts)
+                  experiment=str(keywords.get('EXPERIMENT') or "").strip()
+                  or os.path.basename(_archive_of(measurement)),
+                  magnification=_magnification(keywords.get('MAGNIFICATION')),
+                  data_size=_whole(keywords.get('__IMAGEFILESIZE')), flatfield_texts=texts)
     warnings = []
     if voxel_size[0] is None:
         warnings.append(f"Plate {name}: no pixel size in the index, so none is written")
@@ -622,6 +629,13 @@ def _whole(value):  # a count (from the kw.txt or the index) as a whole number; 
         return int(value)
     except (TypeError, ValueError):
         return None
+
+def _magnification(value):  # the kw.txt's MAGNIFICATION -> '63' (a whole number without '.0'); '' if none
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return str(value or "").strip()
+    return str(int(number)) if number.is_integer() else str(number)
 
 def _cross_check(keywords, plate):  # warnings where the index and the kw.txt don't match
     """
@@ -1340,30 +1354,51 @@ def header_button(text, highlight):  # a header button (layout and pipeline wind
 
 SEPARATOR = "  \u00b7  "  # between the items of the layout window's details line
 
-def plate_details(plates):  # -> (the plates' experiment, fields, z planes, channels and date as one line, its tooltip)
+def _number_first(text):  # a sort key: numbers in order ('10' before '63'), then other text
+    try:
+        return 0, float(text), text
+    except ValueError:
+        return 1, 0.0, text
+
+def size_text(size):  # bytes -> e.g. 34382691856 -> '34 GB': decimal units (as macOS and disk makers count)
+    for unit in ("bytes", "kB", "MB", "GB", "TB"):
+        if round(size) < 1000 or unit == "TB":
+            return f"{size:.0f} {unit}"
+        size /= 1000
+
+def plate_details(plates):  # -> (the plates' experiment, magnification, fields, z, channels, date and size; tooltip)
     """
-    Each item is the plates' value where they share it, else its range or count: e.g. 'exp1 · 2 fields · z=6 ·
-    HOECHST 33342, Alexa 488 · 2026-12-01', or '2 experiments · 1-3 fields · ...' for plates that differ. Fields: the
-    most a well has; the date: MeasurementStartTime's (left out where no plate has one). The tooltip gives each
-    experiment's archive folder and, for one plate, its full start time.
+    One line, each item the plates' value where they share it, else its range or count: e.g. 'exp1 · 63x · 2 fields ·
+    z=6 · HOECHST 33342, Alexa 488 · 2026-12-01 · 34 GB', or '2 experiments · 20x, 63x · 1-3 fields · ...' for plates
+    that differ. Experiment: the kw.txt's EXPERIMENT (else the archive folder's name); fields: the most a well has;
+    the date: MeasurementStartTime's; the size: the plates' image files in all (the kw.txt's __IMAGEFILESIZE).
+    Magnification, date and size are left out where no plate has one. The tooltip gives the whole line (the window
+    may cut it short), each experiment's archive folder and, for one plate, its full start time.
     """
     def shared(values, one, several):  # one(value) if every plate has the same, else several(sorted values)
         values = sorted(set(values))
         return one(values[0]) if len(values) == 1 else several(values)
-    experiments = sorted({p.archive for p in plates})
-    names = [os.path.basename(archive) or archive for archive in experiments]
-    items = [names[0] if len(names) == 1 else f"{len(names)} experiments",
-             shared([max(len(f) for f in p.field_ids.values()) for p in plates], lambda n: plural(n, "field"),
-                    lambda v: f"{v[0]}-{v[-1]} fields"),
-             shared([len(p.plane_ids) for p in plates], lambda n: f"z={n}", lambda v: f"z={v[0]}-{v[-1]}"),
-             shared([", ".join(p.channel_names) for p in plates], str, lambda v: "various channels")]
+    experiments = sorted({p.experiment for p in plates})
+    items = [experiments[0] if len(experiments) == 1 else f"{len(experiments)} experiments"]
+    magnifications = [p.magnification for p in plates if p.magnification]
+    if magnifications:
+        items.append(", ".join(f"{m}x" for m in sorted(set(magnifications), key=_number_first)))  # '20x, 63x'
+    items += [shared([max(len(f) for f in p.field_ids.values()) for p in plates], lambda n: plural(n, "field"),
+                     lambda v: f"{v[0]}-{v[-1]} fields"),
+              shared([len(p.plane_ids) for p in plates], lambda n: f"z={n}", lambda v: f"z={v[0]}-{v[-1]}"),
+              shared([", ".join(p.channel_names) for p in plates], str, lambda v: "various channels")]
     dates = [p.measured[:10] for p in plates if p.measured]  # '2026-12-01T10:00:00.5+01:00' -> '2026-12-01'
     if dates:
         items.append(shared(dates, str, lambda v: f"{v[0]} to {v[-1]}"))
-    tip = [f"Experiment {name}: {archive}" for name, archive in zip(names, experiments)]
+    sizes = [p.data_size for p in plates if p.data_size is not None]
+    if sizes:
+        items.append(size_text(sum(sizes)))
+    folders = sorted({(p.experiment, p.archive) for p in plates})
+    line = SEPARATOR.join(items)
+    tip = [line] + [f"Experiment {name}: {archive}" for name, archive in folders]  # the line too: cut short if narrow
     if len(plates) == 1 and plates[0].measured:
         tip.append(f"Imaged: {plates[0].measured}")
-    return SEPARATOR.join(items), "\n".join(tip)
+    return line, "\n".join(tip)
 
 def _bold(text):  # a bold label: a column's title
     label = QLabel(text)
@@ -1621,7 +1656,7 @@ class LayoutWindow(QWidget):  # the layout window: plates (left), the selected p
         self._view_timer = QTimer(self)  # runs in the main thread: collects the reads' results
         self._view_timer.setInterval(250)
         self._view_timer.timeout.connect(self._poll_view)
-        # under the title: the selected plates' experiment, fields, z planes, channels and date (plate_details)
+        # under the title: the selected plates' experiment, magnification, fields, z, channels, date and size
         self._details = QElidingLabel()
         title_row = QHBoxLayout()
         title_row.addWidget(self._title, 1)
@@ -1751,7 +1786,7 @@ class LayoutWindow(QWidget):  # the layout window: plates (left), the selected p
             header.setText(f"{name} ({plate.measured[:16].replace('T', ' ')})" if repeated else name)
             header.setChecked(any(plate is p for p in self._plates))
             header.setToolTip(f"Harmony's name: {plate.name}\nMeasurement: {plate.guid}\n"
-                              + (f"Experiment: {os.path.basename(plate.archive)}\n" if plate.archive else "")
+                              + (f"Experiment: {plate.experiment}\n" if plate.experiment else "")
                               + (f"Measured: {plate.measured}\n" if plate.measured else "")
                               + f"{plural(len(plate.wells), 'well')} imaged, {plate.rows} x {plate.columns} plate")
         plate_names = {self._layout.plate_names.get(p.guid, p.name) for p in self._plates}
