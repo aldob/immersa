@@ -85,7 +85,7 @@ from qtpy.QtCore import QEventLoop, Qt, QTimer
 from qtpy.QtGui import QCursor
 from qtpy.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QFileDialog, QFrame, QGridLayout, QHBoxLayout,
                             QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QScrollArea,
-                            QSpinBox, QSplitter, QVBoxLayout, QWidget)
+                            QSplitter, QVBoxLayout, QWidget)
 from superqt import QElidingLabel  # a label that shortens its text with '...' to fit (superqt comes with napari)
 
 if __package__:  # installed: part of the immersa package
@@ -447,11 +447,6 @@ def set_choices(combo, choices):  # a magicgui dropdown's choices, in this order
 #   window closed           -> hidden, kept as it is
 
 CHANNEL_CHOICES = 4  # channels a step's Channel dropdown offers at least (more if a main window image has more)
-_folders = {}  # 'pipeline' / 'images' -> the folder last used for it, where the next file dialog opens
-
-def _start_folder(kind):  # the folder a file dialog opens in: last used for this kind, else for the other, else home
-    return _folders.get(kind) or next(iter(_folders.values()), None) or os.path.expanduser("~")
-
 def divider(height=1):  # a mid-grey line, as between the main window's panels (which immersa.py divides with it)
     line = QFrame()
     line.setFixedHeight(height)
@@ -839,7 +834,7 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
 
     def _set_path(self, path):  # the file last saved or loaded: in the title, and where the next dialog opens
         self._path = path
-        _folders["pipeline"] = os.path.dirname(path)
+        harmony.remember_folder("pipeline", os.path.dirname(path))
         self.setWindowTitle(f"Pipeline: {os.path.basename(path)}")
 
     def _save(self):  # Save clicked: writes the pipeline to a file, which becomes Batch analyse's pipeline
@@ -849,7 +844,7 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
         if problems:
             QMessageBox.warning(self, "Pipeline not saved", "Fix these first:\n\n" + "\n".join(problems))
             return
-        start = self._path or os.path.join(_start_folder("pipeline"), "pipeline.json")
+        start = self._path or os.path.join(harmony.start_folder("pipeline"), "pipeline.json")
         path, _ = QFileDialog.getSaveFileName(self, "Save pipeline", start, FILE_FILTER)
         if not path:  # cancelled
             return
@@ -864,7 +859,7 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
         self._on_pipeline(path, steps)
 
     def _load(self):  # Load clicked: replaces the pipeline with a file's (Batch analyse's pipeline if it can run)
-        path, _ = QFileDialog.getOpenFileName(self, "Load pipeline", _start_folder("pipeline"), FILE_FILTER)
+        path, _ = QFileDialog.getOpenFileName(self, "Load pipeline", harmony.start_folder("pipeline"), FILE_FILTER)
         if not path:  # cancelled
             return
         try:
@@ -1013,15 +1008,7 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
         self._run_button.setEnabled(False)
         self._run_button.setToolTip("Run the pipeline on every image")
         self._run_button.clicked.connect(self._run)
-        total, start = harmony.thread_counts()
-        self._threads = QSpinBox()
-        self._threads.setRange(1, total)
-        self._threads.setValue(start)
-        self._threads.setToolTip("Images analysed at once")
-        threads_row = QHBoxLayout()
-        for widget in (QLabel("Threads:"), self._threads, QLabel(f"/ {total}")):
-            threads_row.addWidget(widget)
-        threads_row.addStretch()
+        threads, self._threads = harmony.threads_row("Images analysed at once")
         # View images (unticked) or the archive options (ticked), in the same row: only one is shown (_harmony_toggled)
         self._view_button = QPushButton("View images")
         self._view_button.setToolTip("Open images from the image folder")
@@ -1036,19 +1023,14 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
         grid.addWidget(self._view_button, 4, 0, 1, 2)
         grid.addWidget(self._harmony_options(), 4, 0, 1, 2)  # (a hidden widget takes no room in the grid)
         grid.addWidget(self._run_button, 5, 0, 1, 2)
-        grid.addLayout(threads_row, 6, 0, 1, 2)
+        grid.addLayout(threads, 6, 0, 1, 2)
         self._harmony_toggled(False)
 
     def _harmony_options(self):  # the archive options (shown in View images' place while ticked) -> their widget
         self._options = QWidget()
         grid = QGridLayout(self._options)
         grid.setContentsMargins(0, 0, 0, 0)
-        self._edit_layout, self._load_layout = QPushButton("Edit layout"), QPushButton("Load layout")
-        self._edit_layout.setToolTip("Name plates and wells, leave wells out")
-        self._load_layout.setToolTip("Load a saved layout")
-        self._edit_layout.clicked.connect(self._archive.edit_layout)
-        self._load_layout.clicked.connect(self._archive.load_layout)
-        self._layout_label = QElidingLabel()
+        self._edit_layout, self._load_layout, self._layout_label = harmony.layout_widgets(self._archive)
         grid.addWidget(self._edit_layout, 0, 0)
         grid.addWidget(self._load_layout, 0, 1)
         grid.addWidget(self._layout_label, 1, 0, 1, 2)
@@ -1063,7 +1045,7 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
         self._window.activateWindow()
 
     def _load(self):  # Load pipeline clicked: a pipeline file that can run becomes the pipeline
-        path, _ = QFileDialog.getOpenFileName(self.native.window(), "Load pipeline", _start_folder("pipeline"),
+        path, _ = QFileDialog.getOpenFileName(self.native.window(), "Load pipeline", harmony.start_folder("pipeline"),
                                               FILE_FILTER)
         if not path:  # cancelled
             return
@@ -1083,7 +1065,7 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
 
     def set_pipeline(self, path, steps):  # makes the file the pipeline (Load pipeline, or the pipeline window)
         self._pipeline_path = path
-        _folders["pipeline"] = os.path.dirname(path)
+        harmony.remember_folder("pipeline", os.path.dirname(path))
         self._pipeline_label.setText(f"{os.path.basename(path)} ({harmony.plural(len(steps), 'step')})")
         self._pipeline_label.setToolTip(path)
         self._update_run_button()
@@ -1091,10 +1073,10 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
     def _select_images(self):  # Select images clicked: the folder (or archive) chosen is read for its images
         harmony_on = self._harmony_box.isChecked()
         title = "Select Harmony archive" if harmony_on else "Select image folder"
-        folder = QFileDialog.getExistingDirectory(self.native.window(), title, _start_folder("images"))
+        folder = QFileDialog.getExistingDirectory(self.native.window(), title, harmony.start_folder("images"))
         if not folder:  # cancelled
             return
-        _folders["images"] = folder
+        harmony.remember_folder("images", folder)
         self._chosen_folder = folder
         if harmony_on:
             self._archive.choose(folder)  # searched and read in the background: _show_harmony follows
@@ -1102,7 +1084,7 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
             self._show_folder(folder)
 
     def set_image_folder(self, folder):  # a folder of .tif images becomes the image folder (a Harmony compile's output)
-        _folders["images"] = folder
+        harmony.remember_folder("images", folder)
         self._chosen_folder = folder
         if self._harmony_box.isChecked():
             self._harmony_box.setChecked(False)  # its _harmony_toggled reads the folder as .tif images
@@ -1130,11 +1112,7 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
 
     def _show_harmony(self):  # Harmony archive ticked: the archive's totals (or its reading_text) and the layout
         archive = self._archive
-        self._layout_label.setText(archive.layout_text())
-        self._layout_label.setToolTip(archive.layout_path or "")
-        ready = bool(archive.folder) and not archive.reading
-        self._edit_layout.setEnabled(ready)
-        self._load_layout.setEnabled(ready)
+        harmony.show_layout(archive, self._edit_layout, self._load_layout, self._layout_label)
         if not self._harmony_box.isChecked():
             return
         self._image_folder = None

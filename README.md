@@ -3,10 +3,10 @@
 Finds nuclei and DNA damage foci in 3D confocal images in [napari](https://napari.org), and batch analyses folders
 of images into `.csv` tables.
 
-Images: `.tif` stacks, `(z, y, x)` or `(channel, z, y, x)` with up to 4 channels, or the fields of a Harmony 5.x archive
-(Opera Phenix, Operetta CLS), read straight from the archive. 2D images are analysed as one z slice, and time series
-one timepoint at a time. Axes are read from OME-TIFF or ImageJ metadata, so a 2D image with channels works; a plain 3D
-`.tif` with no axes metadata is taken as `(z, y, x)`.
+Images: `.tif` stacks, `(z, y, x)` or `(channel, z, y, x)` (any number of channels), or the fields of a Harmony 5.x
+archive (Opera Phenix, Operetta CLS), read straight from the archive. 2D images are analysed as one z slice, and time
+series one timepoint at a time. Axes are read from OME-TIFF or ImageJ metadata, so a 2D image with channels works; a
+plain 3D `.tif` with no axes metadata is taken as `(z, y, x)`.
 
 ## Install
 

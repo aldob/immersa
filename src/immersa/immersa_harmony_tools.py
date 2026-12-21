@@ -49,10 +49,11 @@
 #     ChannelID order, as Immersa numbers channels
 #   - lengths are in µm and times in seconds
 #   - functions starting with _ are internal; immersa.py uses CompilePanel and plural; immersa_pipeline_tools.py uses
-#     ArchiveChoice (for the Batch analyse panel's archive widgets), HarmonySource, ArchiveError, LayoutError,
-#     looks_like_archive, thread_counts (the Threads both panels start at), ProgressWindow (both progress windows', with
-#     its memory_warning), remove_quietly (a temporary file's clean-up), and what both files' windows share:
-#     FLAG_COLOUR, highlight_colour, header_style, header_button, clock_text and plural
+#     ArchiveChoice (for the Batch analyse panel's archive), with layout_widgets and show_layout (its layout buttons),
+#     HarmonySource, ArchiveError, LayoutError, looks_like_archive, threads_row (both panels' Threads), ProgressWindow
+#     (both progress windows', with its memory_warning), remove_quietly (a temporary file's clean-up), start_folder and
+#     remember_folder (where both files' file dialogs open), and what both files' windows share: FLAG_COLOUR,
+#     highlight_colour, header_style, header_button, clock_text and plural
 #   - widgets are only touched in the main (Qt) thread; an ArchiveChoice's reading thread only searches for archives and
 #     reads their metadata (and repairs damaged index files once the user agrees), View image's reading thread only
 #     reads a field's planes and profiles, this file's code on the worker threads (Batch analyse's and the compile's)
@@ -1363,10 +1364,14 @@ def flatfield_correction(image, maps):  # 2D plane -> flatfield corrected plane 
 FLAG_COLOUR = "#e5534b"  # red for excluded wells and pipeline steps that can't run: readable on dark and light
 WELL_COLOUR = "#8f8f8f"  # an imaged well, neither selected nor excluded
 EMPTY_COLOUR = "#6a6a6a"  # the outline of a well that wasn't imaged
-_folders = {}  # 'archive' / 'layout' -> the folder last used for it, where the next file dialog opens
+_folders = {}  # kind of file ('archive', 'layout'; 'images', 'pipeline': immersa_pipeline_tools.py's) -> the folder
+                # last used for it, where the next file dialog opens
 SEPARATOR = "  \u00b7  "  # between the items of the layout window's details line
 
-def _start_folder(kind, fallback=None):  # a dialog's folder: last used for this kind, else fallback, any, home
+def remember_folder(kind, folder):  # a file dialog's folder for this kind of file: the next one's starts there
+    _folders[kind] = folder
+
+def start_folder(kind, fallback=None):  # a dialog's folder: last used for this kind, else fallback, any, home
     return _folders.get(kind) or fallback or next(iter(_folders.values()), None) or os.path.expanduser("~")
 
 def _load_layout_file(parent, folder, title, plates):  # Load: a layout file chosen and read -> (path, Layout); None
@@ -1375,7 +1380,7 @@ def _load_layout_file(parent, folder, title, plates):  # Load: a layout file cho
     layout file has been used yet; title: the messages' (a file that can't be used: an error, and None; warnings
     shown). The file's folder is where the next layout dialog opens.
     """
-    path, _ = QFileDialog.getOpenFileName(parent, "Load layout", _start_folder("layout", folder), LAYOUT_FILTER)
+    path, _ = QFileDialog.getOpenFileName(parent, "Load layout", start_folder("layout", folder), LAYOUT_FILTER)
     if not path:  # cancelled
         return None
     try:
@@ -1385,7 +1390,7 @@ def _load_layout_file(parent, folder, title, plates):  # Load: a layout file cho
         return None
     if warnings:
         show_warning(f"{title}: " + "; ".join(warnings))
-    _folders["layout"] = os.path.dirname(path)
+    remember_folder("layout", os.path.dirname(path))
     return path, layout
 
 def highlight_colour():  # napari theme's 'current' colour (that of the current layer): selected headers and wells
@@ -1790,7 +1795,7 @@ class LayoutWindow(QWidget):  # the layout window: plates (left), the selected p
         self._grid.set_plates(self._plates, self._layout)
 
     def _set_path(self, path):  # the layout file last saved or loaded: in the title, and where the next dialog opens
-        _folders["layout"] = os.path.dirname(path)
+        remember_folder("layout", os.path.dirname(path))
         self.setWindowTitle(f"Layout: {os.path.basename(path)}")
 
     def _rename_plate(self):  # Plate name left or Enter pressed: each selected plate takes it (empty: its Harmony name)
@@ -1930,7 +1935,7 @@ class LayoutWindow(QWidget):  # the layout window: plates (left), the selected p
 
     def _save(self):  # Save clicked: writes the layout to a file, which becomes the panel's layout
         path, _ = QFileDialog.getSaveFileName(self, "Save layout",
-                                              os.path.join(_start_folder("layout", self._folder), "layout.csv"),
+                                              os.path.join(start_folder("layout", self._folder), "layout.csv"),
                                               LAYOUT_FILTER)
         if not path:  # cancelled
             return
@@ -2041,6 +2046,16 @@ class SummaryWindow(QWidget):  # each plate name and well name of a layout, with
 #   panel: Compile! / Run! -> confirm_layout(action)       => no layout: a popup asks whether to go on with every
 #                                                             well (then the panel reads layout_path again:
 #                                                             _layout_or_default, group 2)
+# FLOW (separate helpers, not one chain; "=>" is what each returns)
+#   layout_widgets(archive)                                => Edit layout and Load layout buttons, connected to its
+#                                                             edit_layout and load_layout, and a label for its layout
+#                                                             called by CompilePanel and immersa_pipeline_tools.py's
+#                                                             BatchPanel
+#   show_layout(archive, edit, load, label)                => whether it is ready (a usable archive, not being read);
+#                                                             the label shows its layout_text, the buttons enabled if
+#                                                             ready
+#                                                             called by CompilePanel._show_archive and
+#                                                             immersa_pipeline_tools.py's BatchPanel._show_harmony
 
 REPAIRS_LISTED = 10  # damaged index files listed by name in the repair popup (the rest counted)
 
@@ -2253,6 +2268,22 @@ class ArchiveChoice(QObject):  # a panel's archive: read in the background, its 
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel)
         return answer == QMessageBox.StandardButton.Yes
 
+def layout_widgets(archive):  # a panel's Edit layout and Load layout buttons (an ArchiveChoice's), and its layout label
+    edit, load = QPushButton("Edit layout"), QPushButton("Load layout")
+    edit.setToolTip("Name plates and wells, leave wells out")
+    load.setToolTip("Load a saved layout")
+    edit.clicked.connect(archive.edit_layout)
+    load.clicked.connect(archive.load_layout)
+    return edit, load, QElidingLabel()
+
+def show_layout(archive, edit, load, label):  # layout_widgets' widgets as the ArchiveChoice is now -> whether ready
+    label.setText(archive.layout_text())
+    label.setToolTip(archive.layout_path or "")
+    ready = bool(archive.folder) and not archive.reading  # (a usable archive, not being read)
+    edit.setEnabled(ready)
+    load.setEnabled(ready)
+    return ready
+
 
 ########################################################################################################################
 ###                                                                                                                  ###
@@ -2446,8 +2477,9 @@ def _ome_metadata(field):  # Field -> tifffile's OME metadata for its (timepoint
 #                                                                on_compiled(output folder)
 #   Stop click, or window closed while running -> _stop() (ProgressWindow's) => no more files started
 # FLOW (separate helpers, not one chain; "=>" is what each returns)
-#   thread_counts()          => (the computer's logical CPUs, the Threads to start at)
+#   threads_row(tooltip)     => ('Threads: [n] / CPUs' row, its spin box)
 #                               called by CompilePanel and immersa_pipeline_tools.py's BatchPanel
+#     |- thread_counts()          (the computer's logical CPUs, the Threads to start at)
 #   memory_warning(items)    => a warning if the computer's free memory is below LOW_MEMORY of its total, else None
 #                               called by ProgressWindow._check_memory (both progress windows)
 
@@ -2469,7 +2501,19 @@ def memory_warning(items="files"):  # a warning if the computer's free memory is
     return (f"memory is low ({memory.available / 2 ** 30:.1f} GB of {memory.total / 2 ** 30:.0f} GB free). If the "
             f"computer slows down or {items} fail with 'out of memory', use fewer threads")
 
-def thread_counts():  # (the computer's logical CPUs, the Threads to start at): both panels' Threads
+def threads_row(tooltip):  # a panel's 'Threads: [n] / CPUs' row -> (its layout, the spin box): both panels'
+    total, start = thread_counts()
+    threads = QSpinBox()
+    threads.setRange(1, total)
+    threads.setValue(start)
+    threads.setToolTip(tooltip)
+    row = QHBoxLayout()
+    for widget in (QLabel("Threads:"), threads, QLabel(f"/ {total}")):
+        row.addWidget(widget)
+    row.addStretch()
+    return row, threads
+
+def thread_counts():  # (the computer's logical CPUs, the Threads to start at): threads_row's
     """
     Threads start at half the logical CPUs (at least 1) on a computer with up to 8; with more, at all but 4 (12 -> 8,
     32 -> 28), which leaves 4 for napari and everything else. The CPUs are those this process may use, where Python
@@ -2511,12 +2555,7 @@ class CompilePanel:  # the Harmony compile panel; .native is its Qt widget, as f
         select.setToolTip("Select a Harmony archive")
         select.clicked.connect(self._select_archive)
         self._archive_label = QElidingLabel("No archive chosen")
-        self._edit, self._load = QPushButton("Edit layout"), QPushButton("Load layout")
-        self._edit.setToolTip("Name plates and wells, leave wells out")
-        self._load.setToolTip("Load a saved layout")
-        self._edit.clicked.connect(self._archive.edit_layout)
-        self._load.clicked.connect(self._archive.load_layout)
-        self._layout_label = QElidingLabel()
+        self._edit, self._load, self._layout_label = layout_widgets(self._archive)
         self._output = None  # the folder chosen with Output folder, kept for any archive; None: the archive's folder
         self._output_button = QPushButton("Output folder")
         self._output_button.setToolTip("Choose the folder the compiled images are saved in")
@@ -2530,15 +2569,7 @@ class CompilePanel:  # the Harmony compile panel; .native is its Qt widget, as f
         self._compile_button = QPushButton("Compile!")
         self._compile_button.setToolTip("Save each field as an OME-TIFF in the output folder")
         self._compile_button.clicked.connect(self._compile)
-        total, start = thread_counts()
-        self._threads = QSpinBox()
-        self._threads.setRange(1, total)
-        self._threads.setValue(start)
-        self._threads.setToolTip("Fields saved at once")
-        threads_row = QHBoxLayout()
-        for widget in (QLabel("Threads:"), self._threads, QLabel(f"/ {total}")):
-            threads_row.addWidget(widget)
-        threads_row.addStretch()
+        threads, self._threads = threads_row("Fields saved at once")
         grid.addWidget(select, 0, 0, 1, 2)
         grid.addWidget(self._archive_label, 1, 0, 1, 2)
         grid.addWidget(self._edit, 2, 0)
@@ -2546,20 +2577,20 @@ class CompilePanel:  # the Harmony compile panel; .native is its Qt widget, as f
         grid.addWidget(self._layout_label, 3, 0, 1, 2)
         grid.addLayout(output_row, 4, 0, 1, 2)
         grid.addWidget(self._compile_button, 5, 0, 1, 2)
-        grid.addLayout(threads_row, 6, 0, 1, 2)
+        grid.addLayout(threads, 6, 0, 1, 2)
         self._show_archive()
 
     def _select_archive(self):  # Select archive clicked: the folder chosen is read as an archive in the background
         folder = QFileDialog.getExistingDirectory(self.native.window(), "Select Harmony archive",
-                                                  _start_folder("archive"))
+                                                  start_folder("archive"))
         if not folder:  # cancelled
             return
-        _folders["archive"] = folder
+        remember_folder("archive", folder)
         self._archive.choose(folder)
 
     def _select_output(self):  # Output folder clicked: the folder chosen is where Compile! writes, for any archive
         folder = QFileDialog.getExistingDirectory(self.native.window(), "Select output folder",
-                                                  self.output_folder() or _start_folder("archive"))
+                                                  self.output_folder() or start_folder("archive"))
         if not folder:  # cancelled
             return
         self._output = os.path.normpath(folder)
@@ -2581,15 +2612,11 @@ class CompilePanel:  # the Harmony compile panel; .native is its Qt widget, as f
             self._archive_label.setToolTip(archive.refused)
         else:
             self._archive_label.setText("No archive chosen")
-        self._layout_label.setText(archive.layout_text())
-        self._layout_label.setToolTip(archive.layout_path or "")
+        ready = show_layout(archive, self._edit, self._load, self._layout_label)
         output = self.output_folder()
         self._output_label.setText(output or "The archive's folder")
         default = "" if self._output else " (the archive's folder)"
         self._output_label.setToolTip(f"Compiled images are saved in {output}{default}" if output else "")
-        ready = bool(archive.folder) and not archive.reading
-        self._edit.setEnabled(ready)
-        self._load.setEnabled(ready)
         self._output_button.setEnabled(ready and not self._running)
         self._compile_button.setEnabled(ready and not self._running)
 

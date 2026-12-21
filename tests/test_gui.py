@@ -1675,6 +1675,26 @@ def test_channel_looks(app, tmp_path):  # each channel keeps its look; a new ima
     wait(0.1)
 
 
+def test_size_max_follows_image(app):  # Find nuclei's Size max: the size of the image chosen, each time one is chosen
+    need(app, "started")
+    viewer, fn = app.viewer, app.module.find_nuclei_widget
+    before = fn.Image.value
+    small = viewer.add_image(np.zeros((2, 16, 16), np.uint16), name="small (512 voxels)")
+    big = viewer.add_image(np.zeros((4, 64, 64), np.uint16), name="big (16384 voxels)")
+    fn.Image.value = small.name; wait(0.1)
+    fn.Image.value = big.name; wait(0.1)
+    assert fn.Size.value[1] == 4 * 64 * 64 == fn.Size.max
+    fn.Size.value = (10, 100)  # lowered by hand: kept while the image stays chosen
+    assert fn.Size.value == (10, 100)
+    fn.Image.value = small.name; wait(0.1)
+    assert fn.Size.value == (10, 2 * 16 * 16)
+    fn.Image.value = big.name; wait(0.1)
+    assert fn.Size.value == (10, 4 * 64 * 64)  # back up for the bigger image (it used to stay at the smaller's)
+    viewer.layers.remove(small)
+    viewer.layers.remove(big)
+    fn.Image.value = before; wait(0.1)
+
+
 def test_pixel_size(app, tmp_path):  # µm: an image's pixel size as its scale; results, shapes and the scale bar too
     need(app, "started")
     from conftest import make_image

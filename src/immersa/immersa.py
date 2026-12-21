@@ -1,9 +1,9 @@
 # immersa.py
 # Immersa: finds nuclei and DNA damage foci in 3D confocal stacks in napari. Images are (z, y, x), or (channel, z, y, x)
-# with up to 4 channels, typically 10 x 2160 x 2160; 2D images are analysed as one z slice, and time series one
-# timepoint at a time (a .tif's axes are read from its metadata: see immersa_pipeline_tools.py's tif_layout). Started by
-# the immersa command, python immersa.py or napari immersa.py (main, group 15; the immersa command itself is in
-# __main__.py).
+# with any number of channels: typically up to 4 of 10 x 2160 x 2160; 2D images are analysed as one z slice, and time
+# series one timepoint at a time (a .tif's axes are read from its metadata: see immersa_pipeline_tools.py's tif_layout).
+# Started by the immersa command, python immersa.py or napari immersa.py (main, group 15; the immersa command itself is
+# in __main__.py).
 #   Find nuclei:     large blobs above a threshold in one channel                    -> 'Nuclei' labels layer
 #   Find foci:       small blobs above a threshold inside the nuclei (or any labels) -> 'Foci' labels layer
 #                    (Objects None: in the whole image; with Out of bounds ticked, a focus may carry on past its
@@ -111,6 +111,8 @@ else:  # run as a script: the files next to it (napari doesn't put this file's f
 #                                                _flood_out_of_bounds, _contacts
 #   _find(parents, x)                         => root of x's set
 #                                                called by _fill_holes, _union, _join_pieces, _label_sparse, _join_pairs
+#   _union(parents, a, b)                     => a's and b's sets joined (in place)
+#                                                called by _label_sparse (group 6) and _join_pairs (group 8)
 #   _flood_foci(image, labels, voxels, group starts, unlabelled marker)
 #                                             => labels flooded out over each group, in place (groups with fewer
 #                                                than 2 labels are skipped)
@@ -212,6 +214,14 @@ def _smaller(value, age, a, b):  # heap order: value, then age
         return value[a] < value[b]
     return age[a] < age[b]
 
+@njit(cache=True, nogil=True)
+def _union(parent, a, b):  # joins the sets of a and b; the root is the one with the earliest voxel
+    a, b = _find(parent, a), _find(parent, b)
+    if a < b:
+        parent[b] = a
+    elif b < a:
+        parent[a] = b
+
 
 ########################################################################################################################
 ###                                                                                                                  ###
@@ -306,12 +316,12 @@ class PadInfo:  # Pad objects settings, stored on the padded layer
     merge: bool = False     # touching objects merged
     contact: int = 1        # Contact (1-100): how much they must touch to merge (group 8)
 
-def layer_id(layer):  # id that survives renaming: layer.unique_id (napari 0.5+; pyproject.toml asks for 0.6+)
-    return layer.unique_id
-
 _layer_axes = {}  # (layer_id, data shape) -> the axes image_axes found: each layer's file is read once
 
 UM = "micrometer"  # µm, as napari (pint) names the unit
+
+def layer_id(layer):  # id that survives renaming: layer.unique_id (napari 0.5+; pyproject.toml asks for 0.6+)
+    return layer.unique_id
 
 def fit_units_on_insert(viewer):  # each layer's scale and units fitted (fit_layer_units) before it joins the list
     """
@@ -392,6 +402,14 @@ def image_axes(layer):  # an image layer's axes, letters of 'TCZYX' in its data'
         _layer_axes[key] = pipeline.axes_for(getattr(layer.source, 'path', None), layer.data.shape)
     return _layer_axes[key]
 
+def get_volume(layer, channel):  # one channel of an image layer: (z, y, x), or (y, x) for a 2D image
+    """
+    channel: its place on the C axis (ignored if the image has none). A time series gives the timepoint the viewer
+    shows. Raises ValueError for an image that isn't 2D to 5D.
+    """
+    axes = image_axes(layer)
+    return _take(layer.data, axes, channel, _shown_step(layer, axes, 'T'))
+
 def _shown_step(layer, axes, letter):  # the step the viewer shows on an image layer's axis 'T' or 'C' (0 if none)
     if letter not in axes:
         return 0
@@ -401,14 +419,6 @@ def _shown_step(layer, axes, letter):  # the step the viewer shows on an image l
 
 def _take(data, axes, channel, timepoint):  # one channel of one timepoint: the Z, Y and X axes left
     return data[tuple(timepoint if a == 'T' else channel if a == 'C' else slice(None) for a in axes)]
-
-def get_volume(layer, channel):  # one channel of an image layer: (z, y, x), or (y, x) for a 2D image
-    """
-    channel: its place on the C axis (ignored if the image has none). A time series gives the timepoint the viewer
-    shows. Raises ValueError for an image that isn't 2D to 5D.
-    """
-    axes = image_axes(layer)
-    return _take(layer.data, axes, channel, _shown_step(layer, axes, 'T'))
 
 def get_objects(objects_layer, image_layer, channel):  # labels layer -> checked uint16/uint32 labels for Find foci
     """
@@ -495,7 +505,7 @@ def get_objects(objects_layer, image_layer, channel):  # labels layer -> checked
 #          some split: sizes and edges counted from the mask's voxels => relabelled mask
 #   => nuclei label mask (uint16 / uint32)
 
-def nucleate(dflist, threshold=200, min_size=3000, max_size=0, remove_edges=False, split=0):  # image -> nuclei mask
+def nucleate(image, threshold=200, min_size=3000, max_size=0, remove_edges=False, split=0):  # image -> nuclei mask
     """
     Finds the nuclei in a 3D image (a 2D image is taken as one z slice, and its mask given back 2D). Returns a label
     mask (uint16, or uint32 for 65535+ nuclei) with the nuclei numbered 1, 2, ... in raster order of their first voxel
@@ -510,20 +520,20 @@ def nucleate(dflist, threshold=200, min_size=3000, max_size=0, remove_edges=Fals
     voxel, when min_size < 2 * pi * z_len: 63 for 10 slices). Max size and edges are tested after splitting, so
     touching nuclei are tested one by one.
     """
-    if np.ndim(dflist) == 2:  # 2D: a stack of one z slice
-        return nucleate(np.asarray(dflist)[np.newaxis], threshold, min_size, max_size, remove_edges, split)[0]
-    dflist = np.ascontiguousarray(dflist)
-    z_len, y_len, x_len = dflist.shape
+    if np.ndim(image) == 2:  # 2D: a stack of one z slice
+        return nucleate(np.asarray(image)[np.newaxis], threshold, min_size, max_size, remove_edges, split)[0]
+    image = np.ascontiguousarray(image)
+    z_len, y_len, x_len = image.shape
     min_size = max(1, int(min_size))  # 0 (no limit) is the same as 1: every blob has a voxel
     # a nucleus's biggest slice has at least min_size / z_len voxels; a disc of that area (radius r) always holds a
     # grid voxel if step <= r * sqrt(2). Long thin nuclei can still be missed (divide step by sqrt(aspect ratio))
     step = max(1, int(math.floor(math.sqrt(2 * min_size / (math.pi * z_len)))))
     max_size = int(max_size) if max_size and np.isfinite(max_size) else np.iinfo(np.int64).max  # 0: no limit
-    visited = np.zeros(dflist.size, dtype=np.uint8)  # numpy's zeros: memory is only set up where it is used
+    visited = np.zeros(image.size, dtype=np.uint8)  # numpy's zeros: memory is only set up where it is used
     # 1-2. flood the blobs from the seeds and paint them (max size and edges are tested at the end)
-    runs, starts, first = _seed_flood(dflist, threshold, int(step), int(min_size), visited)
+    runs, starts, first = _seed_flood(image, threshold, int(step), int(min_size), visited)
     n_found = len(first)
-    out = np.zeros(dflist.shape, dtype=np.uint16 if n_found < 65535 else np.uint32)
+    out = np.zeros(image.shape, dtype=np.uint16 if n_found < 65535 else np.uint32)
     if n_found == 0:
         return out
     label = np.empty(n_found, dtype=out.dtype)
@@ -535,7 +545,7 @@ def nucleate(dflist, threshold=200, min_size=3000, max_size=0, remove_edges=Fals
     # 4. split touching nuclei
     split_any = False
     if split:
-        out, split_any = _split_nuclei(dflist, out, runs, starts, label, threshold, min_size, split)
+        out, split_any = _split_nuclei(image, out, runs, starts, label, threshold, min_size, split)
     if not split_any:
         # 5a. size (holes included) and edge test from the runs (holes never touch the image edge)
         sizes = _run_sizes(runs, starts) + _run_sizes(hole_runs, hole_starts)
@@ -772,7 +782,7 @@ def _fill_holes(out, runs, starts, label):  # fills holes in each object, slice 
     hole_starts[n_obj] = n_holes
     return hole_runs[:n_holes], hole_starts
 
-def _split_nuclei(dflist, out, runs, starts, label, threshold, min_size, strength):  # splits touching nuclei, in place
+def _split_nuclei(image, out, runs, starts, label, threshold, min_size, strength):  # splits touching nuclei, in place
     """
     Each nucleus gets a second threshold, (strength / 100)^2 of the way from the threshold to its brightest voxel
     (squared so low settings are finely spaced: 10 -> 1%, 30 -> 9%, 50 -> 25%, 70 -> 49%). Its pieces above that with at
@@ -798,7 +808,7 @@ def _split_nuclei(dflist, out, runs, starts, label, threshold, min_size, strengt
     for c in range(n_obj):
         box = tuple(slice(lo[c, k], hi[c, k] + 1) for k in range(3))
         inside = out[box] == label[c]
-        img = np.ascontiguousarray(dflist[box])
+        img = np.ascontiguousarray(image[box])
         top = float(img[inside].max())
         second = threshold + fraction * (top - threshold)
         pieces, n_pieces = ndimage.label(inside & (img > second), structure=six)
@@ -885,10 +895,10 @@ def _run_sizes(runs, starts):  # number of voxels in each object's runs
 # analyse finds foci in several images at once: .image is the calling thread's, unset until its first use
 _normalised = threading.local()
 
-def findfoci_combined(dflist, nuclei, threshold=200, min_size=50, max_size=0,  # image + objects -> foci mask
+def findfoci_combined(image, objects, threshold=200, min_size=50, max_size=0,  # image + objects -> foci mask
                       bgnorm=True, out_of_bounds=False, split=100):
     """
-    Finds the foci inside the objects in `nuclei` (any labels the same shape as dflist, see get_objects; None: the
+    Finds the foci inside the objects in `objects` (any labels the same shape as image, see get_objects; None: the
     whole image as one object). With bgnorm, each object's background (its median without its foci, see
     background_medians) is subtracted from its voxels first. With out_of_bounds, foci carry on outside the objects (see
     _add_out_of_bounds), and the sizes are of whole foci. min_size and max_size are in voxels, 0 for no limit. split: 0
@@ -897,49 +907,50 @@ def findfoci_combined(dflist, nuclei, threshold=200, min_size=50, max_size=0,  #
     Returns the foci label mask (uint16, or uint32 for 65535+ foci). A 2D image and objects are taken as one z slice,
     and the mask given back 2D. Raises ValueError if the objects and the image aren't the same shape.
     """
-    if nuclei is None:  # Objects None: the whole image is object 1 (uint16, as get_objects gives: no new compiling)
-        nuclei = np.ones(np.shape(dflist), np.uint16)
-    if np.shape(nuclei) != np.shape(dflist):  # the numba functions read both images voxel by voxel
-        raise ValueError(f"the objects ({' x '.join(map(str, np.shape(nuclei)))}) and the image channel "
-                         f"({' x '.join(map(str, np.shape(dflist)))}) are not the same size")
-    if np.ndim(dflist) == 2:  # 2D: a stack of one z slice
-        return findfoci_combined(np.asarray(dflist)[np.newaxis], np.asarray(nuclei)[np.newaxis], threshold, min_size,
+    if objects is None:  # Objects None: the whole image is object 1 (uint16, as get_objects gives: no new compiling)
+        objects = np.ones(np.shape(image), np.uint16)
+    if np.shape(objects) != np.shape(image):  # the numba functions read both images voxel by voxel
+        raise ValueError(f"the objects ({' x '.join(map(str, np.shape(objects)))}) and the image channel "
+                         f"({' x '.join(map(str, np.shape(image)))}) are not the same size")
+    if np.ndim(image) == 2:  # 2D: a stack of one z slice
+        return findfoci_combined(np.asarray(image)[np.newaxis], np.asarray(objects)[np.newaxis], threshold, min_size,
                                  max_size, bgnorm, out_of_bounds, split)[0]
-    dflist, nuclei = np.ascontiguousarray(dflist), np.ascontiguousarray(nuclei)
+    image, objects = np.ascontiguousarray(image), np.ascontiguousarray(objects)
     min_size = max(1, int(min_size))  # 0 (no limit) is the same as 1: every focus has a voxel
 
     # step 1: candidate voxels inside an object (with out_of_bounds, and the outside voxels their foci carry on into),
     # their values, and the max of the image the foci are found in
     if bgnorm:
-        medians, n_nucleus_voxels = background_medians(dflist, nuclei, threshold, min_size, out_of_bounds)
-        image = getattr(_normalised, 'image', None)
-        if image is None or image.shape != dflist.shape:
-            image = _normalised.image = None  # let go of the old one first
-            image = _normalised.image = np.empty(dflist.shape, dtype=np.float32)
-        voxels, values, top = _normalise_and_threshold(dflist, nuclei, medians, threshold, image, n_nucleus_voxels)
+        medians, n_nucleus_voxels = background_medians(image, objects, threshold, min_size, out_of_bounds)
+        search_image = getattr(_normalised, 'image', None)
+        if search_image is None or search_image.shape != image.shape:
+            search_image = _normalised.image = None  # let go of the old one first
+            search_image = _normalised.image = np.empty(image.shape, dtype=np.float32)
+        voxels, values, top = _normalise_and_threshold(image, objects, medians, threshold, search_image,
+                                                       n_nucleus_voxels)
     else:
         medians = np.zeros(1)  # not used: nothing is subtracted
-        image = dflist
-        voxels, values, top = _threshold_in_nuclei(dflist, nuclei, threshold)
+        search_image = image
+        voxels, values, top = _threshold_in_nuclei(image, objects, threshold)
     if out_of_bounds:
-        voxels, values, outside, outside_values = _add_out_of_bounds(dflist, nuclei, medians, bgnorm, threshold, voxels,
+        voxels, values, outside, outside_values = _add_out_of_bounds(image, objects, medians, bgnorm, threshold, voxels,
                                                                      values)
         if bgnorm:
-            image.ravel()[outside] = outside_values  # their normalised values, which splitting reads from the image
+            search_image.ravel()[outside] = outside_values  # their normalised values (splitting reads them from it)
 
     # step 2: label into foci, drop those below min_size and renumber the rest 1, 2, ... in the same order
-    labels, sizes = _label_foci(voxels, dflist.shape, min_size)
+    labels, sizes = _label_foci(voxels, image.shape, min_size)
     if len(sizes) == 1:
-        return np.zeros(dflist.shape, dtype=np.uint16)
+        return np.zeros(image.shape, dtype=np.uint16)
     keep = labels > 0
 
     # step 3: split
     if split:
-        foci = splitfoci3d(image, voxels[keep], labels[keep], values[keep], sizes, top, threshold=threshold,
+        foci = splitfoci3d(search_image, voxels[keep], labels[keep], values[keep], sizes, top, threshold=threshold,
                            min_size=min_size, split=split)
     else:  # no splitting: the foci as labelled
         _check_foci_count(len(sizes) - 1)
-        foci = np.zeros(dflist.shape, dtype=np.uint16 if len(sizes) - 1 < 65535 else np.uint32)
+        foci = np.zeros(image.shape, dtype=np.uint16 if len(sizes) - 1 < 65535 else np.uint32)
         foci.ravel()[voxels[keep]] = labels[keep]
 
     # step 4: drop the foci over max_size (only possible if a focus was over it before splitting: pieces are smaller)
@@ -1016,14 +1027,14 @@ def _drop_large_foci(mask, voxels, max_size):  # clears the foci over max_size, 
 #   => candidates (as group 4 defines them) and their values; the max of the image the foci are found in (bgnorm on:
 #      the normalised image, float32)
 
-def background_medians(image, nuclei, threshold, min_size,  # each object's median without its foci (two rounds)
+def background_medians(image, objects, threshold, min_size,  # each object's median without its foci (two rounds)
                        out_of_bounds=False):
     """
     Returns (background of each object, indexed by label, 0 for unused labels; number of object voxels). Medians are
     exactly np.percentile's (50). With out_of_bounds, round 1's foci carry on outside the objects as in Find foci, so
     min_size is tested on whole foci.
     """
-    n_labels = int(nuclei.max())
+    n_labels = int(objects.max())
     if n_labels == 0:
         return np.zeros(1), 0
     # 1. round 1: each object's median
@@ -1031,29 +1042,29 @@ def background_medians(image, nuclei, threshold, min_size,  # each object's medi
     if np.issubdtype(image.dtype, np.unsignedinteger) and image.itemsize <= 2:
         n_bins = int(image.max()) + 1
         if (n_labels + 1) * n_bins <= 2 ** 25:  # at most 128 MB of histograms
-            hist = _object_histograms(image, nuclei, n_labels, n_bins)
+            hist = _object_histograms(image, objects, n_labels, n_bins)
     if hist is not None:
         medians, counts = _histogram_quantiles(hist, 0.5)
     else:
-        index, start = _group_by_label(nuclei)
+        index, start = _group_by_label(objects)
         values = image.ravel()[index]
         medians, counts = _sorted_medians(values, start)
     n_object_voxels = int(counts.sum())
 
     # 2-3. the foci found above these medians (no splitting: it doesn't change which voxels are foci)
-    voxels = _above_background(image, nuclei, medians, threshold, n_object_voxels)
+    voxels = _above_background(image, objects, medians, threshold, n_object_voxels)
     if out_of_bounds:  # sizes of whole foci, as in step 2
-        voxels = _add_out_of_bounds(image, nuclei, medians, True, threshold, voxels)[0]
+        voxels = _add_out_of_bounds(image, objects, medians, True, threshold, voxels)[0]
     labels, _ = _label_foci(voxels, image.shape, min_size)
     foci = voxels[labels > 0]
     if out_of_bounds:
-        foci = foci[nuclei.ravel()[foci] != 0]  # only the voxels inside objects count towards their medians
+        foci = foci[objects.ravel()[foci] != 0]  # only the voxels inside objects count towards their medians
     if len(foci) == 0:
         return medians, n_object_voxels
 
     # 4. round 2: the medians without the foci voxels
     if hist is not None:
-        _remove_from_histograms(hist, image, nuclei, foci)
+        _remove_from_histograms(hist, image, objects, foci)
         new_medians, new_counts = _histogram_quantiles(hist, 0.5)
     else:
         # foci and index are both flat indices: an index entry is a focus voxel if it is found in (ascending) foci
@@ -1064,8 +1075,8 @@ def background_medians(image, nuclei, threshold, min_size,  # each object's medi
     return np.where(new_counts > 0, new_medians, medians), n_object_voxels
 
 @njit(cache=True, nogil=True)
-def _object_histograms(image, nuclei, n_labels, n_bins):  # histogram of each object's intensities, one pass
-    img, lab = image.ravel(), nuclei.ravel()
+def _object_histograms(image, objects, n_labels, n_bins):  # histogram of each object's intensities, one pass
+    img, lab = image.ravel(), objects.ravel()
     hist = np.zeros((n_labels + 1, n_bins), np.int32)
     for i in range(img.size):
         k = lab[i]
@@ -1131,12 +1142,12 @@ def _sorted_medians(values, start):  # median of each label's values[start[k]:st
     return medians, np.diff(start)
 
 @njit(cache=True, nogil=True)
-def _above_background(image, nuclei, subtract, threshold, capacity):  # round 1: object voxels above median + threshold
+def _above_background(image, objects, subtract, threshold, capacity):  # round 1: object voxels above median + threshold
     """
     capacity = number of object voxels (the most there can be). A list of that size is ~2.5x quicker than one grown with
     _grow, which stops numba keeping the list's address in a register.
     """
-    img, lab = image.ravel(), nuclei.ravel()
+    img, lab = image.ravel(), objects.ravel()
     vox = np.empty(capacity, np.int64)
     n = 0
     for i in range(img.size):
@@ -1148,19 +1159,19 @@ def _above_background(image, nuclei, subtract, threshold, capacity):  # round 1:
     return vox[:n].copy()
 
 @njit(cache=True, nogil=True)
-def _remove_from_histograms(hist, image, nuclei, voxels):  # takes the listed voxels out of their object's histogram
-    img, lab = image.ravel(), nuclei.ravel()
+def _remove_from_histograms(hist, image, objects, voxels):  # takes the listed voxels out of their object's histogram
+    img, lab = image.ravel(), objects.ravel()
     for i in voxels:
         hist[lab[i], img[i]] -= 1
 
 @njit(cache=True, nogil=True)
-def _normalise_and_threshold(image, nuclei, subtract, threshold, out, capacity):  # bgnorm on: normalise, candidates
+def _normalise_and_threshold(image, objects, subtract, threshold, out, capacity):  # bgnorm on: normalise, candidates
     """
     Writes the image to out (float32) with subtract[label] taken off each object voxel, and lists the object voxels
     above the threshold, in one pass. capacity = number of object voxels (the most there can be).
     Returns (voxels, values, max of out).
     """
-    img, lab, o = image.ravel(), nuclei.ravel(), out.ravel()
+    img, lab, o = image.ravel(), objects.ravel(), out.ravel()
     vox = np.empty(capacity, np.int64)
     val = np.empty(capacity, np.float32)
     n = 0
@@ -1180,8 +1191,8 @@ def _normalise_and_threshold(image, nuclei, subtract, threshold, out, capacity):
     return vox[:n].copy(), val[:n].copy(), top
 
 @njit(cache=True, nogil=True)
-def _threshold_in_nuclei(image, nuclei, threshold):  # bgnorm off: list candidates; returns (voxels, values, image max)
-    img, lab = image.ravel(), nuclei.ravel()
+def _threshold_in_nuclei(image, objects, threshold):  # bgnorm off: list candidates; returns (voxels, values, image max)
+    img, lab = image.ravel(), objects.ravel()
     vox = np.empty(4096, np.int64)
     val = np.empty(4096, img.dtype)
     n = 0
@@ -1198,7 +1209,7 @@ def _threshold_in_nuclei(image, nuclei, threshold):  # bgnorm off: list candidat
             n += 1
     return vox[:n].copy(), val[:n].copy(), top
 
-def _add_out_of_bounds(image, nuclei, subtract, normalise, threshold, voxels,  # adds the outside voxels foci reach
+def _add_out_of_bounds(image, objects, subtract, normalise, threshold, voxels,  # adds the outside voxels foci reach
                        values=None):
     """
     Adds the voxels outside every object (label 0) that the candidates' foci carry on into (_flood_out_of_bounds).
@@ -1207,7 +1218,8 @@ def _add_out_of_bounds(image, nuclei, subtract, normalise, threshold, voxels,  #
     """
     visited = np.zeros(image.size, dtype=np.uint8)  # numpy's zeros: memory is only set up where it is used
     like = values if values is not None else np.zeros(0, dtype=np.float32)
-    outside, outside_values = _flood_out_of_bounds(image, nuclei, subtract, normalise, threshold, voxels, visited, like)
+    outside, outside_values = _flood_out_of_bounds(image, objects, subtract, normalise, threshold, voxels, visited,
+                                                   like)
     if len(outside) == 0:
         return voxels, values, outside, outside_values
     order = np.argsort(outside)
@@ -1217,8 +1229,8 @@ def _add_out_of_bounds(image, nuclei, subtract, normalise, threshold, voxels,  #
             outside, outside_values)
 
 @njit(cache=True, nogil=True)
-def _flood_out_of_bounds(image, nuclei, subtract, normalise, threshold, voxels, visited,  # candidates -> outside voxels
-                         like):
+def _flood_out_of_bounds(image, objects, subtract, normalise, threshold, voxels,  # candidates -> outside voxels
+                         visited, like):
     """
     Floods out from the candidate voxels, breadth first, through the 6-connected voxels outside every object (label 0)
     that are above the threshold. With normalise, an outside voxel's value has subtract[label] taken off, for the
@@ -1230,7 +1242,7 @@ def _flood_out_of_bounds(image, nuclei, subtract, normalise, threshold, voxels, 
     """
     z_len, y_len, x_len = image.shape
     yx = y_len * x_len
-    img, lab = image.ravel(), nuclei.ravel()
+    img, lab = image.ravel(), objects.ravel()
     m = len(voxels)
     queue = np.empty(m + 4096, np.int64)  # the candidates, then each outside voxel as it is reached
     origin = np.empty(m + 4096, np.int64)  # the label of the object each queued voxel's flood came from
@@ -1302,7 +1314,7 @@ def _flood_out_of_bounds(image, nuclei, subtract, normalise, threshold, voxels, 
 #   _label_foci(candidate voxels)                       => focus of each candidate (0: below min_size), sizes
 #     1. _label_sparse(candidate voxels)                => focus label of each candidate, number of foci
 #          1. each voxel joined to its listed -x, -y and -z neighbours
-#               |- _union                                  joins two voxels' sets
+#               |- _union (group 1)                        joins two voxels' sets
 #                    |- _find
 #          2. _find on every voxel                      => labels 1, 2, ... in raster order of each focus's first voxel
 #     2. foci below min_size dropped, the rest renumbered 1, 2, ... in the same order
@@ -1352,14 +1364,6 @@ def _label_sparse(vox, y_len, x_len):  # 6-connected labels of the listed voxels
             labels[p] = labels[r]  # r < p, so it already has its label
     return labels, n
 
-@njit(cache=True, nogil=True)
-def _union(parent, a, b):  # joins the sets of a and b; the root is the one with the earliest voxel
-    a, b = _find(parent, a), _find(parent, b)
-    if a < b:
-        parent[b] = a
-    elif b < a:
-        parent[a] = b
-
 
 ########################################################################################################################
 ###                                                                                                                  ###
@@ -1383,7 +1387,7 @@ def _union(parent, a, b):  # joins the sets of a and b; the root is the one with
 #
 # FLOW (in call order; called by findfoci_combined)
 #   splitfoci3d(image, focus voxels, labels, values, sizes, max)
-#     1. foci with >= 2*min_size voxels      => candidates (here: the foci that might split; the others can't); their
+#     1. foci with >= 2*min_size voxels      => splittable: the foci that might split (the others can't); their
 #                                               voxels are the tree's voxels (nodes 0 to n-1), each with its level
 #     2. neighbouring tree voxels in a focus => links, at the lower level, highest first
 #     3. _join_pieces(links)                 => component tree: level, size, first voxel, peak level and parent of
@@ -1421,7 +1425,7 @@ def splitfoci3d(image, foci_voxels, foci_labels, foci_values, sizes, top, thresh
     Returns the final foci label mask (uint16, or uint32 for 65535+ foci). Warns if there are more than 10,000 foci.
     """
     small_min = max(1, int(math.ceil(min_size / 2)))  # smallest piece flooded to see if it reaches min_size
-    n_cand = 0
+    n_small_pieces = 0
     n_foci = len(sizes) - 1
 
     thresholds = np.arange(threshold, int(top), 1)  # a voxel at level L: above thresholds[L - 1], not above the next
@@ -1433,9 +1437,9 @@ def splitfoci3d(image, foci_voxels, foci_labels, foci_values, sizes, top, thresh
     if n_steps == 0:
         can_split[:] = False
 
-    candidates = np.flatnonzero(can_split)  # foci that might split, in id order
-    n_pieces = np.zeros(len(candidates), dtype=np.int64)  # final pieces of each, 0 if it doesn't split
-    if len(candidates):
+    splittable = np.flatnonzero(can_split)  # foci that might split, in id order
+    n_pieces = np.zeros(len(splittable), dtype=np.int64)  # final pieces of each, 0 if it doesn't split
+    if len(splittable):
         z_len, y_len, x_len = image.shape
         sel = can_split[foci_labels]
         focus_voxels, focus_labels = foci_voxels[sel], foci_labels[sel]
@@ -1494,28 +1498,28 @@ def splitfoci3d(image, foci_voxels, foci_labels, foci_values, sizes, top, thresh
         child_list = child_ids[order]
         child_start = np.searchsorted(child_of[order], np.arange(n_nodes + 1))
 
-        # 5. the root node of each focus (the whole focus), in the order of candidates
+        # 5. the root node of each focus (the whole focus), in the order of splittable
         roots = np.flatnonzero(group == np.arange(n))
         root_focus = voxel_focus[roots]
         order = np.argsort(root_focus, kind="stable")
-        tops_start = np.append(np.searchsorted(root_focus[order], candidates), len(roots))
+        tops_start = np.append(np.searchsorted(root_focus[order], splittable), len(roots))
 
         # 6. walk the tree: final pieces of every focus, and the small pieces that break off on the way
-        final_nodes, n_pieces, cand, chain_info = _walk_tree(sizes[candidates], group_node[roots][order], tops_start,
-                                                             node_level, node_size, node_first, node_peak[:n_nodes],
-                                                             child_list, child_start, min_size, n_steps, small_min,
-                                                             int(split))
-        n_cand = len(cand)
+        final_nodes, n_pieces, small_pieces, chain_info = _walk_tree(sizes[splittable], group_node[roots][order],
+                                                                     tops_start, node_level, node_size, node_first,
+                                                                     node_peak[:n_nodes], child_list, child_start,
+                                                                     min_size, n_steps, small_min, int(split))
+        n_small_pieces = len(small_pieces)
 
     # 7. foci with small pieces: flood them with their small pieces too
     settled = {}
-    if n_cand:
-        settled = _settle_small_pieces(image, min_size, candidates, n_pieces, final_nodes, cand, chain_info,
+    if n_small_pieces:
+        settled = _settle_small_pieces(image, min_size, splittable, n_pieces, final_nodes, small_pieces, chain_info,
                                        node_parent, node_first, voxels, focus_voxels, focus_labels)
 
     # 8. ids, going through the foci in order: one for a focus that doesn't split, one per final piece if it does
     pieces = np.zeros(n_foci + 1, dtype=np.int64)
-    pieces[candidates] = n_pieces
+    pieces[splittable] = n_pieces
     for f, (_, _, p) in settled.items():
         pieces[f] = p if p >= 2 else 0
     ids_per_focus = np.where(sizes == 0, 0, np.maximum(pieces, 1))
@@ -1534,7 +1538,7 @@ def splitfoci3d(image, foci_voxels, foci_labels, foci_values, sizes, top, thresh
     split_by_tree = np.setdiff1d(split_foci, np.array(sorted(settled), dtype=np.int64))
     if len(split_by_tree):
         # each tree voxel gets the id of the final piece containing it (following node_parent), 0 if none
-        node_focus = np.repeat(candidates, n_pieces)
+        node_focus = np.repeat(splittable, n_pieces)
         keep = np.isin(node_focus, split_by_tree)
         node_id = np.zeros(n_nodes, dtype=np.int64)
         node_id[final_nodes[keep]] = (first_id[node_focus] + np.arange(len(final_nodes))
@@ -1631,10 +1635,10 @@ def _walk_tree(foci_sizes, tops_nodes, tops_start, level, size, first, peak,  # 
     buf, stack_node, stack_level, out_nodes = (np.empty(n_nodes + 1, np.int64), np.empty(n_nodes + 1, np.int64),
                                                np.empty(n_nodes + 1, np.int64), np.empty(n_nodes + 1, np.int64))
     out_count = np.zeros(n_foci, np.int64)
-    cand = np.empty((n_nodes + n_foci + 1, 4), np.int64)
+    small_pieces = np.empty((n_nodes + n_foci + 1, 4), np.int64)
     chains = np.empty((n_nodes + n_foci + 1, 3), np.int64)
     n_out = 0
-    n_cand = 0
+    n_small_pieces = 0
     n_chain = 0
     for i in range(n_foci):
         # the whole focus: follow it up to its first split
@@ -1642,10 +1646,10 @@ def _walk_tree(foci_sizes, tops_nodes, tops_start, level, size, first, peak,  # 
         n_chain += 1
         chains[chain, 0] = i
         chains[chain, 1] = -1
-        k, n_cand = _pieces(tops_nodes, tops_start[i], tops_start[i + 1], foci_sizes[i], 0, chain, size, first, peak,
-                            min_size, small_min, split, buf, cand, n_cand)
-        k, L, n_cand = _next_split(buf, k, 1, level, size, first, peak, child_list, child_start, min_size, n_steps,
-                                   small_min, split, chain, cand, n_cand)
+        k, n_small_pieces = _pieces(tops_nodes, tops_start[i], tops_start[i + 1], foci_sizes[i], 0, chain, size, first,
+                                    peak, min_size, small_min, split, buf, small_pieces, n_small_pieces)
+        k, L, n_small_pieces = _next_split(buf, k, 1, level, size, first, peak, child_list, child_start, min_size,
+                                           n_steps, small_min, split, chain, small_pieces, n_small_pieces)
         chains[chain, 2] = 1 if k >= 2 else 0
         if k == 0:
             continue
@@ -1672,10 +1676,11 @@ def _walk_tree(foci_sizes, tops_nodes, tops_start, level, size, first, peak,  # 
                 buf[0] = node
                 k = 1
             else:
-                k, n_cand = _pieces(child_list, child_start[node], child_start[node + 1], size[node], level[node],
-                                    chain, size, first, peak, min_size, small_min, split, buf, cand, n_cand)
-            k, L, n_cand = _next_split(buf, k, L + 1, level, size, first, peak, child_list, child_start, min_size,
-                                       n_steps, small_min, split, chain, cand, n_cand)
+                k, n_small_pieces = _pieces(child_list, child_start[node], child_start[node + 1], size[node],
+                                            level[node], chain, size, first, peak, min_size, small_min, split, buf,
+                                            small_pieces, n_small_pieces)
+            k, L, n_small_pieces = _next_split(buf, k, L + 1, level, size, first, peak, child_list, child_start,
+                                               min_size, n_steps, small_min, split, chain, small_pieces, n_small_pieces)
             chains[chain, 2] = 1 if k >= 2 else 0
             if k == 0:  # doesn't split again: final
                 out_nodes[n_out] = node
@@ -1686,31 +1691,14 @@ def _walk_tree(foci_sizes, tops_nodes, tops_start, level, size, first, peak,  # 
                 stack_level[sp] = L
                 sp += 1
         out_count[i] = n_out - before
-    return out_nodes[:n_out], out_count, cand[:n_cand], chains[:n_chain]
-
-@njit(cache=True, nogil=True)
-def _next_split(buf, k, L, level, size, first, peak, child_list, child_start,  # follows a piece up to its next split
-                min_size, n_steps, small_min, split, chain, cand, n_cand):
-    """
-    Follows the pieces in buf up the tree until there are 2 or more (a split) or none, noting small pieces on the way.
-    Returns (number of pieces in buf, 0 if no split; level; number of small pieces noted).
-    """
-    while True:
-        if L > n_steps or k == 0:
-            return 0, L, n_cand
-        if k >= 2:
-            return k, L, n_cand
-        node = buf[0]
-        L = level[node] + 1
-        k, n_cand = _pieces(child_list, child_start[node], child_start[node + 1], size[node], level[node], chain, size,
-                            first, peak, min_size, small_min, split, buf, cand, n_cand)
+    return out_nodes[:n_out], out_count, small_pieces[:n_small_pieces], chains[:n_chain]
 
 @njit(cache=True, nogil=True)
 def _pieces(nodes, lo, hi, parent_size, break_level, chain,  # big pieces a node breaks into; notes the small ones
-            size, first, peak, min_size, small_min, split, buf, cand, n_cand):
+            size, first, peak, min_size, small_min, split, buf, small_pieces, n_small_pieces):
     """
     For the pieces nodes[lo:hi] that a node breaks into: writes the big ones (>= min_size) to buf in raster order of
-    their first voxel, and notes the small ones (small_min to min_size - 1 voxels) as rows of cand:
+    their first voxel, and notes the small ones (small_min to min_size - 1 voxels) as rows of small_pieces:
     (node, the big piece if there is only one else -1, chain, break_level). Small ones are only noted if the node has
     2*min_size+ voxels and breaks into 2+ pieces, at least one of them big.
     Only pieces that pass the Split dip rule count, big or small: 100 * break_level <= split * peak[piece] (break_level
@@ -1728,19 +1716,37 @@ def _pieces(nodes, lo, hi, parent_size, break_level, chain,  # big pieces a node
             buf[p] = node
             k += 1
     if hi - lo < 2 or k == 0 or parent_size < 2 * min_size:
-        return k, n_cand
+        return k, n_small_pieces
     for j in range(lo, hi):
         nd = nodes[j]
         if size[nd] >= small_min and size[nd] < min_size and 100 * break_level <= split * peak[nd]:
-            cand[n_cand, 0] = nd
-            cand[n_cand, 1] = buf[0] if k == 1 else -1
-            cand[n_cand, 2] = chain
-            cand[n_cand, 3] = break_level
-            n_cand += 1
-    return k, n_cand
+            small_pieces[n_small_pieces, 0] = nd
+            small_pieces[n_small_pieces, 1] = buf[0] if k == 1 else -1
+            small_pieces[n_small_pieces, 2] = chain
+            small_pieces[n_small_pieces, 3] = break_level
+            n_small_pieces += 1
+    return k, n_small_pieces
 
-def _settle_small_pieces(image, min_size, candidates, n_pieces, final_nodes,  # floods foci with their small pieces
-                         cand, chain_info, node_parent, node_first, voxels, focus_voxels, focus_labels):
+@njit(cache=True, nogil=True)
+def _next_split(buf, k, L, level, size, first, peak, child_list, child_start,  # follows a piece up to its next split
+                min_size, n_steps, small_min, split, chain, small_pieces, n_small_pieces):
+    """
+    Follows the pieces in buf up the tree until there are 2 or more (a split) or none, noting small pieces on the way.
+    Returns (number of pieces in buf, 0 if no split; level; number of small pieces noted).
+    """
+    while True:
+        if L > n_steps or k == 0:
+            return 0, L, n_small_pieces
+        if k >= 2:
+            return k, L, n_small_pieces
+        node = buf[0]
+        L = level[node] + 1
+        k, n_small_pieces = _pieces(child_list, child_start[node], child_start[node + 1], size[node], level[node],
+                                    chain, size, first, peak, min_size, small_min, split, buf, small_pieces,
+                                    n_small_pieces)
+
+def _settle_small_pieces(image, min_size, splittable, n_pieces, final_nodes,  # floods foci with their small pieces
+                         small_pieces, chain_info, node_parent, node_first, voxels, focus_voxels, focus_labels):
     """
     For each focus with small pieces: floods it from its final pieces and small pieces, drops the small pieces left
     below min_size, and floods again, until every piece reaches min_size (big pieces always do).
@@ -1750,16 +1756,16 @@ def _settle_small_pieces(image, min_size, candidates, n_pieces, final_nodes,  # 
     Where a kept small piece broke off a piece that didn't split again, that piece's seed is the big piece left at the
     deepest kept break (for a whole focus that didn't split, that big piece is added as a seed), so seeds never
     overlap. With none kept, the focus comes out as without this step.
-    Each focus is flooded alone, in its bounding box. cand and chain_info are as _walk_tree returns them.
+    Each focus is flooded alone, in its bounding box. small_pieces and chain_info are as _walk_tree returns them.
     Returns {focus id: (its voxels; piece of each voxel (1, 2, ...; 0 if not reached) or None; number of pieces)}.
     """
     z_len, y_len, x_len = image.shape
-    cand_node, cand_big, cand_chain, cand_level = cand.T
+    small_node, small_big, small_chain, small_level = small_pieces.T
     chain_focus, chain_final, chain_split = chain_info[:, 0], chain_info[:, 1], chain_info[:, 2].astype(bool)
     final_start = np.concatenate(([0], np.cumsum(n_pieces)))
-    cand_focus = chain_focus[cand_chain]  # index into candidates
-    by_focus = np.argsort(cand_focus, kind="stable")
-    cand_focus_sorted = cand_focus[by_focus]
+    small_focus = chain_focus[small_chain]  # index into splittable
+    by_focus = np.argsort(small_focus, kind="stable")
+    small_focus_sorted = small_focus[by_focus]
     seed_label = np.zeros(len(node_parent), dtype=np.int64)
     # work arrays of _label_from_seeds
     memo, stamp, path = (np.zeros(len(node_parent), dtype=np.int64) for _ in range(3))
@@ -1767,9 +1773,9 @@ def _settle_small_pieces(image, min_size, candidates, n_pieces, final_nodes,  # 
     order = np.argsort(focus_labels, kind="stable")  # grouped by focus, raster order within
     grouped = focus_labels[order]
     results = {}
-    for i in np.unique(cand_focus):
+    for i in np.unique(small_focus):
         # this focus: its voxels, its tree voxels, and its bounding box
-        f = int(candidates[i])
+        f = int(splittable[i])
         fv = focus_voxels[order[np.searchsorted(grouped, f):np.searchsorted(grouped, f, side="right")]]
         t = np.minimum(np.searchsorted(voxels, fv), len(voxels) - 1)
         tree_pos = np.flatnonzero(voxels[t] == fv)  # the focus's voxels that are tree nodes, and their node numbers
@@ -1783,11 +1789,11 @@ def _settle_small_pieces(image, min_size, candidates, n_pieces, final_nodes,  # 
         fixed_pos = {int(nd): p for p, nd in enumerate(fixed)}
 
         # its small pieces, and the chains they broke off from
-        mine = by_focus[np.searchsorted(cand_focus_sorted, i):np.searchsorted(cand_focus_sorted, i, side="right")]
-        m_node, m_level, m_big = cand_node[mine], cand_level[mine], cand_big[mine]
+        mine = by_focus[np.searchsorted(small_focus_sorted, i):np.searchsorted(small_focus_sorted, i, side="right")]
+        m_node, m_level, m_big = small_node[mine], small_level[mine], small_big[mine]
         m_first = node_first[m_node]
-        m_open = ~chain_split[cand_chain[mine]]  # broke off a piece that didn't split: it decides that piece's seed
-        chains, m_chain = np.unique(cand_chain[mine], return_inverse=True)
+        m_open = ~chain_split[small_chain[mine]]  # broke off a piece that didn't split: it decides that piece's seed
+        chains, m_chain = np.unique(small_chain[mine], return_inverse=True)
         raster = np.argsort(m_first, kind="stable")  # small pieces in raster order of their first voxel
         alive = np.ones(len(mine), dtype=bool)
         while True:
@@ -1942,7 +1948,7 @@ def _touching_pairs(lab_box, unlabelled):  # pairs of labels (a < b) that touch,
 #     2. only if merge:
 #        merge_touching(output, contact)            => each label's new label (the smallest of its touching group)
 #          |- _contacts(output)                        each object's surface faces; each touching pair's shared faces
-#          |- _join_pairs(pairs touching enough)       joined into groups (_union, group 6: smallest label the root)
+#          |- _join_pairs(pairs touching enough)       joined into groups (_union, group 1: smallest label the root)
 #        only if a label changes: _relabel          => output merged (in place)
 #        only if Include object off                 => the objects' own voxels set to 0: the ring
 #   => padded label mask (same type as labels)
@@ -2409,7 +2415,8 @@ def _reflect(i, n):  # index i mirrored into 0..n-1, as scipy.ndimage's 'reflect
 #     2. layer_id, PadInfo                                           => settings record
 #     3. _add_result(mask, name, settings record, objects layer)     => 'Padded' labels layer, at the objects'
 #                                                                       scale
-#   Image dropdown changed        -> image_changed(panel, image name) => Channel choices, Threshold and size limits
+#   Image dropdown changed        -> image_changed(panel, image name) => Channel choices, Threshold and size limits;
+#                                                                        Find nuclei: its Size max the image's size
 #                                      |- image_axes                     the image's channels and voxels
 #   layer added, removed, renamed -> update_dropdowns()               => Image and Objects choices of all panels (Find
 #                                                                        foci's: every labels layer, then None)
@@ -2494,7 +2501,8 @@ FIND_NUCLEI_OPTIONS = dict(  # Find nuclei panel's widget options (tooltips: a f
     Channel={"widget_type": "ComboBox", "choices": [], "tooltip": "Image channel to analyse"},
     Threshold={"min": 0, "max": 1000000000, "step": 1, "value": 200, "tooltip": "Minimum intensity for nuclei"},
     Size={"widget_type": SizeRange, "value": (3000, 1000000),
-          "tooltip": "Size range for nuclei, in voxels (0: no limit)"},
+          "tooltip": "Size range for nuclei, in voxels (0: no limit). In the panel, choosing an image sets the max to "
+                     "its size"},
     name_user={"label": "Name", "widget_type": "LineEdit", "value": "Auto", "tooltip": "Name of the result layer"},
     remove_edges={"label": "Remove Edges", "widget_type": "CheckBox", "value": True,
                   "tooltip": "Remove nuclei touching the image's edges"},
@@ -2616,7 +2624,11 @@ def _mask_scale(layer, ndim):  # (scale, units) of a layer's z, y, x axes (y, x 
             return [layer.scale[i] for i in found], [layer.units[i] for i in found]
     return list(layer.scale[-ndim:]), list(layer.units[-ndim:])
 
-def image_changed(widget, image_name):  # sets a panel's Channel choices and limits for the chosen image
+def image_changed(widget, image_name, size_to_image=False):  # a panel's Channel choices and limits for the image
+    """
+    size_to_image: the Size range's max set to the image's size (its voxels) too, each time an image is chosen
+    (Find nuclei: no nucleus is left out by size until the max is lowered by hand); its min kept (up to that).
+    """
     if not image_name:
         return
     layer = viewer.layers[image_name]
@@ -2629,7 +2641,10 @@ def image_changed(widget, image_name):  # sets a panel's Channel choices and lim
     widget.Channel.choices = list(range(sizes.get('C', 1)))  # one choice unless the image has channels
     widget.Channel.enabled = 'C' in axes
     widget.Threshold.max = np.iinfo(data.dtype).max if np.issubdtype(data.dtype, np.integer) else int(data.max())
-    widget.Size.max = int(np.prod([sizes.get(a, 1) for a in 'ZYX']))  # number of voxels
+    voxels = int(np.prod([sizes.get(a, 1) for a in 'ZYX']))
+    widget.Size.max = voxels  # (the boxes take no more: a number above it is lowered to it)
+    if size_to_image:
+        widget.Size.value = (widget.Size.value[0], voxels)
 
 def update_dropdowns(event=None):  # refreshes the Image and Objects dropdowns from viewer.layers
     images = [l.name for l in viewer.layers if isinstance(l, napari.layers.Image)]
@@ -2644,10 +2659,14 @@ def update_dropdowns(event=None):  # refreshes the Image and Objects dropdowns f
     pad_objects_widget.Objects.choices = [l.name for l in labels if 'type' in l.metadata]  # only layers made here
     update_buttons()
 
+# each analysis panel, the dropdowns its button needs a choice in, and why it is greyed out until they have one
+# (update_buttons; main connects the dropdowns to it)
+PANEL_CHOICES = ((find_nuclei_widget, ("Image",), "Choose an image first"),
+                 (find_foci_widget, ("Image", "Objects"), "Choose an image and objects first"),
+                 (pad_objects_widget, ("Objects",), "Choose objects first"))
+
 def update_buttons(*_):  # each analysis panel's button greyed out until its dropdowns have a choice; why as its tooltip
-    for panel, keys, why in ((find_nuclei_widget, ("Image",), "Choose an image first"),
-                             (find_foci_widget, ("Image", "Objects"), "Choose an image and objects first"),
-                             (pad_objects_widget, ("Objects",), "Choose objects first")):
+    for panel, keys, why in PANEL_CHOICES:
         ready = all(panel[key].value is not None for key in keys)
         panel.call_button.enabled = ready
         panel.call_button.tooltip = None if ready else why
@@ -2686,11 +2705,6 @@ def _show_panel(header, panel, title, shown):  # shows or hides a panel under it
 #                                                    for each step of each image
 #   STEP_TYPES                                    => given to pipeline.BatchPanel in RUN
 
-def _batch_channel(image, channel):  # one channel's 3D (z, y, x) stack of an image array; ValueError if it has none
-    if image.ndim not in (3, 4):
-        raise ValueError(f"the image is {image.ndim}D, not (z, y, x) or (channel, z, y, x)")
-    return pipeline.image_channel(image, channel)  # (the measurements' check too)
-
 def _batch_find_nuclei(image, results, settings):  # Find nuclei step on one image -> nuclei mask
     """
     image: the whole image array, (channel, z, y, x) or (z, y, x). results: the masks of the steps above, by name (not
@@ -2716,6 +2730,11 @@ def _batch_find_foci(image, results, settings):  # Find foci step on one image -
 def _batch_pad_objects(image, results, settings):  # Pad objects step on one image -> padded mask
     return pad_objects(np.ascontiguousarray(results[settings['Objects']]), settings['Pixels'], settings['included'],
                        settings['merge'], settings['Contact'])
+
+def _batch_channel(image, channel):  # one channel's 3D (z, y, x) stack of an image array; ValueError if it has none
+    if image.ndim not in (3, 4):
+        raise ValueError(f"the image is {image.ndim}D, not (z, y, x) or (channel, z, y, x)")
+    return pipeline.image_channel(image, channel)  # (the measurements' check too)
 
 STEP_TYPES = (  # the image steps a pipeline can have, in the order the pipeline window lists them
     pipeline.StepType(key='find_nuclei', title='FIND NUCLEI', panel=find_nuclei_widget, options=FIND_NUCLEI_OPTIONS,
@@ -2771,6 +2790,13 @@ def use_side_sliders(viewer):  # the sliders other than channels' as columns lef
         return SideSliders(viewer)
     except (ValueError, AttributeError, TypeError) as error:
         print(f"Immersa: the sliders stay under the image ({error})")
+        return None
+
+def _napari_dims_slider():  # napari's slider row module (its SLIDER_MINIMUM_WIDTH); None if it has moved
+    try:
+        from napari._qt.widgets import qt_dims_slider
+        return qt_dims_slider
+    except ImportError:
         return None
 
 class SideSliders:  # napari's slider rows, other than channels', as vertical columns left of the image
@@ -2870,13 +2896,6 @@ class SideSliders:  # napari's slider rows, other than channels', as vertical co
         shown = sum(1 for row, displayed in zip(self.dims.slider_widgets, self.dims._displayed_sliders)
                     if displayed and row.parentWidget() is self.dims)
         self.dims.setMinimumHeight(int(shown * self.dims.SLIDERHEIGHT))
-
-def _napari_dims_slider():  # napari's slider row module (its SLIDER_MINIMUM_WIDTH); None if it has moved
-    try:
-        from napari._qt.widgets import qt_dims_slider
-        return qt_dims_slider
-    except ImportError:
-        return None
 
 
 ########################################################################################################################
@@ -3085,6 +3104,107 @@ def _remember_look(event):  # a layer's look changed: kept for the channel it sh
 
 ICON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "immersa.ico")  # the app icon, 16 to 256 px
 
+def main(images=(), on_ready=None):  # starts Immersa: napari with the panels docked, the image files given opened
+    """
+    viewer, batch_panel and harmony_panel are module globals: the panels' functions use viewer (e.g. viewer.layers);
+    side_sliders keeps the SideSliders (or None) alive.
+    on_ready(): called once everything is made and the event loop has started (the immersa command closes its splash).
+    """
+    global viewer, batch_panel, harmony_panel, side_sliders
+    from qtpy.QtWidgets import QWidget, QVBoxLayout, QScrollArea, QPushButton
+    from qtpy.QtCore import Qt, QTimer
+
+    # 1-2. the numba functions compiled (in this thread) before the viewer opens; the faster contours put in place
+    warm_up_numba()
+    use_fast_contours()
+
+    # 3-5. napari's window, with its depth test kept, Immersa's icon and the side sliders
+    viewer = napari.Viewer(title="Immersa", show=False)  # shown once finished (show_window; the group's description)
+    keep_depth_test(viewer)
+    use_immersa_icon(viewer)
+    side_sliders = use_side_sliders(viewer)  # the z and timepoint sliders left of the image (group 13)
+
+    # 6. add and remove a tiny labels layer: napari's first labels layer loads ~0.3 s of modules, so this moves that
+    # wait off the first click. Done before the events are connected, so the widgets don't see it
+    _warm_layer = viewer.add_labels(np.zeros((1, 8, 8), dtype=np.uint16), name="warm-up")
+    _warm_layer.contour = 2
+    viewer.layers.remove(_warm_layer)
+    del _warm_layer
+
+    # 7. Batch analyse: .native is its Qt widget, as for the magicgui panels, so it is laid out the same way below
+    batch_panel = pipeline.BatchPanel(STEP_TYPES, PANEL_WIDTH, view_harmony_image, viewer.open)
+    # 8. Harmony compile: its output folder becomes Batch analyse's image folder once every file is written
+    harmony_panel = harmony.CompilePanel(batch_panel.set_image_folder, view_harmony_image)
+
+    # 9. the panels, one under the other with a divider between them, in a scroll area docked on the right. Each has
+    # a header button with its name: clicking it shows or hides the panel (_show_panel). All start hidden
+    container = QWidget()
+    layout = QVBoxLayout(container)
+    layout.setSpacing(10)
+    panels = [(step_type.title, step_type.panel, step_type.tooltip) for step_type in STEP_TYPES]  # (the pipeline's too)
+    panels += [("BATCH ANALYSE", batch_panel, "Run a pipeline on a folder of images"),
+               ("HARMONY COMPILE", harmony_panel, "Save a Harmony archive as image files")]
+    for title, widget, tip in panels:
+        if layout.count():
+            layout.addWidget(pipeline.divider())  # a 1 pixel mid-grey line, seen in light and dark themes
+        header = QPushButton()
+        header.setCheckable(True)
+        header.setStyleSheet("text-align: left; font-weight: bold; padding: 5px;")
+        header.setToolTip(tip)
+        header.toggled.connect(partial(_show_panel, header, widget, title))
+        _show_panel(header, widget, title, False)
+        layout.addWidget(header)
+        layout.addWidget(widget.native)
+    layout.addStretch()  # keeps the panels at the top
+    scroll_area = QScrollArea()
+    scroll_area.setWidgetResizable(True)
+    scroll_area.setWidget(container)
+    scroll_area.setMinimumHeight(200)
+
+    # 10. events connected. A layer about to be added -> its scale and units fitted to the other layers' (µm or
+    # pixels), before it joins the layer list, where napari fits the view to it (fit_units_on_insert)
+    fit_units_on_insert(viewer)
+
+    # a tick box -> the settings that depend on it greyed out while it is off (Pad objects' Contact: Merge objects)
+    for step_type in STEP_TYPES:
+        pipeline.link_enabled(step_type.panel, step_type.enabled_by)
+
+    # Image dropdown changed -> Channel choices and limits
+    find_nuclei_widget.Image.changed.connect(partial(image_changed, find_nuclei_widget, size_to_image=True))
+    find_foci_widget.Image.changed.connect(partial(image_changed, find_foci_widget))
+
+    # layers added, removed or renamed -> dropdowns. Each layer's name event is connected as it is added (the layer
+    # list's own 'renamed' event only exists from napari 0.7)
+    viewer.layers.events.inserted.connect(update_dropdowns)
+    viewer.layers.events.removed.connect(update_dropdowns)
+    viewer.layers.events.inserted.connect(lambda event: event.value.events.name.connect(update_dropdowns))
+    # an Image or Objects choice -> the panel's button greyed out until it has one (update_buttons)
+    for panel, keys, _ in PANEL_CHOICES:
+        for key in keys:
+            panel[key].changed.connect(update_buttons)
+    update_dropdowns()  # nothing open yet: the buttons greyed out
+    # an image added -> its start (channel 0, middle z, first timepoint) and each channel's look; the channel slider
+    # moved -> that channel's look (group 14)
+    use_channel_looks(viewer)
+
+    # 11. the scroll area docked on the right
+    dock = viewer.window.add_dock_widget(scroll_area, area='right', name="Immersa")
+    # the dock starts as wide as its contents, which is narrow with the panels hidden. resizeDocks sets a starting
+    # width without fixing it (a minimum width would stop the user narrowing the dock)
+    dock.parentWidget().resizeDocks([dock], [PANEL_WIDTH], Qt.Orientation.Horizontal)
+    # 12. the finished window shown, before any image is opened (the group's description)
+    show_window(viewer, dock)
+
+    # 13. the images given opened, after the panels are docked: each image's 'inserted' event fills the dropdowns
+    for path in images:
+        viewer.open(path)
+
+    # 14. a timer of 0 runs once the event loop has started: after the window is drawn
+    QTimer.singleShot(0, partial(log_window, viewer))
+    if on_ready:
+        QTimer.singleShot(0, on_ready)
+    napari.run()
+
 def keep_depth_test(viewer):  # napari's depth test ('lequal') set again each time the canvas gets an OpenGL context
     """
     napari sets it once, when it makes the canvas. A context Qt makes after that starts with OpenGL's default, 'less',
@@ -3200,110 +3320,6 @@ def log_window(viewer):  # prints one line on the main window's state, for the l
           f"{box(window.frameGeometry())}; screen available {available}, scale {scale}; napari's saved size "
           f"{tuple(saved.window_size or ())}, position {tuple(saved.window_position or ())}, maximised "
           f"{saved.window_maximized}")
-
-def main(images=(), on_ready=None):  # starts Immersa: napari with the panels docked, the image files given opened
-    """
-    viewer, batch_panel and harmony_panel are module globals: the panels' functions use viewer (e.g. viewer.layers);
-    side_sliders keeps the SideSliders (or None) alive.
-    on_ready(): called once everything is made and the event loop has started (the immersa command closes its splash).
-    """
-    global viewer, batch_panel, harmony_panel, side_sliders
-    from qtpy.QtWidgets import QWidget, QVBoxLayout, QScrollArea, QPushButton
-    from qtpy.QtCore import Qt, QTimer
-
-    # 1-2. the numba functions compiled (in this thread) before the viewer opens; the faster contours put in place
-    warm_up_numba()
-    use_fast_contours()
-
-    # 3-5. napari's window, with its depth test kept, Immersa's icon and the side sliders
-    viewer = napari.Viewer(title="Immersa", show=False)  # shown once finished (show_window; the group's description)
-    keep_depth_test(viewer)
-    use_immersa_icon(viewer)
-    side_sliders = use_side_sliders(viewer)  # the z and timepoint sliders left of the image (group 13)
-
-    # 6. add and remove a tiny labels layer: napari's first labels layer loads ~0.3 s of modules, so this moves that
-    # wait off the first click. Done before the events are connected, so the widgets don't see it
-    _warm_layer = viewer.add_labels(np.zeros((1, 8, 8), dtype=np.uint16), name="warm-up")
-    _warm_layer.contour = 2
-    viewer.layers.remove(_warm_layer)
-    del _warm_layer
-
-    # 7. Batch analyse: .native is its Qt widget, as for the magicgui panels, so it is laid out the same way below
-    batch_panel = pipeline.BatchPanel(STEP_TYPES, PANEL_WIDTH, view_harmony_image, viewer.open)
-    # 8. Harmony compile: its output folder becomes Batch analyse's image folder once every file is written
-    harmony_panel = harmony.CompilePanel(batch_panel.set_image_folder, view_harmony_image)
-
-    # 9. the panels, one under the other with a divider between them, in a scroll area docked on the right. Each has
-    # a header button with its name: clicking it shows or hides the panel (_show_panel). All start hidden
-    container = QWidget()
-    layout = QVBoxLayout(container)
-    layout.setSpacing(10)
-    tips = {step_type.key: step_type.tooltip for step_type in STEP_TYPES}  # the analysis panels' (the pipeline's too)
-    for title, widget, tip in (("FIND NUCLEI", find_nuclei_widget, tips['find_nuclei']),
-                               ("FIND FOCI", find_foci_widget, tips['find_foci']),
-                               ("PAD OBJECTS", pad_objects_widget, tips['pad_objects']),
-                               ("BATCH ANALYSE", batch_panel, "Run a pipeline on a folder of images"),
-                               ("HARMONY COMPILE", harmony_panel, "Save a Harmony archive as image files")):
-        if layout.count():
-            layout.addWidget(pipeline.divider())  # a 1 pixel mid-grey line, seen in light and dark themes
-        header = QPushButton()
-        header.setCheckable(True)
-        header.setStyleSheet("text-align: left; font-weight: bold; padding: 5px;")
-        header.setToolTip(tip)
-        header.toggled.connect(partial(_show_panel, header, widget, title))
-        _show_panel(header, widget, title, False)
-        layout.addWidget(header)
-        layout.addWidget(widget.native)
-    layout.addStretch()  # keeps the panels at the top
-    scroll_area = QScrollArea()
-    scroll_area.setWidgetResizable(True)
-    scroll_area.setWidget(container)
-    scroll_area.setMinimumHeight(200)
-
-    # 10. events connected. A layer about to be added -> its scale and units fitted to the other layers' (µm or
-    # pixels), before it joins the layer list, where napari fits the view to it (fit_units_on_insert)
-    fit_units_on_insert(viewer)
-
-    # a tick box -> the settings that depend on it greyed out while it is off (Pad objects' Contact: Merge objects)
-    for step_type in STEP_TYPES:
-        pipeline.link_enabled(step_type.panel, step_type.enabled_by)
-
-    # Image dropdown changed -> Channel choices and limits
-    find_nuclei_widget.Image.changed.connect(partial(image_changed, find_nuclei_widget))
-    find_foci_widget.Image.changed.connect(partial(image_changed, find_foci_widget))
-
-    # layers added, removed or renamed -> dropdowns. Each layer's name event is connected as it is added (the layer
-    # list's own 'renamed' event only exists from napari 0.7)
-    viewer.layers.events.inserted.connect(update_dropdowns)
-    viewer.layers.events.removed.connect(update_dropdowns)
-    viewer.layers.events.inserted.connect(lambda event: event.value.events.name.connect(update_dropdowns))
-    # an Image or Objects choice -> the panel's button greyed out until it has one (update_buttons)
-    for panel, keys in ((find_nuclei_widget, ("Image",)), (find_foci_widget, ("Image", "Objects")),
-                        (pad_objects_widget, ("Objects",))):
-        for key in keys:
-            panel[key].changed.connect(update_buttons)
-    update_dropdowns()  # nothing open yet: the buttons greyed out
-    # an image added -> its start (channel 0, middle z, first timepoint) and each channel's look; the channel slider
-    # moved -> that channel's look (group 14)
-    use_channel_looks(viewer)
-
-    # 11. the scroll area docked on the right
-    dock = viewer.window.add_dock_widget(scroll_area, area='right', name="Immersa")
-    # the dock starts as wide as its contents, which is narrow with the panels hidden. resizeDocks sets a starting
-    # width without fixing it (a minimum width would stop the user narrowing the dock)
-    dock.parentWidget().resizeDocks([dock], [PANEL_WIDTH], Qt.Orientation.Horizontal)
-    # 12. the finished window shown, before any image is opened (the group's description)
-    show_window(viewer, dock)
-
-    # 13. the images given opened, after the panels are docked: each image's 'inserted' event fills the dropdowns
-    for path in images:
-        viewer.open(path)
-
-    # 14. a timer of 0 runs once the event loop has started: after the window is drawn
-    QTimer.singleShot(0, partial(log_window, viewer))
-    if on_ready:
-        QTimer.singleShot(0, on_ready)
-    napari.run()
 
 
 if __name__ == "__main__":  # python immersa.py [images], or napari immersa.py (napari's own arguments aren't images)
