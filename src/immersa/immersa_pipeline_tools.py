@@ -932,8 +932,8 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
 #   Run! click                   -> _run()
 #     1. read_pipeline, pipeline_problems                        again: the file may have changed since
 #     2. ticked:   ArchiveChoice.confirm_layout('analysed')      (no layout: a popup; Cancel: no run)
-#                  harmony.HarmonySource(folder chosen, layout)  => images, read (ArchiveError / LayoutError: message,
-#                                                                  no run)
+#                  harmony.HarmonySource(folder chosen, layout,  => images, read (ArchiveError / LayoutError: message,
+#                                        found)                    no run); found: the ArchiveChoice's, no search
 #        unticked: _show_folder(folder)                         => images, again (list_images; its label updated)
 #     3. make_output_folder(image or archive folder, pipeline, steps) => the run's output folder and file name suffix,
 #                                                                  the pipeline saved there (an error: message, no run)
@@ -1160,7 +1160,8 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
             if not self._archive.confirm_layout("analysed"):
                 return
             try:
-                source = harmony.HarmonySource(self._archive.source, self._archive.layout_path)
+                source = harmony.HarmonySource(self._archive.source, self._archive.layout_path,
+                                               found=self._archive.found)  # as found when chosen: no search
             except (harmony.ArchiveError, harmony.LayoutError) as error:
                 show_error(f"Batch analyse: {error}")
                 return

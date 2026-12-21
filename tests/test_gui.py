@@ -152,6 +152,14 @@ def app_axes(layer):  # an image layer's axes, as Immersa reads them (image_axes
     return immersa.image_axes(layer)
 
 
+def searched_for(app, monkeypatch):  # -> the folders find_archives is called on from now on (it still searches)
+    harmony, searches = app.pipeline.harmony, []
+    real = harmony.find_archives
+    monkeypatch.setattr(harmony, "find_archives", lambda folder, *args, **kwargs:
+                        searches.append(folder) or real(folder, *args, **kwargs))
+    return searches
+
+
 def need(app, *keys):  # skips the test if an earlier one didn't get far enough to leave these behind
     missing = [key for key in keys if key not in app.state]
     if missing:
@@ -1046,12 +1054,14 @@ def test_harmony_archive_options(app, harmony_archive, tmp_path):  # ticking, ch
     app.state["archive_chosen"] = True
 
 
-def test_harmony_archive_run(app, harmony_archive):  # the pipeline run on the archive's fields, against direct calls
+def test_harmony_archive_run(app, harmony_archive, monkeypatch):  # a run on the archive's fields, against direct calls
     need(app, "archive_chosen")
     batch = app.batch
     archive, _ = harmony_archive
+    searches = searched_for(app, monkeypatch)
     batch._threads.setValue(3)
     batch._run_button.click()
+    assert not searches  # the measurements found when the archive was chosen: no search on the main thread
     run = batch._run_window
     assert wait(300, lambda: not run._running and not run._saving), "run didn't finish"
     shot(run, "16_progress_harmony_done")
@@ -1278,7 +1288,9 @@ def test_harmony_compile(app, harmony_archive, monkeypatch, tmp_path):  # the ar
     assert panel.output_folder() == hs and panel._output_label.text() == hs
     assert panel._output_label.toolTip() == f"Compiled images are saved in {hs}"
     panel._threads.setValue(2)
+    searches = searched_for(app, monkeypatch)
     panel._compile_button.click()
+    assert not searches  # the measurements found when the archive was chosen: no search on the main thread
     run = panel._run_window
     assert not panel._compile_button.isEnabled() and panel._compile_button.text() == "Compiling..."
     assert wait(120, lambda: not run._running), "compile didn't finish"
@@ -1336,21 +1348,29 @@ def test_batch_on_compiled(app, harmony_archive):  # the pipeline run on the com
     assert [int(row[6]) for row in rows] == foci_counts(foci, nuclei).tolist() and rows[0][1] == "r03c01_Time_t2"
 
 
-def test_slow_archive_read(app, harmony_archive, monkeypatch):  # a slow read: progress shown; result taken by the timer
+def test_slow_archive_read(app, harmony_archive, monkeypatch):  # a slow search and read: progress; result by the timer
     need(app, "started")
     harmony, batch = app.pipeline.harmony, app.batch
-    real_read = harmony.read_archive
+    real_find, real_read = harmony.find_archives, harmony._read_measurements
 
-    def slow_read(folder, flatfield=False, progress=None):  # as a big archive on a network drive: on plate 2 of 3
+    def slow_find(folder, first=False, progress=None):  # as many folders on a network drive: 40 searched, 1 found
+        progress(40, 1)
+        time.sleep(1.5)
+        return real_find(folder, first)
+
+    def slow_read(found, flatfield=False, progress=None):  # as a big archive on a network drive: on plate 2 of 3
         progress(1, 3)
         time.sleep(1.5)
-        return real_read(folder, flatfield)
+        return real_read(found, flatfield)
 
-    monkeypatch.setattr(harmony, "read_archive", slow_read)
+    monkeypatch.setattr(harmony, "find_archives", slow_find)
+    monkeypatch.setattr(harmony, "_read_measurements", slow_read)
     choice = harmony.ArchiveChoice(batch.native, "Test", True)
     choice.choose(os.path.join(harmony_archive[0], "hs"))  # 'archive' in the text is not the folder's name
-    wait(1.0)
-    assert re.fullmatch(r"Reading archive\.\.\. plate 2 of 3, 1 s", choice.reading_text()), choice.reading_text()
+    wait(1.0)  # searching, in the same place as the reading after it
+    assert choice.reading_text() == "Searching for archives... 40 folders, 1 found, 1 s", choice.reading_text()
+    wait(1.5)
+    assert re.fullmatch(r"Reading archive\.\.\. plate 2 of 3, [23] s", choice.reading_text()), choice.reading_text()
     assert choice.reading and not choice.folder
     # nothing else happens in the app: the result is still taken in, by the timer
     assert wait(10, lambda: not choice.reading) and choice.folder == harmony_archive[0]

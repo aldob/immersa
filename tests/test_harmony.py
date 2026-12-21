@@ -468,12 +468,18 @@ def test_find_archives(harmony_archive, tmp_path):  # every archive down to 5 fo
     for skipped in (".hidden", "images"):  # hidden and images folders: not searched
         second_archive(harmony_archive, exp / skipped, "4")
     (exp / "notes.txt").write_text("files don't matter")
-    assert H.find_archives(str(exp)) == [str(deep / "e"), str(run), str(exp / "rep2")]  # path order
+    counts = []  # progress: (folders searched, archives found) as each folder is listed
+    assert H.find_archives(str(exp), progress=lambda *c: counts.append(c)) == [str(deep / "e"), str(run),
+                                                                             str(exp / "rep2")]  # path order
+    assert [n for n, _ in counts] == list(range(1, len(counts) + 1)) and counts[-1][1] == 3
     assert H.looks_like_archive(str(exp)) and H.archive_root(str(exp)) == str(exp)
     plates, warnings = H.read_archive(str(exp))
     assert [p.guid for p in plates] == e + sorted(p[0] for p in A.PLATES) + rep2  # archive, then GUID order
     assert [os.path.basename(p.archive) for p in plates] == ["e"] * 3 + ["run1"] * 3 + ["rep2"] * 3
     assert all("fewer than" in w for w in warnings)
+    measurements, notes = H._measurements(str(exp))  # as an ArchiveChoice keeps them: read again with no search
+    source = H.HarmonySource(str(exp), found=(measurements[:3], ["a note"]), flatfield=False)
+    assert [p.guid for p in source.plates] == e and source.warnings[0] == "a note"
     # the same measurements in two archives: read once, from the first (in path order), with a warning
     both = tmp_path / "both"
     os.makedirs(both)

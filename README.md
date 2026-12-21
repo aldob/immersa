@@ -132,10 +132,12 @@ is an image, read from the archive's planes. Leave it unticked for a folder of `
 (a folder that looks like an archive says to tick it). Ticking it puts the layout buttons in place of **View images**.
 Harmony 4.x archives are not supported.
 
-The archive is read in the background (the panel says `Reading archive...`, and napari keeps responding), then the panel
-shows the plates, wells and images the layout uses (`3 archives: ...` when several were found; hover over it for the
-folder). It is read only once: ticking, layouts and Run! reuse what was read while its `index.xml` is unchanged. A
-folder that isn't a usable archive is refused with the reasons, and the archive chosen before is kept.
+The archive is read in the background (the panel says `Searching for archives...` while the folders below the one chosen
+are searched, then `Reading archive...`, and napari keeps responding), then the panel shows the plates, wells and images
+the layout uses (`3 archives: ...` when several were found; hover over it for the folder). It is read only once:
+ticking, layouts and Run! reuse what was read while its `index.xml` is unchanged, and Run! doesn't search again, so a
+plate or archive added since is used once the folder is chosen again. A folder that isn't a usable archive is refused
+with the reasons, and the archive chosen before is kept.
 
 A plate whose `index.xml` is whole but has leftover data after its end (the file was written over a longer one without
 being cut to its new length, e.g. by a sync client or an interrupted copy) can't be read: `ParseError: not well-formed
