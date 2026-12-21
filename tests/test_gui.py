@@ -1406,6 +1406,30 @@ def test_damaged_index_popup(app, harmony_archive, tmp_path, monkeypatch):  # da
                            + "\u2022 and 2 more\n\nRepair them? The originals are kept as backups.")
 
 
+def test_output_folder(app, harmony_archive, tmp_path):  # Output folder: kept for its archive; another: its own folder
+    need(app, "started")
+    archive, other, chosen = harmony_archive[0], str(tmp_path / "other"), str(tmp_path / "out")
+    copy_metadata(archive, other)  # a second archive (its kw.txt and index files: enough to read it)
+    os.makedirs(chosen)
+    panel = app.pipeline.harmony.CompilePanel(lambda folder: None)
+
+    def choose(folder):  # Select archive, as its button does; waits for the read
+        panel._archive.choose(folder)
+        assert wait(10, lambda: not panel._archive.reading) and panel._archive.folder == folder
+
+    choose(archive)
+    assert panel.output_folder() == archive  # the archive's folder at first
+    Dialogs.folder = chosen
+    panel._output_button.click(); wait(0.1)
+    assert panel.output_folder() == chosen
+    choose(archive)  # the same archive again: the folder chosen kept
+    assert panel.output_folder() == chosen
+    choose(other)  # another archive: its own folder
+    assert panel.output_folder() == other and panel._output_label.text() == other
+    choose(archive)  # back to the first: its own folder, not the one chosen for it before
+    assert panel.output_folder() == archive and panel._output_label.text() == archive
+
+
 
 def test_side_sliders(app, tmp_path):  # z and timepoint sliders upright left of the image; channels' under it
     need(app, "started")

@@ -448,8 +448,7 @@ def test_harmony_source_not_an_archive(tmp_path):  # a folder with no Harmony 5.
 
 # ------------------------------------------------------------------------------------------------ finding archives
 def second_archive(harmony_archive, folder, mark):  # the archive's metadata (no planes), GUIDs starting mark -> GUIDs
-    from harmony_archive import copy_metadata
-    copy_metadata(harmony_archive[0], str(folder))
+    A.copy_metadata(harmony_archive[0], str(folder))
     for guid, *_ in A.PLATES:
         os.rename(folder / "hs" / guid, folder / "hs" / (mark + guid[1:]))  # (its kw.txt is found by its ending)
     return sorted(mark + guid[1:] for guid, *_ in A.PLATES)

@@ -127,16 +127,15 @@ Tick **Harmony archive** to analyse a Harmony 5.x archive (the folder holding `h
 Harmony) without compiling it first: **Select images** then chooses the archive folder, its `hs` folder or one
 measurement folder (one plate), or a folder with archives below it: every archive up to 5 folders down is found (e.g.
 `exp/rep1/run1/hs` and `exp/rep2/hs` from `exp`) and all of their plates are used together, so several experiments can
-be analysed at once. Archive folders themselves aren't searched further, nor are hidden folders. Each field of each
-well is an image, read from the archive's planes. Leave it unticked for a folder of `.tif` files, even one next to an archive (a
-folder that looks like an archive says to tick it). Ticking it puts the layout buttons in place of **View images**.
+be analysed at once. Archive folders themselves aren't searched further, nor are hidden folders. Each field of each well
+is an image, read from the archive's planes. Leave it unticked for a folder of `.tif` files, even one next to an archive
+(a folder that looks like an archive says to tick it). Ticking it puts the layout buttons in place of **View images**.
 Harmony 4.x archives are not supported.
 
-The archive is read in the background (the panel says `Reading archive...`, and napari keeps responding), then the
-panel shows the plates, wells and images the layout uses (`3 archives: ...` when several were found; hover over it
-for the folder). It is read only once:
-ticking, layouts and Run! reuse what was read while its `index.xml` is unchanged. A folder that isn't a usable archive
-is refused with the reasons, and the archive chosen before is kept.
+The archive is read in the background (the panel says `Reading archive...`, and napari keeps responding), then the panel
+shows the plates, wells and images the layout uses (`3 archives: ...` when several were found; hover over it for the
+folder). It is read only once: ticking, layouts and Run! reuse what was read while its `index.xml` is unchanged. A
+folder that isn't a usable archive is refused with the reasons, and the archive chosen before is kept.
 
 A plate whose `index.xml` is whole but has leftover data after its end (the file was written over a longer one without
 being cut to its new length, e.g. by a sync client or an interrupted copy) can't be read: `ParseError: not well-formed
@@ -151,9 +150,8 @@ found in two archives (a copy) is read once, with a warning.
 - Every plane is flatfield corrected as Harmony does, with the archive's profiles (a plate without them is read as
   it is, with a warning).
 - Without a layout, **Run!** asks before analysing every well with Harmony's names.
-- The tables go in `<folder chosen>/<pipeline name>/` (for an `hs` or measurement folder, the archive folder above
-  it). The run log starts with the archive, layout and
-  settings, and any mismatches with the archive's own counts.
+- The tables go in `<folder chosen>/<pipeline name>/` (for an `hs` or measurement folder, the archive folder above it).
+  The run log starts with the archive, layout and settings, and any mismatches with the archive's own counts.
 - The image files aren't checked until the run: planes missing from the archive are read as blank, and listed on
   that image's line in the progress window and run log, so you can exclude those wells and run again.
 
@@ -206,11 +204,11 @@ voxel size and plane times, written into the output folder and flatfield correct
    shows (hover for the full path).
 4. Set **Threads** (fields written at once) and click **Compile!**
 
-Files are named `<well name>_<plate name>_<n>.tiff`, as Batch analyse names an archive's images, so the tables of a
-run on compiled files match those of a run on the archive. Planes missing from the archive are written blank and
-listed in the progress window and the compile log (`harmony_compile_log_<date>_<time>.txt`, in the output folder).
-Once every file is written, the output folder becomes Batch analyse's image folder (Harmony archive is unticked). A compiled time series is analysed
-one timepoint at a time.
+Files are named `<well name>_<plate name>_<n>.tiff`, as Batch analyse names an archive's images, so the tables of a run
+on compiled files match those of a run on the archive. Planes missing from the archive are written blank and listed in
+the progress window and the compile log (`harmony_compile_log_<date>_<time>.txt`, in the output folder). Once every file
+is written, the output folder becomes Batch analyse's image folder (Harmony archive is unticked). A compiled time series
+is analysed one timepoint at a time.
 
 ## Output
 

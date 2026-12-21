@@ -2,14 +2,13 @@
 # Harmony archives for Immersa: reads Harmony 5.x archives (hs/<measurement GUID>/images/..., from PerkinElmer /
 # Revvity's Harmony software: one TIFF per plane) for two panels. Batch analyse (immersa_pipeline_tools.py, Harmony
 # archive ticked) analyses each field of each well as one (channel, z, y, x) image read straight from its planes;
-# Harmony compile (its panel is here, imported by immersa.py) writes each field as one OME-TIFF, (timepoint, channel,
-# z, y, x), into an output folder (the archive's folder unless another is chosen), for Batch analyse to analyse as
-# .tif files. Both name the fields as files
-# <well name>_<plate name>_<n>.tiff, so Batch analyse takes each well as a sample and each field as an image of it, and
-# both use the same layout window, layout file and summary window, each panel with its own archive and layout
-# (ArchiveChoice). A layout renames plates and wells and leaves wells out. Channels are the archive's, by name, in
-# ChannelID order; planes are always flatfield corrected with the archive's profiles. Harmony 4.x archives are not
-# read.
+# Harmony compile (its panel is here, imported by immersa.py) writes each field as one OME-TIFF, (timepoint, channel, z,
+# y, x), into an output folder (the archive's folder unless another is chosen), for Batch analyse to analyse as .tif
+# files. Both name the fields as files <well name>_<plate name>_<n>.tiff, so Batch analyse takes each well as a sample
+# and each field as an image of it, and both use the same layout window, layout file and summary window, each panel with
+# its own archive and layout (ArchiveChoice). A layout renames plates and wells and leaves wells out. Channels are the
+# archive's, by name, in ChannelID order; planes are always flatfield corrected with the archive's profiles. Harmony 4.x
+# archives are not read.
 #   Harmony compile panel: archive, layout, output folder, Compile!, Threads    -> in the main window's dock
 #   Layout window:         plates (left), the selected plates' wells (right)    -> layout .csv file; View image:
 #                                                                                  a field as an image in napari
@@ -107,18 +106,17 @@ from superqt import QElidingLabel  # a label that shortens its text with '...' t
 # The folder chosen may be an archive folder, its hs folder or one measurement folder (that archive, or that plate,
 # only), or a folder with archives below it (find_archives): its subfolders are searched down to ARCHIVE_DEPTH (5)
 # folders below it, e.g. choosing exp finds exp/rep1/run1/hs and exp/rep2/hs, and every archive found is read, as one
-# list of plates (in archive folder order, then GUID order), so several experiments can be compiled or analysed at
-# once. An archive folder found isn't searched further (its hs folder may hold 100,000+ files), nor are hidden folders
-# (names starting with '.'), images and flatfieldcorrection folders; files don't matter. A measurement found in two
-# places (a copied archive) is read once, with a warning. Each Plate keeps its archive folder and, from its kw.txt,
-# its EXPERIMENT (the archive folder's name if it has none), MAGNIFICATION and __IMAGEFILESIZE (the layout window
-# shows them). Reading
+# list of plates (in archive folder order, then GUID order), so several experiments can be compiled or analysed at once.
+# An archive folder found isn't searched further (its hs folder may hold 100,000+ files), nor are hidden folders (names
+# starting with '.'), images and flatfieldcorrection folders; files don't matter. A measurement found in two places (a
+# copied archive) is read once, with a warning. Each Plate keeps its archive folder and, from its kw.txt, its EXPERIMENT
+# (the archive folder's name if it has none), MAGNIFICATION and __IMAGEFILESIZE (the layout window shows them). Reading
 # index.xml means no file name is guessed, and each ChannelID is matched to its name directly. The index is read as a
 # stream, keeping only the values above and dropping each <Image> once read: a full 384-well plate (138,240 planes)
-# takes a few seconds and little memory. Each plane's file is taken to be where its URL says (relative to images/);
-# the files aren't listed or checked here (on a network drive, listing 100,000+ files can take minutes), but when a
-# field is read (group 4). A measurement's Plate is kept (the cache) while its kw.txt and index.xml are unchanged
-# (same size and modification time), so reading the archive again, e.g. at Compile! or Run!, takes no time.
+# takes a few seconds and little memory. Each plane's file is taken to be where its URL says (relative to images/); the
+# files aren't listed or checked here (on a network drive, listing 100,000+ files can take minutes), but when a field is
+# read (group 4). A measurement's Plate is kept (the cache) while its kw.txt and index.xml are unchanged (same size and
+# modification time), so reading the archive again, e.g. at Compile! or Run!, takes no time.
 # The index is compared with the kw.txt's counts and anything that doesn't match is returned as a warning (an
 # interrupted copy, or a measurement stopped early); nothing is changed. A measurement that can't be read is skipped
 # with a warning, so a folder with no usable measurement returns its reasons. An index.xml that is whole but has other
@@ -166,9 +164,9 @@ from superqt import QElidingLabel  # a label that shortens its text with '...' t
 
 HARMONY_4_NOTE = ("No Harmony 5.x measurements (folders holding a .kw.txt file and images/index.xml) were found in "
                   "'{folder}'. Choose an archive folder, its hs folder, a measurement folder, or a folder with "
-                  "archives up to 5 folders below it. Harmony 4.x archives are not supported.")
+                  "archives up to {depth} folders below it. Harmony 4.x archives are not supported.")
 ARCHIVE_DEPTH = 5  # how many folders below the folder chosen archives are looked for
-NOT_SEARCHED = ("images", "flatfieldcorrection")  # folders (lower case) never searched for archives: a measurement's
+NOT_SEARCHED = ("images", "flatfieldcorrection")  # a measurement's folders (lower case): never searched for archives
 INDEX_NAMES = ("index.xml", "Index.xml", "index.idx.xml", "Index.idx.xml")  # tried before listing the folder
 URL_SEPARATOR = re.compile(r"[\\/]")  # between the folders of a plane's URL in the index: / or \
 CHUNK = 1 << 20  # bytes read at a time when a damaged index.xml is checked or repaired
@@ -257,8 +255,8 @@ def find_archives(folder, first=False):  # folder chosen -> [archive folders fou
         for parent in level:
             try:
                 with os.scandir(parent) as entries:
-                    subfolders = sorted(entry.path for entry in entries if entry.is_dir()
-                                        and not entry.name.startswith(".") and entry.name.lower() not in NOT_SEARCHED)
+                    subfolders = [entry.path for entry in entries if entry.is_dir()
+                                  and not entry.name.startswith(".") and entry.name.lower() not in NOT_SEARCHED]
                 for subfolder in subfolders:
                     if os.path.isdir(os.path.join(subfolder, "hs")) or _is_measurement(subfolder):
                         found.append(subfolder)
@@ -280,7 +278,7 @@ def looks_like_archive(folder):  # whether a folder is, or has below it, an arch
 
 def _no_measurements(folder, warnings=()):  # message: no usable measurement in folder; the reasons, if warnings
     reasons = f" Measurements found but not used: {'; '.join(warnings)}." if warnings else ""
-    return HARMONY_4_NOTE.format(folder=folder) + reasons
+    return HARMONY_4_NOTE.format(folder=folder, depth=ARCHIVE_DEPTH) + reasons
 
 def _measurements(folder):  # -> (the measurement folders to read: each archive's in hs, or the one chosen; warnings)
     """
@@ -294,14 +292,13 @@ def _measurements(folder):  # -> (the measurement folders to read: each archive'
             measurements.append(archive)
             continue
         hs = os.path.join(archive, "hs")
-        try:
-            names = sorted(os.listdir(hs))
+        try:  # (folders from the listing itself: hs may also hold thousands of files, e.g. files compiled into it)
+            with os.scandir(hs) as entries:
+                measurements += sorted(entry.path for entry in entries if entry.is_dir())
         except OSError as error:
             if len(archives) == 1:
                 raise
             warnings.append(f"{hs} couldn't be read ({error}), so its plates are skipped")
-            continue
-        measurements += [os.path.join(hs, name) for name in names if os.path.isdir(os.path.join(hs, name))]
     return measurements, warnings
 
 def read_archive(folder, flatfield=False, progress=None):  # folder chosen -> ([Plate], warnings)
@@ -389,13 +386,13 @@ def _read_measurement(measurement):  # measurement folder -> (Plate or None, war
         if len(stack) > 1:
             voxel_size[2] = round(abs(stack[max(stack)] - stack[min(stack)]) / (max(stack) - min(stack)), 6)
     rows, columns = _plate_size(field_ids, details.get('PlateRows'), details.get('PlateColumns'))
+    archive = _archive_of(measurement)
     plate = Plate(guid=guid, name=name, images_dir=images_dir, images=images, time_offsets=time_offsets,
                   channel_ids=channel_ids, channel_names=names, wells=sorted(field_ids), field_ids=field_ids,
                   plane_ids=sorted({key[2] for key in images}), time_ids=sorted({key[4] for key in images}),
                   voxel_size=voxel_size, flatfield={}, rows=rows, columns=columns,
-                  measured=details.get('MeasurementStartTime', ""), archive=_archive_of(measurement),
-                  experiment=str(keywords.get('EXPERIMENT') or "").strip()
-                  or os.path.basename(_archive_of(measurement)),
+                  measured=details.get('MeasurementStartTime', ""), archive=archive,
+                  experiment=str(keywords.get('EXPERIMENT') or "").strip() or os.path.basename(archive),
                   magnification=_magnification(keywords.get('MAGNIFICATION')),
                   data_size=_whole(keywords.get('__IMAGEFILESIZE')), flatfield_texts=texts)
     warnings = []
@@ -1378,8 +1375,7 @@ def plate_details(plates):  # -> (experiment, magnification, fields, z, date and
     def shared(values, one, several):  # one(value) if every plate has the same, else several(sorted values)
         values = sorted(set(values))
         return one(values[0]) if len(values) == 1 else several(values)
-    experiments = sorted({p.experiment for p in plates})
-    items = [experiments[0] if len(experiments) == 1 else f"{len(experiments)} experiments"]
+    items = [shared([p.experiment for p in plates], str, lambda v: f"{len(v)} experiments")]
     magnifications = [p.magnification for p in plates if p.magnification]
     if magnifications:
         items.append(", ".join(f"{m}x" for m in sorted(set(magnifications), key=_number_first)))  # '20x, 63x'
@@ -2416,7 +2412,7 @@ class CompilePanel:  # the Harmony compile panel; .native is its Qt widget, as f
         self._edit.clicked.connect(self._archive.edit_layout)
         self._load.clicked.connect(self._archive.load_layout)
         self._layout_label = QElidingLabel()
-        self._output = None  # (archive folder, the output folder chosen for it): None until Output folder is used
+        self._output = None  # (archive folder, the output folder chosen for it); None: the archive's folder
         self._output_button = QPushButton("Output folder")
         self._output_button.setToolTip("Choose the folder the compiled images are saved in")
         self._output_button.clicked.connect(self._select_output)
@@ -2465,11 +2461,8 @@ class CompilePanel:  # the Harmony compile panel; .native is its Qt widget, as f
         self._output = (archive, os.path.normpath(folder))
         self._show_archive()
 
-    def output_folder(self):  # where Compile! writes: the folder chosen for this archive, else its folder; None: none
-        archive = self._archive.folder
-        if self._output and self._output[0] == archive:
-            return self._output[1]
-        return archive
+    def output_folder(self):  # where Compile! writes: the folder chosen with Output folder, else the archive's folder
+        return self._output[1] if self._output else self._archive.folder  # (None: no archive)
 
     def _show_archive(self):  # the archive's totals (or 'Reading ...'), the layout and the buttons, as they are now
         archive = self._archive
@@ -2486,6 +2479,8 @@ class CompilePanel:  # the Harmony compile panel; .native is its Qt widget, as f
             self._archive_label.setText("No archive chosen")
         self._layout_label.setText(archive.layout_text())
         self._layout_label.setToolTip(archive.layout_path or "")
+        if self._output and self._output[0] != archive.folder:  # another archive chosen: back to its own folder
+            self._output = None
         output = self.output_folder()
         self._output_label.setText(output or "The archive's folder")
         self._output_label.setToolTip(f"Compiled images are saved in {output}" if output else "")
