@@ -1366,14 +1366,15 @@ def size_text(size):  # bytes -> e.g. 34382691856 -> '34 GB': decimal units (as 
             return f"{size:.0f} {unit}"
         size /= 1000
 
-def plate_details(plates):  # -> (the plates' experiment, magnification, fields, z, channels, date and size; tooltip)
+def plate_details(plates):  # -> (experiment, magnification, fields, z, date and size; channels; tooltip)
     """
-    One line, each item the plates' value where they share it, else its range or count: e.g. 'exp1 · 63x · 2 fields ·
-    z=6 · HOECHST 33342, Alexa 488 · 2026-12-01 · 34 GB', or '2 experiments · 20x, 63x · 1-3 fields · ...' for plates
-    that differ. Experiment: the kw.txt's EXPERIMENT (else the archive folder's name); fields: the most a well has;
-    the date: MeasurementStartTime's; the size: the plates' image files in all (the kw.txt's __IMAGEFILESIZE).
-    Magnification, date and size are left out where no plate has one. The tooltip gives the whole line (the window
-    may cut it short), each experiment's archive folder and, for one plate, its full start time.
+    The first line's items are the plates' value where they share it, else its range or count: e.g. 'exp1 · 63x ·
+    2 fields · z=6 · 2026-12-01 · 34 GB', or '2 experiments · 20x, 63x · 1-3 fields · ...' for plates that differ.
+    The channels get a line of their own (they can be long): 'Channels: HOECHST 33342, Alexa 488', or 'Channels:
+    various' where the plates' differ. Experiment: the kw.txt's EXPERIMENT (else the archive folder's name); fields:
+    the most a well has; the date: MeasurementStartTime's; the size: the plates' image files in all (the kw.txt's
+    __IMAGEFILESIZE). Magnification, date and size are left out where no plate has one. The tooltip gives both lines
+    whole (the window may cut them short), each experiment's archive folder and, for one plate, its full start time.
     """
     def shared(values, one, several):  # one(value) if every plate has the same, else several(sorted values)
         values = sorted(set(values))
@@ -1385,8 +1386,8 @@ def plate_details(plates):  # -> (the plates' experiment, magnification, fields,
         items.append(", ".join(f"{m}x" for m in sorted(set(magnifications), key=_number_first)))  # '20x, 63x'
     items += [shared([max(len(f) for f in p.field_ids.values()) for p in plates], lambda n: plural(n, "field"),
                      lambda v: f"{v[0]}-{v[-1]} fields"),
-              shared([len(p.plane_ids) for p in plates], lambda n: f"z={n}", lambda v: f"z={v[0]}-{v[-1]}"),
-              shared([", ".join(p.channel_names) for p in plates], str, lambda v: "various channels")]
+              shared([len(p.plane_ids) for p in plates], lambda n: f"z={n}", lambda v: f"z={v[0]}-{v[-1]}")]
+    channels = "Channels: " + shared([", ".join(p.channel_names) for p in plates], str, lambda v: "various")
     dates = [p.measured[:10] for p in plates if p.measured]  # '2026-12-01T10:00:00.5+01:00' -> '2026-12-01'
     if dates:
         items.append(shared(dates, str, lambda v: f"{v[0]} to {v[-1]}"))
@@ -1395,10 +1396,10 @@ def plate_details(plates):  # -> (the plates' experiment, magnification, fields,
         items.append(size_text(sum(sizes)))
     folders = sorted({(p.experiment, p.archive) for p in plates})
     line = SEPARATOR.join(items)
-    tip = [line] + [f"Experiment {name}: {archive}" for name, archive in folders]  # the line too: cut short if narrow
+    tip = [line, channels] + [f"Experiment {name}: {archive}" for name, archive in folders]  # (lines cut if narrow)
     if len(plates) == 1 and plates[0].measured:
         tip.append(f"Imaged: {plates[0].measured}")
-    return line, "\n".join(tip)
+    return line, channels, "\n".join(tip)
 
 def _bold(text):  # a bold label: a column's title
     label = QLabel(text)
@@ -1656,8 +1657,8 @@ class LayoutWindow(QWidget):  # the layout window: plates (left), the selected p
         self._view_timer = QTimer(self)  # runs in the main thread: collects the reads' results
         self._view_timer.setInterval(250)
         self._view_timer.timeout.connect(self._poll_view)
-        # under the title: the selected plates' experiment, magnification, fields, z, channels, date and size
-        self._details = QElidingLabel()
+        # under the title: the selected plates' experiment, magnification, fields, z, date and size; then channels
+        self._details, self._channels = QElidingLabel(), QElidingLabel()
         title_row = QHBoxLayout()
         title_row.addWidget(self._title, 1)
         if on_view:
@@ -1699,6 +1700,7 @@ class LayoutWindow(QWidget):  # the layout window: plates (left), the selected p
         right_layout = QVBoxLayout(right)
         right_layout.addLayout(title_row)
         right_layout.addWidget(self._details)
+        right_layout.addWidget(self._channels)
         right_layout.addWidget(self._grid, 1)
         right_layout.addLayout(parts_row)
         right_layout.addLayout(bottom)
@@ -1796,9 +1798,11 @@ class LayoutWindow(QWidget):  # the layout window: plates (left), the selected p
         imaged = plural(len(self._grid.imaged), "well")
         self._title.setText(f"{next(iter(plate_names))}: {imaged} imaged" if len(self._plates) == 1
                             else f"{len(self._plates)} plates: {imaged} imaged")
-        details, tip = plate_details(self._plates)
+        details, channels, tip = plate_details(self._plates)
         self._details.setText(details)
+        self._channels.setText(channels)
         self._details.setToolTip(tip)
+        self._channels.setToolTip(tip)
         self._grid.update()
         selection, keys = self._grid.selection, self._keys()
         for i, box in enumerate(self._parts):
