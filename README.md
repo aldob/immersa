@@ -163,7 +163,7 @@ found in two archives (a copy) is read once, with a warning.
 plate's wells as a grid (rows A, B, ..., columns 1, 2, ...), with imaged wells filled in. Under the plate's name, one
 line gives its experiment (Harmony's `EXPERIMENT`, else the archive folder's name), magnification, fields per well,
 `z=` planes, imaging date and the size of its image files, and the line under it its channels (for several plates: the
-values they share, else ranges, and their total size; hover for both lines whole and the archive folders).
+values they share, else ranges, and their total size).
 
 - Select wells by clicking (Ctrl/Shift-click adds or removes), dragging across them, or clicking a row or column box
   (the corner box selects every well).

@@ -1366,15 +1366,14 @@ def size_text(size):  # bytes -> e.g. 34382691856 -> '34 GB': decimal units (as 
             return f"{size:.0f} {unit}"
         size /= 1000
 
-def plate_details(plates):  # -> (experiment, magnification, fields, z, date and size; channels; tooltip)
+def plate_details(plates):  # -> (experiment, magnification, fields, z, date and size as one line; channels)
     """
     The first line's items are the plates' value where they share it, else its range or count: e.g. 'exp1 · 63x ·
     2 fields · z=6 · 2026-12-01 · 34 GB', or '2 experiments · 20x, 63x · 1-3 fields · ...' for plates that differ.
     The channels get a line of their own (they can be long): 'Channels: HOECHST 33342, Alexa 488', or 'Channels:
     various' where the plates' differ. Experiment: the kw.txt's EXPERIMENT (else the archive folder's name); fields:
     the most a well has; the date: MeasurementStartTime's; the size: the plates' image files in all (the kw.txt's
-    __IMAGEFILESIZE). Magnification, date and size are left out where no plate has one. The tooltip gives both lines
-    whole (the window may cut them short), each experiment's archive folder and, for one plate, its full start time.
+    __IMAGEFILESIZE). Magnification, date and size are left out where no plate has one.
     """
     def shared(values, one, several):  # one(value) if every plate has the same, else several(sorted values)
         values = sorted(set(values))
@@ -1394,12 +1393,7 @@ def plate_details(plates):  # -> (experiment, magnification, fields, z, date and
     sizes = [p.data_size for p in plates if p.data_size is not None]
     if sizes:
         items.append(size_text(sum(sizes)))
-    folders = sorted({(p.experiment, p.archive) for p in plates})
-    line = SEPARATOR.join(items)
-    tip = [line, channels] + [f"Experiment {name}: {archive}" for name, archive in folders]  # (lines cut if narrow)
-    if len(plates) == 1 and plates[0].measured:
-        tip.append(f"Imaged: {plates[0].measured}")
-    return line, channels, "\n".join(tip)
+    return SEPARATOR.join(items), channels
 
 def _bold(text):  # a bold label: a column's title
     label = QLabel(text)
@@ -1798,11 +1792,9 @@ class LayoutWindow(QWidget):  # the layout window: plates (left), the selected p
         imaged = plural(len(self._grid.imaged), "well")
         self._title.setText(f"{next(iter(plate_names))}: {imaged} imaged" if len(self._plates) == 1
                             else f"{len(self._plates)} plates: {imaged} imaged")
-        details, channels, tip = plate_details(self._plates)
+        details, channels = plate_details(self._plates)
         self._details.setText(details)
         self._channels.setText(channels)
-        self._details.setToolTip(tip)
-        self._channels.setToolTip(tip)
         self._grid.update()
         selection, keys = self._grid.selection, self._keys()
         for i, box in enumerate(self._parts):

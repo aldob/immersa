@@ -491,23 +491,20 @@ def test_plate_details(plates):  # experiment, magnification, fields, z, channel
     by_name = {p.name: p for p in plates}
     plate_a = by_name["Plate A"]  # 12 files per field (2 channels x 6 planes), 6 fields
     assert (plate_a.experiment, plate_a.magnification, plate_a.data_size) == (A.EXPERIMENT, "63", 72 * A.FILE_SIZE)
-    text, channels, tip = H.plate_details([plate_a])
+    text, channels = H.plate_details([plate_a])
     assert text == f"{A.EXPERIMENT}  \u00b7  63x  \u00b7  2 fields  \u00b7  z=6  \u00b7  2026-12-01  \u00b7  43 MB"
     assert channels == "Channels: HOECHST 33342, Alexa 488"  # a line of their own
-    assert tip.startswith(f"{text}\n{channels}\nExperiment {A.EXPERIMENT}: ")
-    assert tip.endswith("Imaged: 2026-12-01T10:00:00")
     time = by_name["Time"]  # no EXPERIMENT, MAGNIFICATION or __IMAGEFILESIZE: the archive folder's name, the rest out
     assert (time.experiment, time.magnification, time.data_size) == ("archive", "", None)
     assert H.plate_details([time])[0].split(H.SEPARATOR) == ["archive", "1 field", "z=6"]
-    text, channels, _ = H.plate_details(plates)  # Plate B has 3 fields (36 files); sizes added up (Time's unknown)
+    text, channels = H.plate_details(plates)  # Plate B has 3 fields (36 files); sizes added up (Time's unknown)
     assert text.split(H.SEPARATOR) == ["2 experiments", "63x", "1-3 fields", "z=6", "2026-12-01 to 2026-12-02",
                                        "65 MB"]
     assert channels == "Channels: HOECHST 33342, Alexa 488"
     other = H.replace(time, plane_ids=[1], channel_names=["DAPI"], magnification="20", data_size=10 ** 12)
-    text, channels, tip = H.plate_details([plate_a, other])
+    text, channels = H.plate_details([plate_a, other])
     assert text.split(H.SEPARATOR) == ["2 experiments", "20x, 63x", "1-2 fields", "z=1-6", "2026-12-01", "1 TB"]
     assert channels == "Channels: various"
-    assert tip.count("Experiment ") == 2
     assert [H.size_text(n) for n in (0, 999, 999_600, 34382691856, 4.2e15)] == ["0 bytes", "999 bytes", "1 MB",
                                                                                "34 GB", "4200 TB"]
 
