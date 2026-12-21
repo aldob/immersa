@@ -16,16 +16,17 @@
 #   Progress window:       files written / total, time taken and left, bar, log -> OME-TIFF files and compile log
 #
 # OVERALL FLOW
-#   folder chosen in either panel --> ArchiveChoice.choose --[reading thread]--> read_archive --> the panel's archive
+#   folder chosen in either panel --> ArchiveChoice.choose --[reading thread]--> _measurements, _read_measurements
+#                                     --> the panel's archive: its plates, and the measurement folders found
 #   Edit layout click             --> LayoutWindow --[Save / Load]--> layout .csv ----> the panel's layout, summary
 #   View image Add click          --> field_image --[reading thread]--> read_field --> on_view: an image layer in
 #                                     napari's viewer (immersa.py's view_harmony_image)
 #   Load layout click             --> read_layout ------------------------------------> the panel's layout, summary
-#   Batch analyse Run! (ticked)   --> HarmonySource(archive, layout) --> BatchRun, which reads each image with
+#   Batch analyse Run! (ticked)   --> HarmonySource(archive, layout, found) --> BatchRun, which reads each image with
 #                                     HarmonySource.read on its worker threads
-#   Harmony compile Compile!      --> read_archive, read_layout, catalogue --> CompileRun --[worker threads]-->
-#                                     write_field for each field --> .tiff files in the output folder --> Batch
-#                                     analyse's image folder
+#   Harmony compile Compile!      --> _read_measurements(found), read_layout, catalogue, Overwrite popup --> CompileRun
+#                                     --[worker threads]--> write_field for each field --> .tiff files in the output
+#                                     folder --> Batch analyse's image folder
 #
 # CONTENTS
 #    1. ARCHIVE METADATA         reading an archive's plates, wells, fields, channels and planes, and their warnings
@@ -52,9 +53,9 @@
 #     looks_like_archive, thread_counts (the Threads both panels start at), memory_warning and ProgressWindow (both
 #     progress windows'), and what both files' windows share: FLAG_COLOUR, highlight_colour, header_style,
 #     header_button, clock_text and plural
-#   - widgets are only touched in the main (Qt) thread; the reading thread only reads an archive's metadata (and
-#     repairs damaged index files once the user agrees), the worker threads (Batch analyse's and the compile's) only
-#     read planes and write files, and the compile's log thread only writes its log
+#   - widgets are only touched in the main (Qt) thread; the reading thread only searches for archives and reads their
+#     metadata (and repairs damaged index files once the user agrees), the worker threads (Batch analyse's and the
+#     compile's) only read planes and write files, and the compile's log thread only writes its log
 #   - this file imports neither immersa.py nor immersa_pipeline_tools.py: the compile panel tells immersa.py where it
 #     wrote, and immersa.py hands that folder to Batch analyse
 
@@ -96,7 +97,8 @@ from superqt import QElidingLabel  # a label that shortens its text with '...' t
 # Reads what a Harmony 5.x archive holds, without reading any image or listing its image files. An archive folder
 # holds hs/, which holds a folder per measurement (a plate), named by its GUID. Each measurement folder holds:
 #   <GUID without its last section>.kw.txt   the measurement's keywords: a JSON object between a Version line and
-#                                            Timestamp / Checksum lines (OBJECTTYPE MEASUREMENT, PLATENAME, counts)
+#                                            Timestamp / Checksum lines (OBJECTTYPE MEASUREMENT, PLATENAME, EXPERIMENT,
+#                                            MAGNIFICATION, counts, __IMAGEFILESIZE)
 #   images/index.xml                         every plane saved: its file URL, Row, Col, FieldID, PlaneID, ChannelID,
 #                                            TimepointID, PositionZ and MeasurementTimeOffset; each channel's name
 #                                            and pixel size (in each <Image>, or once per channel in <Maps><Map>
@@ -105,19 +107,17 @@ from superqt import QElidingLabel  # a label that shortens its text with '...' t
 #   images/[<well folder>/]*.tiff            one TIFF per plane
 #   flatfieldcorrection/*.xml                each channel's flatfield profile (also in index.xml in some versions)
 # The folder chosen may be an archive folder, its hs folder or one measurement folder (that archive, or that plate,
-# only), or a folder with archives below it (find_archives): its subfolders are searched down to ARCHIVE_DEPTH (5)
-# folders below it, e.g. choosing exp finds exp/rep1/run1/hs and exp/rep2/hs, and every archive found is read, as one
-# list of plates (in archive folder order, then GUID order), so several experiments can be compiled or analysed at once.
-# An archive folder found isn't searched further (its hs folder may hold 100,000+ files), nor are hidden folders (names
-# starting with '.'), images and flatfieldcorrection folders; files don't matter. A measurement found in two places (a
-# copied archive) is read once, with a warning. Each Plate keeps its archive folder and, from its kw.txt, its EXPERIMENT
-# (the archive folder's name if it has none), MAGNIFICATION and __IMAGEFILESIZE (the layout window shows them). Reading
-# index.xml means no file name is guessed, and each ChannelID is matched to its name directly. The index is read as a
-# stream, keeping only the values above and dropping each <Image> once read: a full 384-well plate (138,240 planes)
-# takes a few seconds and little memory. Each plane's file is taken to be where its URL says (relative to images/); the
-# files aren't listed or checked here (on a network drive, listing 100,000+ files can take minutes), but when a field is
-# read (group 4). A measurement's Plate is kept (the cache) while its kw.txt and index.xml are unchanged (same size and
-# modification time), so reading the archive again, e.g. at Compile! or Run!, takes no time.
+# only), or a folder with archives below it, e.g. exp for exp/rep1/run1/hs and exp/rep2/hs: every archive found down to
+# ARCHIVE_DEPTH folders below it (find_archives) is read, as one list of plates, so several experiments can be compiled
+# or analysed at once. The search doesn't go into an archive folder (its hs folder may hold 100,000+ files); on a
+# network drive it can still take a while, so the panels run it in their reading thread, with its progress
+# (ArchiveChoice, group 6). Reading index.xml means no file name is guessed, and each ChannelID is matched to its name
+# directly. The index is read as a stream, keeping only the values above and dropping each <Image> once read: a full
+# 384-well plate (138,240 planes) takes a few seconds and little memory. Each plane's file is taken to be where its URL
+# says (relative to images/); the files aren't listed or checked here (on a network drive, listing 100,000+ files can
+# take minutes), but when a field is read (group 4). A measurement's Plate is kept (the cache) while its kw.txt and
+# index.xml are unchanged (same size and modification time), so reading the archive again, e.g. at Compile! or Run!,
+# takes no time.
 # The index is compared with the kw.txt's counts and anything that doesn't match is returned as a warning (an
 # interrupted copy, or a measurement stopped early); nothing is changed. A measurement that can't be read is skipped
 # with a warning, so a folder with no usable measurement returns its reasons. An index.xml that is whole but has other
@@ -136,10 +136,12 @@ from superqt import QElidingLabel  # a label that shortens its text with '...' t
 #     1. _measurements(folder, searching)              => the measurement folders: the one chosen, or those in the hs
 #                                                         folder of each archive found; warnings (an ArchiveChoice
 #                                                         keeps them: Compile! and Run! start at step 2)
-#          |- find_archives, _is_measurement              the archives found (searching: folders searched, archives
-#                                                         found); whether a folder is a measurement
-#     2. _read_measurements(those, flatfield, progress): for each measurement folder, in archive and then name order
-#        (a GUID read before: skipped, a warning):
+#          |- find_archives(folder, searching)            the archive folders found, in path order (searching: folders
+#                                                         searched, archives found)
+#               |- _is_measurement                        whether a folder is a measurement (one outside an hs folder
+#                                                         counts as an archive)
+#     2. _read_measurements(measurement folders, warnings, flatfield, progress), for each measurement folder, in
+#        archive and then name order (a GUID read before: skipped, a warning):
 #        _read_measurement(measurement folder)         => Plate (None if it can't be used), warnings
 #          a. _read_kw(measurement folder)                the kw.txt's keywords (not a measurement: skipped)
 #          b. _find_index(images folder)                  images/index.xml, without listing the folder (none: skipped)
@@ -147,25 +149,29 @@ from superqt import QElidingLabel  # a label that shortens its text with '...' t
 #          d. _read_index(index)                          planes, channels, z positions, time offsets, plate details,
 #                                                         flatfield texts (|- _to_um, _to_seconds: units)
 #             bad xml: _document_end(index)               whole but with data after its end: a DamagedIndex warning
-#          e. channel names, wells, fields, planes, timepoints, voxel size; plate size (_plate_size) => Plate
+#          e. channel names, wells, fields, planes, timepoints, voxel size; plate size (_plate_size); archive
+#             folder (_archive_of), experiment, magnification (_magnification), image files' size => Plate
 #          f. _cross_check(keywords, plate)               warnings
 #        only if flatfield: _flatfield_profiles(measurement folder, plate) => a copy of the Plate with its profiles
 #          |- _flatfield_texts                            profile text by ChannelID: flatfieldcorrection folder, else
 #               |- _extract_flatfield_profiles            the index's (kept from step d)
 #          |- _parse_flatfield_profile, _parse_profile_text   Harmony's {Key: value, ...} text, read recursively
 #   => [Plate] in archive and GUID order, warnings
-# FLOW (separate helpers; "=>" is what each returns)
-#   find_archives(folder)                              => the archive folders it is, or has down to ARCHIVE_DEPTH below
-#     |- _is_measurement                                  a measurement folder (one on its own counts as an archive)
+# FLOW (separate helpers, not one chain; "=>" is what each returns)
 #   archive_root(folder)                               => the folder files and tables go in by default: the archive
 #                                                         folder of an hs or measurement folder chosen, else the folder
-#     |- _archive_of                                      a measurement's archive folder (each Plate's archive too)
+#                                                         called by ArchiveChoice._finish and HarmonySource
+#     |- _archive_of                                      a measurement's archive folder
 #   looks_like_archive(folder)                         => whether it is, or leads down single subfolders to, an
-#                                                         archive: Batch analyse's hint (no search)
+#                                                         archive (no search)
+#                                                         called by immersa_pipeline_tools.py's BatchPanel._show_folder
 #   repair_index(DamagedIndex)                         => the original's new path; the index.xml cut at its end,
-#                                                         checked with _read_index (ArchiveChoice's reading thread)
+#                                                         checked with _read_index
+#                                                         called by ArchiveChoice._read (its reading thread)
 #   _no_measurements(folder, warnings)                 => the message for a folder with no usable measurement, with
 #                                                         the reasons (the warnings) for any found but not usable
+#                                                         called by ArchiveChoice._finish, HarmonySource and
+#                                                         CompilePanel._compile
 
 HARMONY_4_NOTE = ("No Harmony 5.x measurements (folders holding a .kw.txt file and images/index.xml) were found in "
                   "'{folder}'. Choose an archive folder, its hs folder, a measurement folder, or a folder with "
@@ -196,7 +202,7 @@ class Plate:  # one measurement (plate) of an archive, as its kw.txt and images/
     rows: int              # the plate's rows (A, B, ...) and columns (1, 2, ...): its size, not only its wells'
     columns: int
     measured: str = ""     # MeasurementStartTime as the index gives it ('' if it has none)
-    archive: str = ""      # the archive folder it is in (the folder holding hs)
+    archive: str = ""      # the archive folder it is in (_archive_of its measurement folder)
     experiment: str = ""   # the kw.txt's EXPERIMENT (the archive folder's name if it has none)
     magnification: str = ""  # the kw.txt's MAGNIFICATION, e.g. '63' ('' if it has none)
     data_size: int = None  # the kw.txt's __IMAGEFILESIZE: bytes of its image files (None if it has none)
@@ -219,7 +225,7 @@ def _is_measurement(folder):  # whether a folder is a measurement: an images fol
         return False
     return any(name.endswith(".kw.txt") for name in os.listdir(folder))
 
-def _archive_of(measurement):  # a measurement folder -> its archive folder: the folder holding hs (else its own)
+def _archive_of(measurement):  # a measurement folder -> its archive folder: the one holding its hs (else its folder)
     hs = os.path.dirname(os.path.normpath(measurement))
     return os.path.dirname(hs) if os.path.basename(hs).lower() == "hs" else hs
 
@@ -239,14 +245,12 @@ def archive_root(folder):  # folder chosen -> the folder compiled files and Batc
 
 def find_archives(folder, progress=None):  # folder chosen -> [archive folders found], in path order
     """
-    The folder chosen may be an archive folder (holding hs), its hs folder or one measurement folder: that archive (or
-    measurement) only. Else its subfolders, theirs and so on down to ARCHIVE_DEPTH folders below it are searched, a
-    level at a time: a folder holding hs is an archive, and isn't searched itself (its hs folder holds every plane,
-    often on a network drive); a measurement folder not in an hs folder is taken as an archive of one measurement,
-    and isn't searched either. Hidden folders (names starting with '.') and NOT_SEARCHED folders are never searched. A
-    folder below the one chosen that can't be listed is skipped. progress: progress(folders searched, archives found),
-    called as each folder is listed (from the thread searching).
-    Raises OSError if the folder chosen can't be listed.
+    An archive folder (holding hs), its hs folder or one measurement folder chosen: that archive (or measurement) only.
+    Else its subfolders, theirs and so on are searched a level at a time, down to ARCHIVE_DEPTH folders below it. A
+    folder holding hs is an archive; so is a measurement folder outside an hs folder (an archive of one measurement).
+    Neither is searched further, nor are hidden folders (names starting with '.') and NOT_SEARCHED folders; a folder
+    below the one chosen that can't be listed is skipped. progress: progress(folders searched, archives found), called
+    as each folder is listed (from the thread searching). Raises OSError if the folder chosen can't be listed.
     """
     folder = os.path.normpath(folder)
     if os.path.isdir(os.path.join(folder, "hs")):
@@ -279,10 +283,10 @@ def find_archives(folder, progress=None):  # folder chosen -> [archive folders f
 
 def looks_like_archive(folder):  # whether a folder is, or leads to, an archive: Batch analyse's hint (no search)
     """
-    The folder is an archive, hs or measurement folder, or leads to one down a chain of folders each its parent's only
-    subfolder (hidden folders don't count), up to ARCHIVE_DEPTH below it, as before archives were searched for: it
-    stops at a folder with no subfolder or several, so Batch analyse can ask it on the main thread. (Ticking Harmony
-    archive searches every subfolder, in the background: find_archives.)
+    True if the folder is an archive, hs or measurement folder, or leads to one down a chain of folders each its
+    parent's only subfolder (hidden folders don't count), up to ARCHIVE_DEPTH below it. It stops at a folder with no
+    subfolder or several, so it is quick enough for Batch analyse to ask on the main thread; ticking Harmony archive
+    searches every subfolder (find_archives), in the reading thread. False if a folder can't be listed.
     """
     folder = os.path.normpath(folder)
     if os.path.basename(folder).lower() == "hs":
@@ -346,12 +350,12 @@ def read_archive(folder, flatfield=False, progress=None, searching=None):  # fol
 
 def _read_measurements(found, flatfield=False, progress=None):  # (measurement folders, warnings) -> ([Plate], warnings)
     """
-    found: _measurements' result, kept by an ArchiveChoice so that Compile! and Run! read the measurements found when
-    the archive was chosen again without searching for them; its warnings come first. As read_archive otherwise.
+    found: _measurements' result (an ArchiveChoice's .found). Its warnings come first in those returned; flatfield,
+    progress and what is returned are as read_archive's.
     """
     measurements, warnings = found
     plates, warnings = [], list(warnings)
-    seen = {}  # GUID -> the measurement folder read for it: a copy of an archive's measurement elsewhere is skipped
+    seen = {}  # GUID -> the measurement folder read for it: a copy elsewhere is skipped (layouts know plates by GUID)
     for i, measurement in enumerate(measurements):
         if progress:
             progress(i, len(measurements))
@@ -985,7 +989,7 @@ def _layout_or_default(path, plates):  # -> (Layout, warnings): the layout file'
 #        _field(plate, well, field, timepoints, name, profiles) => Field: planes and time offsets looked up by
 #                                                  (well, field, plane, channel, timepoint)
 #   => [Field], in plate, well, field and timepoint order
-# FLOW (separate helpers; "=>" is what each returns)
+# FLOW (separate helpers, not one chain; "=>" is what each returns)
 #   viewable_fields(plates, layout, plate, wells) => [(label, image name, tooltip, excluded, well, field)] of the
 #                                                  wells' fields
 #                                                  called by the layout window's View image (group 5)
@@ -1271,6 +1275,8 @@ def flatfield_correction(image, maps):  # 2D plane -> flatfield corrected plane 
 #     in napari's theme colour for the current layer; excluded wells in red, or ringed in red when excluded on some of
 #     the selected plates only. Hovering over a well shows its name ('various names' if the plates' differ) and on how
 #     many plates it was imaged.
+#     Above the grid, under the title, two lines give the selected plates' details (plate_details), the second their
+#     channels, which can be long; each is cut short with '...' where the window is too narrow.
 #     Under the grid, Well name has NAME_PARTS boxes: each shows the part the selected wells share on the selected
 #     plates ('various' if they differ); typing in a box and pressing Enter (or leaving it) sets that part for every
 #     selected well on every selected plate that imaged it (_keys), and leaves the other parts as they are. So one part
@@ -1312,7 +1318,9 @@ def flatfield_correction(image, maps):  # 2D plane -> flatfield corrected plane 
 #                                                                        selected plates left out or put back
 #                                    |- _keys(every=True)               (GUID, well) of those wells
 #   Close click                 -> close()                            => the window hidden, as it is
-#   any change                  -> _refresh()                         => headers, grid, name boxes, Exclude, counts
+#   any change                  -> _refresh()                         => headers, details, grid, name boxes, Exclude,
+#                                                                        counts
+#                                    |- plate_details                   the details lines under the title
 #                                    |- layout_totals                   plates, wells and images used
 #                                    |- _refresh_view                   View image's list and Add
 #                                         |- viewable_fields               the selected wells' images: labels, names
@@ -1402,12 +1410,11 @@ def size_text(size):  # bytes -> e.g. 34382691856 -> '34 GB': decimal units (as 
 
 def plate_details(plates):  # -> (experiment, magnification, fields, z, date and size as one line; channels)
     """
-    The first line's items are the plates' value where they share it, else its range or count: e.g. 'exp1 · 63x ·
-    2 fields · z=6 · 2026-12-01 · 34 GB', or '2 experiments · 20x, 63x · 1-3 fields · ...' for plates that differ.
-    The channels get a line of their own (they can be long): 'Channels: HOECHST 33342, Alexa 488', or 'Channels:
-    various' where the plates' differ. Experiment: the kw.txt's EXPERIMENT (else the archive folder's name); fields:
-    the most a well has; the date: MeasurementStartTime's; the size: the plates' image files in all (the kw.txt's
-    __IMAGEFILESIZE). Magnification, date and size are left out where no plate has one.
+    The first line's items are the plates' value where they share it, else its range or count: e.g. 'exp1 · 63x · 2
+    fields · z=6 · 2026-12-01 · 34 GB', or '2 experiments · 20x, 63x · 1-3 fields · ...' for plates that differ. The
+    second line: 'Channels: HOECHST 33342, Alexa 488', or 'Channels: various' where the plates' differ. Fields: the most
+    a well has; the date: measured's, to the day; the size: the data_size of the plates that have one, added up.
+    Magnification, date and size are left out where no plate has one.
     """
     def shared(values, one, several):  # one(value) if every plate has the same, else several(sorted values)
         values = sorted(set(values))
@@ -1805,7 +1812,7 @@ class LayoutWindow(QWidget):  # the layout window: plates (left), the selected p
         return {(p.guid, well) for p in self._plates for well in (wells or (p.wells if every else ()))
                 if well in p.field_ids}
 
-    def _refresh(self):  # after any change: plate headers, grid, name boxes, Exclude and counts as they are now
+    def _refresh(self):  # after any change: plate headers, details, grid, name boxes, Exclude, counts as they are now
         names = [self._layout.plate_names.get(plate.guid, plate.name) for plate in self.plates]
         for (header, plate), name in zip(self._plate_headers, names):
             all_out = all((plate.guid, well) in self._layout.excluded for well in plate.wells)
@@ -1960,12 +1967,11 @@ class SummaryWindow(QWidget):  # each plate name and well name of a layout, with
 ###   6. CHOOSING AN ARCHIVE                                                                                         ###
 ###                                                                                                                  ###
 ########################################################################################################################
-# What a panel needs for its archive, kept here so the panel itself only holds its widgets (ArchiveChoice). choose reads
-# the folder in a background thread, so napari keeps responding (an archive is read once: read_archive keeps each
-# measurement until its files change); meanwhile `reading` holds the folder, and the panel shows reading_text
-# ('Searching for archives... 120 folders, 2 found, 3 s' while the folders below it are searched, then 'Reading
-# archive... plate 2 of 5, 12 s', updated as it goes: the first read of a big archive on a network drive can take
-# minutes; no folder name, which could hide the progress) and keeps its buttons that need the archive disabled. The
+# What a panel needs for its archive, kept here so the panel itself only holds its widgets (ArchiveChoice). choose
+# searches and reads the folder in a background thread, so napari keeps responding (each measurement is read once: group
+# 1's cache keeps it until its files change); meanwhile `reading` holds the folder, and the panel shows reading_text
+# (the search's progress, then the reading's, updated as it goes: the first read of a big archive on a network drive can
+# take minutes; no folder name, which could hide the progress) and keeps its buttons that need the archive disabled. The
 # measurement folders found are kept (found), so Compile! and Run! read them again without searching (on the main
 # thread, where a search of a big folder on a network drive would freeze the window): a plate or archive added since is
 # used once the folder is chosen again. Once read, the panel shows totals_text ('3 plates, 6 wells, 11 images': what the
@@ -1979,13 +1985,13 @@ class SummaryWindow(QWidget):  # each plate name and well name of a layout, with
 # to repair those files: Repair reads the folder again, repairing them first in the reading thread (the panel says
 # 'Repairing index files...'), and a file that can't be repaired is said in a warning, not asked about again; Cancel
 # goes on without those plates, as for any other measurement that can't be read.
-# The layout is a file (layout_path, with its Layout kept as layout): Edit layout shows the layout window (group 5)
-# for the archive, made once per archive and starting from the layout in use (if any); its Save and Load, and
-# Load layout, make the file the layout, show the summary window, and send changed. Each time the archive, the reading
-# or the layout changes (and every 250 ms while reading), changed is sent, for the panel to update its labels and
-# buttons. All but the reading thread's work run in the main (Qt) thread: the reading thread only reads (and repairs
-# index files after Repair), and leaves its result in a queue that a timer of the main thread empties every 250 ms (as
-# Batch analyse's progress window does).
+# The layout is a file (layout_path, with its Layout kept as layout): Edit layout shows the layout window (group 5) for
+# the archive, made once per archive and starting from the layout in use (if any); its Save and Load, and Load layout,
+# make the file the layout, show the summary window, and send changed. Each time the archive, the reading or the layout
+# changes (and every 250 ms while reading), changed is sent, for the panel to update its labels and buttons. All but the
+# reading thread's work run in the main (Qt) thread: the reading thread only searches and reads (and repairs index files
+# after Repair), and leaves its result in a queue that a timer of the main thread empties every 250 ms (as Batch
+# analyse's progress window does).
 # The result isn't handed back through a Qt signal from the reading thread: such a signal isn't delivered reliably on
 # every system while napari is idle, which left the layout buttons greyed until some other event came.
 #
@@ -1993,25 +1999,26 @@ class SummaryWindow(QWidget):  # each plate name and well name of a layout, with
 #   panel: folder chosen  -> choose(folder)                => reading set; the timer started; changed
 #     reading thread: _read(read number, folder, repairs)  => (read number, folder, result) put in the queue
 #       |- repair_index (group 1), for each of repairs        (after Repair; a failure is a warning)
-#       |- _measurements(folder, progress)                    the measurement folders found, warnings: found
+#       |- _measurements(folder, progress) (group 1)          the measurement folders found, warnings: found
 #            |- _set_progress('search')                       folders searched and archives found, for reading_text
-#       |- _read_measurements(found, progress)                plates, warnings (OSError: a message)
+#       |- _read_measurements(found, progress) (group 1)      plates, warnings (an OSError in either: a message)
 #            |- _set_progress('read')                         measurements read so far, for reading_text
-#     every 250 ms: _poll()                                => changed while reading (reading_text); the timer
-#                                                             stopped once the read has ended
-#     _finish(read number, folder, result), from _poll     (dropped unless the latest read)
+#     every 250 ms: _poll()                                => changed while reading (reading_text); the timer stopped
+#                                                             once the read has ended
+#     _finish(read number, folder, result), from _poll        (dropped unless the latest read)
 #       DamagedIndex warnings (not after a repair): _ask_repair => popup; Repair: choose(folder, repairs), done
-#       usable: the archive, its plates and warnings (shown); another archive: _clear_layout()
+#       usable: its archive_root, plates, warnings (shown) and found; other plates than before: _clear_layout()
 #       not usable: refused; error with the reasons; the archive before kept
 #       => reading cleared; changed
-#   panel: Edit layout    -> edit_layout()               => LayoutWindow(plates, layout, ...) shown (made once)
+#   panel: Edit layout    -> edit_layout()                 => LayoutWindow(plates, layout, ...) shown (made once)
 #   layout window Save / Load -> _layout_chosen(path, layout)
 #   panel: Load layout    -> load_layout()
-#     1. _load_layout_file (group 5)                       (LayoutError: message, nothing changed; warnings shown)
+#     1. _load_layout_file (group 5)                          (LayoutError: message, nothing changed; warnings shown)
 #     2. the layout window shows it; _layout_chosen(path, layout)
 #   _layout_chosen(path, layout)                           => layout_path, layout; SummaryWindow shown; changed
-#   panel: Compile! / Run! -> confirm_layout(action)        => no layout: a popup asks whether to go on with every well
-#                             (then the panel reads layout_path again: _layout_or_default, group 2)
+#   panel: Compile! / Run! -> confirm_layout(action)       => no layout: a popup asks whether to go on with every
+#                                                             well (then the panel reads layout_path again:
+#                                                             _layout_or_default, group 2)
 
 REPAIRS_LISTED = 10  # damaged index files listed by name in the repair popup (the rest counted)
 
@@ -2090,14 +2097,15 @@ class ArchiveChoice(QObject):  # a panel's archive: read in the background, its 
                 break
             self._finish(number, folder, result)
         if self.reading:
-            self.changed.emit()  # the time and plates in reading_text
+            self.changed.emit()  # the time and counts in reading_text
         else:
             self._timer.stop()
 
-    def reading_text(self):  # 'Reading archive... plate 2 of 5, 12 s' while reading; '' when not
+    def reading_text(self):  # the read's progress for the panel, by its stage; '' when not reading
         """
-        Before it, 'Searching for archives... 120 folders, 2 found, 3 s' while folders below the one chosen are searched
-        (none for an archive, hs or measurement folder), and after Repair, 'Repairing index files... 3 s'.
+        After Repair, 'Repairing index files... 3 s'; while the folders below the one chosen are searched (none are for
+        an archive, hs or measurement folder), 'Searching for archives... 120 folders, 2 found, 3 s'; then 'Reading
+        archive... plate 2 of 5, 12 s' (no plate count for one measurement).
         """
         if not self.reading:
             return ""
@@ -2234,19 +2242,20 @@ class ArchiveChoice(QObject):  # a panel's archive: read in the background, its 
 # key read uses to find the field. read gives the field's (channel, z, y, x) stack, read from its planes, so a run's
 # tables are the same as those of a run on the compiled files, and a note for any planes not found (read as blank),
 # for the run window to log with that image. The measurements found when the archive was chosen are read again (no
-# search; quick: read_archive keeps each while its files are unchanged) and the layout file read again, as either may
-# have changed.
+# search; quick: group 1's cache keeps each while its files are unchanged) and the layout file read again, as either
+# may have changed.
 #
-# FLOW (in call order; called by the Batch analyse panel at Select images and Run!)
-#   HarmonySource(folder, layout file, flatfield, found)
+# FLOW (in call order; called by the Batch analyse panel at Run!)
+#   HarmonySource(folder chosen, layout file, flatfield, found)
 #     1. archive_root(folder)                           => the folder its tables go in
-#     2. _read_measurements(found, flatfield)           => plates, warnings (none: ArchiveError, with the reasons)
-#                                                          (found None: _measurements(folder), searched now)
-#     3. _layout_or_default(file, plates)                => layout, warnings (LayoutError)
-#     4. catalogue(plates, layout, flatfield, split_timepoints) => fields; a path for each
+#     2. only if found is None (not given by a panel):
+#        _measurements(folder) (group 1)                => found: the measurement folders, warnings (searched now)
+#     3. _read_measurements(found, flatfield)           => plates, warnings (none: ArchiveError, with the reasons)
+#     4. _layout_or_default(file, plates)               => layout, warnings (LayoutError)
+#     5. catalogue(plates, layout, flatfield, split_timepoints) => fields; a path for each
 #   => .images (paths, in catalogue order), .notes (lines for the run log), .warnings
-#   HarmonySource.read(path)                          => one field's (channel, z, y, x) stack, notes (worker threads)
-#     |- read_field                                      its planes, flatfield corrected if on; planes not found
+#   HarmonySource.read(path)                            => one field's (channel, z, y, x) stack, notes (worker threads)
+#     |- read_field                                        its planes, flatfield corrected if on; planes not found
 
 class ArchiveError(Exception):  # an archive that can't be read, or has no Harmony 5.x measurement; for the user
     pass
@@ -2352,13 +2361,13 @@ def _ome_metadata(field):  # Field -> tifffile's OME metadata for its (timepoint
 ###   9. HARMONY COMPILE PANEL                                                                                       ###
 ###                                                                                                                  ###
 ########################################################################################################################
-# The panel in the main window's dock, under Batch analyse: Select archive, with the plates, wells and images the
-# layout uses written underneath (the images: the files Compile! writes; 'Reading archive...' while it is read; the
-# folder in the label's tooltip); Edit layout and Load layout, with the layout file underneath; Output folder, with
-# the folder the files are written into beside it (right-aligned, cut short on its left with '...' where it doesn't
+# The panel in the main window's dock, under Batch analyse: Select archive, with the plates, wells and images the layout
+# uses written underneath (the images: the files Compile! writes; the search's and the reading's progress while it is
+# read; the folder in the label's tooltip); Edit layout and Load layout, with the layout file underneath; Output folder,
+# with the folder the files are written into beside it (right-aligned, cut short on its left with '...' where it doesn't
 # fit, so the folder's own name always shows; the full path in its tooltip); then Compile! and Threads. Each plane is
-# always flatfield corrected with its channel's profile from the archive (a plate with none is written as it is, with
-# a warning). The archive, its reading in the background, its layout and the layout and summary windows are an
+# always flatfield corrected with its channel's profile from the archive (a plate with none is written as it is, with a
+# warning). The archive, its reading in the background, its layout and the layout and summary windows are an
 # ArchiveChoice's (group 6): the panel holds only its widgets, kept up to date by _show_archive each time the
 # ArchiveChoice sends changed. The layout buttons, Output folder and Compile! are enabled once an archive is read (not
 # while a compile is going on: Output folder and Compile!). Without a layout, every well is used with Harmony's names,
@@ -2395,27 +2404,29 @@ def _ome_metadata(field):  # Field -> tifffile's OME metadata for its (timepoint
 #   Load layout click      -> ArchiveChoice.load_layout()
 #   Compile! click         -> _compile()
 #     0. ArchiveChoice.confirm_layout('compiled')             (no layout: a popup; Cancel: nothing done)
-#     1. _read_measurements(ArchiveChoice.found, flatfield=True) => plates, warnings (the cache's, if unchanged)
+#     1. _read_measurements(found, flatfield=True)            => plates, warnings (found: the ArchiveChoice's; the
+#                                                                cache's, if unchanged; no plates or an OSError:
+#                                                                message)
 #     2. _layout_or_default(layout file, plates)              => layout, warnings (LayoutError: message)
 #     3. catalogue(plates, layout, flatfield)                 => fields (none: message)
-#     4. CompileRun(fields, output folder, threads, ...).start() => progress window; Compile! disabled
-#        (the output folder not there: message; files there of the names it writes, _files_there: a popup,
-#        Overwrite or Cancel)
+#     4. output_folder()                                      => the output folder (not there: message)
+#     5. _files_there(output folder, the fields' names)       => how many are there already (an OSError: message)
+#        any there: _ask (group 6), a popup                   => Overwrite: on; Cancel: nothing done
+#     6. CompileRun(fields, output folder, threads, ...).start() => progress window; Compile! disabled
 #          for each field, queued on the thread pool:
 #            write_field(field, output folder / field's name, maps, finder) => planes not found
 #          every 250 ms: _tick()                              => finished files logged (the log file: by its thread);
-#                                                                 counts, times and bar updated
-#            |- _check_memory: memory_warning()               free memory low: logged and shown, once
+#                                                                counts, times and bar updated
+#            |- _check_memory: memory_warning()                  free memory low: logged and shown, once
 #          once every file has ended: _end()                  => summary, Close button, _compile_finished
-#   compile ended          -> _compile_finished(complete)      => Compile! enabled; only if complete:
-#                                                                 on_compiled(output folder)
+#   compile ended          -> _compile_finished(complete)     => Compile! enabled; only if complete:
+#                                                                on_compiled(output folder)
 #   Stop click, or window closed while running -> _stop() (ProgressWindow's) => no more files started
-# FLOW (separate helpers; "=>" is what each returns)
+# FLOW (separate helpers, not one chain; "=>" is what each returns)
 #   thread_counts()          => (the computer's logical CPUs, the Threads to start at)
 #                               called by CompilePanel and immersa_pipeline_tools.py's BatchPanel
 #   memory_warning(items)    => a warning if the computer's free memory is below LOW_MEMORY of its total, else None
 #                               called by ProgressWindow._check_memory (both progress windows)
-#   _files_there(folder, names) => how many of the names are files there already (Compile!'s Overwrite popup)
 
 LOW_MEMORY = 0.1  # a run or compile warns once the computer's free memory is below this share of its total
 
@@ -2454,7 +2465,7 @@ def _files_there(folder, names):  # how many of these file names the folder alre
     Names are compared as macOS and Windows compare them: letter case ignored, and accented letters the same however
     they are encoded (macOS HFS+ and SMB shares can list é as e + an accent).
     """
-    def key(name):
+    def key(name):  # a name in the form names are compared in
         return unicodedata.normalize("NFC", name).casefold()
     names = {key(name) for name in names}
     with os.scandir(folder) as entries:
@@ -2534,7 +2545,7 @@ class CompilePanel:  # the Harmony compile panel; .native is its Qt widget, as f
     def output_folder(self):  # where Compile! writes: the folder chosen with Output folder, else the archive's folder
         return self._output or self._archive.folder  # (None: neither)
 
-    def _show_archive(self):  # the archive's totals (or 'Reading ...'), the layout and the buttons, as they are now
+    def _show_archive(self):  # the archive's totals (or progress), layout, output folder and buttons, as they are now
         archive = self._archive
         if archive.reading:
             self._archive_label.setText(archive.reading_text())  # updated every 250 ms while reading
@@ -2549,7 +2560,7 @@ class CompilePanel:  # the Harmony compile panel; .native is its Qt widget, as f
             self._archive_label.setText("No archive chosen")
         self._layout_label.setText(archive.layout_text())
         self._layout_label.setToolTip(archive.layout_path or "")
-        output = self.output_folder()  # (the default, the archive's folder, follows the archive)
+        output = self.output_folder()
         self._output_label.setText(output or "The archive's folder")
         default = "" if self._output else " (the archive's folder)"
         self._output_label.setToolTip(f"Compiled images are saved in {output}{default}" if output else "")
@@ -2559,7 +2570,7 @@ class CompilePanel:  # the Harmony compile panel; .native is its Qt widget, as f
         self._output_button.setEnabled(ready and not self._running)
         self._compile_button.setEnabled(ready and not self._running)
 
-    def _compile(self):  # Compile! clicked: reads the archive and layout again, lists the fields, starts writing
+    def _compile(self):  # Compile! clicked: reads the archive and layout again, checks the output folder, then writes
         archive = self._archive
         if not archive.confirm_layout("compiled"):
             return

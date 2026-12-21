@@ -932,8 +932,8 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
 #   Run! click                   -> _run()
 #     1. read_pipeline, pipeline_problems                        again: the file may have changed since
 #     2. ticked:   ArchiveChoice.confirm_layout('analysed')      (no layout: a popup; Cancel: no run)
-#                  harmony.HarmonySource(folder chosen, layout,  => images, read (ArchiveError / LayoutError: message,
-#                                        found)                    no run); found: the ArchiveChoice's, no search
+#                  harmony.HarmonySource(folder, layout, found)  => images, read (ArchiveError / LayoutError: message,
+#                                                                  no run); found: the ArchiveChoice's (no search)
 #        unticked: _show_folder(folder)                         => images, again (list_images; its label updated)
 #     3. make_output_folder(image or archive folder, pipeline, steps) => the run's output folder and file name suffix,
 #                                                                  the pipeline saved there (an error: message, no run)
