@@ -521,7 +521,7 @@ def test_harmony_source_not_an_archive(tmp_path):  # a folder with no Harmony 5.
 
 
 # ------------------------------------------------------------------------------------------------ writing fields
-def test_write_field(harmony_archive, plates, tmp_path):  # an OME-TIFF per field: its planes and metadata
+def test_write_field(harmony_archive, plates, tmp_path):  # an OME-TIFF per field: its planes, compression, metadata
     import tifffile
     from immersa import immersa_pipeline_tools as P
     _, stacks = harmony_archive
@@ -533,6 +533,8 @@ def test_write_field(harmony_archive, plates, tmp_path):  # an OME-TIFF per fiel
     path = str(tmp_path / "r01c01_Plate A_1.tiff")
     with tifffile.TiffFile(path) as tif:
         assert tif.is_ome and tif.series[0].axes == "CZYX"  # the length 1 T axis dropped when read
+        page = tif.pages[0]  # (every page is written alike)
+        assert page.compression == tifffile.COMPRESSION.ADOBE_DEFLATE and page.predictor == 1  # zlib, no predictor
         ome = tif.ome_metadata
     assert np.array_equal(tifffile.imread(path), stacks[(GUID_A, "r01c01", 1, 1)])
     assert 'Name="HOECHST 33342"' in ome and 'Name="Alexa 488"' in ome and "Color=" not in ome  # no colours
@@ -559,7 +561,7 @@ def test_compiled_2d_and_time_series(harmony_archive, plates, tmp_path):  # read
                                                      "r03c01_Time_1.tiff [t2]"]
     flat = P.read_image(images[0], None)
     assert flat.shape == (2, 1, 512, 512) and np.array_equal(flat[:, 0], stacks[(GUID_A, "r01c01", 1, 1)][:, 2])
-    assert np.array_equal(P.read_image(images[2], None), stacks[(GUID_T, "r03c01", 1, 2)])  # memory-mapped
+    assert np.array_equal(P.read_image(images[2], None), stacks[(GUID_T, "r03c01", 1, 2)])  # compressed: read whole
     assert [P.sample_name(p) for p in images[1:]] == [("r03c01_Time_t1", 1), ("r03c01_Time_t2", 1)]
 
 

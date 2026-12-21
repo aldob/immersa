@@ -1351,10 +1351,13 @@ class ImagesWindow(QWidget):  # View images' window: a folder's images listed by
 # (channel, z, y, x), 5D (timepoint, channel, z, y, x). Missing axes get length 1, so a 2D image is analysed as one z
 # slice. A plain .tif with no axes metadata can't tell channels from z slices, so a 3D one is taken as (z, y, x). A time
 # series is listed as one image per timepoint, '<file> [t<k>]' (k = 1, 2, ...), each read on its own with tifffile:
-# memory-mapped where the file allows it (uncompressed, as Harmony compile writes), so only that timepoint is read, else
-# the whole file is read and the timepoint taken. A run on a Harmony archive is given read (HarmonySource.read) instead,
-# which reads each field from its planes and notes any planes not found (read blank; logged on the image's line, and
-# counted in the summary), and notes (the archive's settings and warnings), logged at the start of the run.
+# memory-mapped where the file allows it (uncompressed and in one piece), so only that timepoint is read, else
+# (compressed, as Harmony compile writes, or tiled) the whole file is read and the timepoint taken. Files tifffile reads
+# are decoded on their worker thread alone (maxworkers=1), as the images are what run in parallel; a napari reader
+# decodes as it chooses (napari's own: a compressed file on several threads, tifffile's default). A run on a Harmony
+# archive is given read (HarmonySource.read) instead, which reads each field from its planes and notes any planes not
+# found (read blank; logged on the image's line, and counted in the summary), and notes (the archive's settings and
+# warnings), logged at the start of the run.
 # A .tif's pixel size (pixel_size, from its OME or ImageJ metadata) isn't used by the run (the analysis is in voxels):
 # immersa.py makes it an image layer's scale.
 #
@@ -1547,7 +1550,7 @@ def read_image(path, reader):  # image (a file, or one timepoint of one) -> its 
         try:
             data = tifffile.memmap(file)  # uncompressed and in one piece: only the pages taken below are read
         except Exception:  # compressed, tiled, ...: read whole
-            data = tifffile.imread(file)
+            data = tifffile.imread(file, maxworkers=1)
         if tuple(data.shape) != shape:
             raise ValueError("the file has changed since the folder was listed")
         data = np.take(data, t, axis=axes.index("T"))  # a copy of this timepoint only
@@ -1566,7 +1569,7 @@ def _read_file(path, reader):  # image file -> its array as napari opens it (axe
     reader: as read_image's. Raises ValueError if the file holds no image, or its images aren't all the same size.
     """
     if reader is None:
-        return np.ascontiguousarray(tifffile.imread(path))
+        return np.ascontiguousarray(tifffile.imread(path, maxworkers=1))
     from napari.plugins.io import read_data_with_plugins
     layer_data, _ = read_data_with_plugins([path], plugin=reader)
     images = []

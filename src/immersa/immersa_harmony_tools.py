@@ -1143,7 +1143,8 @@ def layout_totals(plates, layout, split_timepoints=False):  # (plates, wells, im
 # found (once per run and plate, so an archive whose URLs are right is never listed). A plane the index doesn't list,
 # or not found either way, is left blank (0) and reported, for the run window to log. A field none of whose planes can
 # be found raises FileNotFoundError. Planes are read with tifffile, which, like numpy, lets other threads run while it
-# works, so several fields can be read at once, each on its own thread.
+# works, so several fields can be read at once, each on its own thread; each plane is decoded on that thread alone
+# (maxworkers=1), as the fields are what run in parallel.
 # Flatfield correction is Harmony's: corrected = (raw - Mean * B) / F + Mean, where B and F are the background and
 # foreground polynomial maps (each about 1) and Mean the background mean in counts; with a background profile only, it
 # is raw - Mean * (B - 1), which has been checked against Harmony's own corrected images (the division by F has not).
@@ -1208,13 +1209,13 @@ def read_field(field, maps, finder=None):  # Field -> ((timepoint, channel, z, y
                                    f"in the index")
                     continue
                 try:
-                    plane = tifffile.imread(path)
+                    plane = tifffile.imread(path, maxworkers=1)
                 except FileNotFoundError:
                     elsewhere = finder.find(field.images_dir, os.path.basename(path)) if finder else None
                     if elsewhere is None or elsewhere == path:
                         missing.append(path)
                         continue
-                    plane = tifffile.imread(elsewhere)
+                    plane = tifffile.imread(elsewhere, maxworkers=1)
                 if stack is None:
                     stack = np.zeros((len(field.planes), len(channels), len(paths)) + plane.shape, plane.dtype)
                 if field.profiles and field.profiles[c]:
@@ -2366,8 +2367,11 @@ class HarmonySource:  # an archive's fields as Batch analyse's images: their pat
 # the measurement started) and the TimeIncrement (the mean time between the starts of the timepoints, each timepoint's
 # start being its earliest plane), where the index gives them. A file is written under a temporary name and then
 # renamed, so an interrupted write never leaves a part-written .tiff for Batch analyse to find; an existing file of the
-# same name is replaced. The files are written uncompressed, so Batch analyse can read one timepoint of a time series
-# without reading the rest.
+# same name is replaced. The planes are compressed with deflate (zlib: lossless, no predictor, as aicsimageio's OME-TIFF
+# writer compresses), so a file with little in it, such as background, is far smaller than one full of cells. Each file
+# is compressed on its worker thread alone (maxworkers=1): the fields are what run in parallel, one per thread. A
+# compressed file can't be memory-mapped, so Batch analyse reads a whole time series for each of its timepoints
+# (immersa_pipeline_tools.py, group 4).
 # Read back (by tifffile, napari or Immersa), a file's length 1 axes are dropped, but its OME metadata keeps the axes
 # that are left: e.g. a single plane with channels reads as (channel, y, x), and Immersa reads those axes from the file.
 #
@@ -2375,14 +2379,15 @@ class HarmonySource:  # an archive's fields as Batch analyse's images: their pat
 #   write_field(field, path, maps, finder)
 #     1. read_field(field, maps, finder)               => (timepoint, channel, z, y, x) array, planes not found
 #     2. _ome_metadata(field)                          => channel names, voxel size, DeltaT, TimeIncrement
-#     3. tifffile.imwrite(temporary file, array, metadata), then renamed to path
+#     3. tifffile.imwrite(temporary file, array, metadata), zlib compressed, then renamed to path
 #   => the planes not found (written blank)
 
 def write_field(field, path, maps, finder=None):  # Field -> OME-TIFF file at path; -> planes not found (blank)
     stack, missing = read_field(field, maps, finder)
     temporary = path + TEMPORARY
     try:
-        tifffile.imwrite(temporary, stack, ome=True, photometric='minisblack', metadata=_ome_metadata(field))
+        tifffile.imwrite(temporary, stack, ome=True, photometric='minisblack', compression='zlib', maxworkers=1,
+                         metadata=_ome_metadata(field))
         os.replace(temporary, path)
     except BaseException:
         remove_quietly(temporary)

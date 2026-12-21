@@ -195,7 +195,8 @@ an empty cell excludes the well. Channels always come from the archive, by name,
 
 The other way to analyse a Harmony archive: compile it into `.tiff` files first, then analyse those as a folder of
 images (Harmony archive unticked). Each field becomes one OME-TIFF, `(timepoint, channel, z, y, x)`, with channel names,
-voxel size and plane times, written into the output folder and flatfield corrected as for Batch analyse.
+voxel size and plane times, written into the output folder and flatfield corrected as for Batch analyse. The files are
+compressed losslessly (zlib), so fields with little in them take less space.
 
 1. **Select archive**: chosen as for Batch analyse (above), and read in the background.
 2. Optionally a layout: **Edit layout** and **Load layout** work exactly as in Batch analyse (see Layout above), with
