@@ -1,4 +1,4 @@
-# Tests of pixel_size (immersa_pipeline_tools.py): a .tif's voxel size in µm from its OME or ImageJ metadata.
+# Tests of pixel_size (immersa_pipeline_tools.py, group 4): a .tif's voxel size in µm from its OME or ImageJ metadata.
 import numpy as np
 import pytest
 

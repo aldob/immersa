@@ -9,8 +9,8 @@
 #   Splash window:  the icon, frameless, with no background, always on top   -> centred on the screen under the mouse
 #
 # OVERALL FLOW
-#   immersa command  --> start() --[pipe]--> python splash.py --> _show_splash: the splash window
-#   Immersa's window ready (main) or the start fails --> close(process) --> pipe closed --> the splash quits
+#   immersa command                         --> start() --[pipe]--> python splash.py --> _show_splash: the splash window
+#   window ready (main), or the start fails --> close(process) --> pipe closed --> the splash quits
 #
 # CONTENTS
 #    1. MAIN PROCESS             starting and closing the splash process
@@ -77,16 +77,17 @@ def close(process):  # closes the splash process's pipe, so it quits; nothing fo
 ########################################################################################################################
 # The splash process (this file run as python splash.py [limit]) shows the icon in a label made a splash screen window
 # (not a QSplashScreen, whose show() can wait up to a second for the window to appear): frameless, its background
-# transparent, so only the icon floats on the screen, centred on the screen under the mouse (the one
-# Immersa was started from), always on top, its opacity pulsing gently so it is seen to be working. A thread reads its
-# standard input until the pipe closes (or can't be read: then the splash quits at once rather than risk staying);
-# the window's timer checks for that every 100 ms and quits.
+# transparent, so only the icon floats on the screen, centred on the screen under the mouse (the one Immersa was
+# started from), always on top, its opacity pulsing gently so it is seen to be working. A thread reads its standard
+# input until the pipe closes (or can't be read: then the splash quits at once rather than risk staying); the window's
+# timer checks for that every 100 ms and quits.
 #
 # FLOW (in call order)
 #   _show_splash(limit)
-#     1. _wait_for_close(closed)  in a thread: reads the pipe until it closes => closed set
-#     2. the splash window: the icon at SPLASH_SIZE, centred, shown, its opacity pulsing
-#     3. every 100 ms: closed set, or limit seconds passed => quits
+#     1. in a thread of its own: _wait_for_close(closed)     => closed set once the pipe closes
+#     2. the splash window: the icon at SPLASH_SIZE (no splash.png: returns, no splash), centred, shown, its opacity
+#        pulsing
+#     3. every 100 ms: closed set, or limit seconds passed   => quits
 
 def _show_splash(limit):  # the splash window, until the pipe closes or limit seconds pass (a click hides it)
     started = time.monotonic()

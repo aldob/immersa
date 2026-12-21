@@ -1,23 +1,28 @@
 # immersa_pipeline_tools.py
 # Batch analyse for immersa.py, which imports this file. A pipeline of image analysis steps (the analysis
 # panels) and data analysis steps is made in a window, saved as a JSON file, and run on every .tif / .tiff image in a
-# folder, or (Harmony archive ticked) on every field of a Harmony 5.x archive, read straight from its planes by
-# immersa_harmony_tools.py; several images at once. The results are measured into .csv tables, saved in a folder named
-# after the pipeline in the image folder (or archive folder), every file's name ending in _<pipeline>_<date>_<time>,
-# with the pipeline as run.
+# folder, or (Harmony archive ticked) on every field of a Harmony 5.x archive (or of every archive below the folder
+# chosen), read straight from its planes by immersa_harmony_tools.py; several images at once. The results are measured
+# into .csv tables, saved in a folder named after the pipeline in the image folder (for Harmony archives, the folder
+# chosen or the archive folder above it: group 7), every file's name ending in _<pipeline>_<date>_<time>, with the
+# pipeline as run.
 #   Batch analyse panel: pipeline, image folder / archive, Run!, Threads       -> in the main window's dock
 #   Images window:       the image folder's files, those chosen opened         -> image layers in napari
 #   Pipeline window:     functions (left) added as steps of a pipeline (right) -> pipeline .json file
 #   Progress window:     images complete / total, time taken and left, bar     -> .csv tables and run log
 #
 # OVERALL FLOW
-#   Edit pipeline click    --> PipelineWindow --[Save / Load]--> pipeline .json file --> BatchPanel's pipeline
-#   Load pipeline click    --> read_pipeline  -----------------------------------------> BatchPanel's pipeline
-#   Select images click    --> list_images    -----------------------------------------> BatchPanel's image folder
-#   View images click      --> ImagesWindow --[Add]--> on_open (immersa.py: viewer.open) --> image layers in napari
-#     (Harmony archive ticked) --> harmony.HarmonySource ------------------------------> BatchPanel's image folder
-#   Harmony compile ended  --> set_image_folder (called by immersa.py) ----------------> BatchPanel's image folder
-#   Run! click             --> BatchRun --[worker threads]--> _analyse_image for each image --> _Output --> .csv tables
+#   Edit pipeline click      --> PipelineWindow --[Save / Load]--> pipeline .json file --> BatchPanel's pipeline
+#   Load pipeline click      --> read_pipeline ------------------------------------------> BatchPanel's pipeline
+#   Select images click      --> list_images --------------------------------------------> BatchPanel's image folder
+#   Select images (ticked)   --> harmony.ArchiveChoice.choose --[reading thread]--> archives searched for and read
+#                                --> BatchPanel's archive: their plates and the measurement folders found
+#   View images click        --> ImagesWindow --[Add]--> on_open (immersa.py: viewer.open) --> image layers in napari
+#   Harmony compile complete --> set_image_folder (called by immersa.py) ----------------> BatchPanel's image folder
+#   Run! click               --> BatchRun --[worker threads]--> _analyse_image for each image --[writer thread]-->
+#                                _Output --> .csv tables
+#   Run! click (ticked)      --> harmony.HarmonySource(folder chosen, layout, found) --> BatchRun, as above,
+#                                reading each image with HarmonySource.read
 #
 # CONTENTS
 #    1. PIPELINE FILES           steps, step types, reading and writing pipeline files
@@ -30,7 +35,7 @@
 #    7. RESULT TABLES            the output folder, and writing the tables as the images are analysed and at the end
 #
 # Conventions:
-#   - a "step type" is an image analysis panel (made in immersa.py, group 12) or a data analysis function
+#   - a "step type" is an image analysis panel (its StepType made in immersa.py, group 12) or a data analysis function
 #     (group 5) as a pipeline step; a "step" is one use of it in a pipeline, with its own settings
 #   - an image step's "result" is the label mask it makes, under the step's name; a step can work on the result of any
 #     image step above it. Data steps make tables, not results
@@ -41,19 +46,20 @@
 #     end after a last _, - or space (ctrl_10.tif, ctrl-10.tif and ctrl 10.tif are sample 'ctrl'); a name without one
 #     is a sample of its own. Each timepoint of a time series is an image of its own, '<file> [t<k>]', and a sample of
 #     its own: '<sample>_t<k>' (ctrl_10.tif [t2] is sample 'ctrl_t2'). A Harmony archive's field is named <well
-#     name>_<plate name>_<n>.tiff, as a compiled file of it would be, so its well is its sample
-#   - an image's "path" is its file's path; for a field of a Harmony archive, <archive folder>/<field's name>, a name
-#     only (no file is there), read by HarmonySource.read
+#     name>_<plate name>_<n>.tiff, as a compiled file of it would be, so its well is its sample (each timepoint of a
+#     time series a sample of its own: immersa_harmony_tools.py, group 3)
+#   - an image's "path" is its file's path; for a field of a Harmony archive, <archive_root of the folder
+#     chosen>/<field's name>, a name only (no file is there), read by HarmonySource.read
 #   - functions starting with _ are internal; immersa.py uses StepType, BatchPanel, link_enabled, set_choices,
 #     axes_for, pixel_size, divider, image_channel, IMAGE_EXTENSIONS, POSITIONAL_AXES and NO_RESULT
-#   - the windows' look is immersa_harmony_tools.py's, shared with its windows: FLAG_COLOUR, highlight_colour,
-#     header_style, header_button and clock_text; and so are plural's counts ('1 image', '3 images')
-#   - Harmony archives are read by immersa_harmony_tools.py (imported below), which imports neither this file nor
-#     immersa.py
+#   - immersa_harmony_tools.py (imported below), which imports neither this file nor immersa.py, reads the Harmony
+#     archives and gives the windows' shared look, the progress window's base (ProgressWindow) and plural's counts
+#     ('1 image', '3 images'); its Conventions list the names this file uses
 #   - this file never imports immersa.py, which imports it: run as a script (python or napari immersa.py), that file
 #     is __main__, and importing it would load a second copy with separately compiled numba functions
-#   - widgets are only touched in the main (Qt) thread; the worker threads only analyse and measure, and the writer
-#     thread only writes files
+#   - widgets are only touched in the main (Qt) thread; the worker threads only read, analyse and measure images, and
+#     the writer thread only writes files; archives are searched for and read in ArchiveChoice's reading thread
+#     (immersa_harmony_tools.py)
 
 import os
 import re
@@ -112,27 +118,29 @@ else:  # run as a script by immersa.py, which put this folder on the import path
 #
 # FLOW (separate helpers, not one chain; "=>" is what each returns)
 #   write_pipeline(path, steps)        => pipeline file
-#                                         called by PipelineWindow._save
+#                                         called by PipelineWindow._save and make_output_folder (group 7)
 #   read_pipeline(path, step types)    => steps, notes on settings missing from the file or not known
 #                                         called by PipelineWindow._load, BatchPanel._load and BatchPanel._run
 #     |- setting_defaults                 the settings a step type has, with their defaults
 #     |- _checked_setting                 each setting's value checked against its type and limits
 #   pipeline_problems(steps)           => what stops the pipeline running: no steps, or a step's problems
+#                                         (step_problems, given the results above it)
 #                                         called where read_pipeline is, and by PipelineWindow._save
-#     |- step_problems                    one step's: an input not the result of an image step above (or None,
-#                                         where allowed), or without the parent it needs; a setting on that needs a
-#                                         parent; its type's check
 #     |- _result_layer                    each image step's result as a _Layer, for the steps below it
-#   step_problems(step, results above) => one step's problems
+#   step_problems(step, results above) => one step's problems: an input not the result of an image step above (or
+#                                         None, where allowed), or without the parent it needs; a setting on that
+#                                         needs a parent; its type's check
 #                                         called by pipeline_problems and PipelineWindow._refresh
 #   result_layers(steps)               => each image step's result as a _Layer (its name, channel and parent)
-#                                         called by BatchRun
+#                                         called by BatchRun and plan_tables (group 5)
+#     |- _result_layer
 #   unique_name(name, names taken)     => name, or name [1], name [2], ...
 #                                         called by PipelineWindow._add and _rename
 #   link_enabled(settings, enabled_by) => each setting greyed out while its tick box is off (e.g. Contact: Merge
-#                                         objects); called by _PipelineStep and immersa.py's main
-#   set_choices(dropdown, choices)     => its choices in that order, its value kept (else none); called by
-#                                         PipelineWindow._refresh and immersa.py's update_dropdowns
+#                                         objects)
+#                                         called by _PipelineStep and immersa.py's main
+#   set_choices(dropdown, choices)     => its choices in that order, its value kept (else none)
+#                                         called by PipelineWindow._refresh and immersa.py's update_dropdowns
 
 FILE_KEY = "immersa_pipeline"  # marks a pipeline file; its value is the file format's version
 OLD_FILE_KEYS = ("napari_scipy_pipeline",)  # the marker before the Immersa name: such files are read too
@@ -145,7 +153,7 @@ class PipelineError(Exception):  # a file that can't be read as a pipeline; the 
     pass
 
 @dataclass(frozen=True)
-class StepType:  # an image analysis panel (made by immersa.py, group 12) or a data analysis function as a step
+class StepType:  # an image analysis panel (STEP_TYPES: immersa.py, group 12) or a data analysis function as a step
     key: str                  # its name in pipeline files, e.g. 'find_nuclei'
     title: str                # header text, e.g. 'FIND NUCLEI'
     panel: object             # image steps: the main window's magicgui panel, new steps start from its settings; data
@@ -390,8 +398,9 @@ def set_choices(combo, choices):  # a magicgui dropdown's choices, in this order
 #     place with that input not chosen.
 #   A step that can't run (step_problems) is flagged red: its header, with the reasons as the header's tooltip, and the
 #     box of each input not chosen. Until every flag is gone the pipeline can't be saved. A setting that needs a
-#     parent (Background normalise) is unticked and greyed out while its input's result has none, and a setting that
-#     needs a tick box (Pad objects' Contact: Merge objects) is greyed out while that box is off (link_enabled).
+#     parent (Background normalise) is unticked and greyed out while its input's result has none (or no result is
+#     chosen), and a setting that needs a tick box (Pad objects' Contact: Merge objects) is greyed out while that box
+#     is off (link_enabled).
 #   Load and Save (bottom right) read and write a pipeline file. A successful save, or the load of a pipeline that can
 #     run, makes it Batch analyse's pipeline (on_pipeline).
 # Names are kept unique as napari keeps layer names unique: a name another step has (or 'None') gets [1], [2], ...
@@ -400,13 +409,13 @@ def set_choices(combo, choices):  # a magicgui dropdown's choices, in this order
 #
 # FLOW (in call order)
 #   Edit pipeline click     -> PipelineWindow(step types, panel width, on_pipeline)   (first click only)
-#                                |- _function_list                each half's headers
-#                                |- _half                         each half of the steps: its title, a hint while empty
+#                                |- _function_list               each half's headers
+#                                |- _half                        each half of the steps: its title, a hint while empty
 #   function header click   -> _select_function(header)       => that header selected, the others not; Add enabled
 #   Add click               -> _add()
 #     1. image step: _panel_settings(step type)               => the main window panel's settings now
 #        data step:  setting_defaults(step type)              => its function's defaults
-#     2. image step: unique_name(result name, the steps' names) => name
+#     2. image step: unique_name(result name, names taken)    => name
 #     3. _insert(position, step type, name, settings)         => _PipelineStep (expanded), in its half and the list
 #          |- link_enabled                                       settings greyed out while their tick box is off
 #     4. _default_refs(step, steps above, wanted names)       => the step's refs
@@ -416,19 +425,21 @@ def set_choices(combo, choices):  # a magicgui dropdown's choices, in this order
 #   step arrow click        -> _PipelineStep.set_expanded()   => its settings shown or hidden, the arrow to match
 #   Remove click            -> _remove()                      => the selected step deleted; _refresh()
 #   Name box left / Enter   -> _rename(step)                  => the step's name, made unique; _refresh()
-#   input chosen            -> _input_chosen(step, input, name) => the input's ref (_ref_named); _refresh()
+#   input chosen            -> _input_chosen(step, key, name) => the input's ref (_ref_named); _refresh()
 #   other setting changed   -> _setting_changed()             => _refresh()
 #   Save click              -> _save()
 #     1. _commit_names(), _PipelineStep.step() for each       => steps
-#     2. pipeline_problems(steps)                             (any: message, nothing saved)
-#     3. write_pipeline(path, steps)                          => pipeline file
+#     2. pipeline_problems(steps)                                (any: message, nothing saved)
+#     3. write_pipeline(path chosen, steps)                   => pipeline file (OSError: message, nothing else done)
 #     4. _set_path(path)                                      => file name in the window's title
 #     5. on_pipeline(path, steps)                             => Batch analyse's pipeline
 #   Load click              -> _load()
-#     1. read_pipeline(path)                                  => steps, notes (PipelineError: message, nothing changed)
+#     1. read_pipeline(path chosen)                           => steps, notes (PipelineError: message, nothing changed)
 #     2. set_steps(steps)                                     => the window's steps (collapsed), inputs found by name
 #     3. _set_path(path)                                      => file name in the window's title
-#     4. only if no pipeline_problems: on_pipeline(path, steps)
+#     4. no pipeline_problems: on_pipeline(path, steps)       => Batch analyse's pipeline; the notes (if any) in a
+#                                                                message
+#        problems:                                               a message with them and the notes
 #   window closed           -> hidden, kept as it is
 
 CHANNEL_CHOICES = 4  # channels a step's Channel dropdown offers at least (more if a main window image has more)
@@ -464,7 +475,11 @@ def _may_have_parent(step):  # whether a _PipelineStep's result can have a paren
 
 class _PipelineStep:  # one step in the pipeline window: a divider, its arrow and header button, its settings widgets
     def __init__(self, step_type, name, settings, highlight, n_channels,  # settings: as Step's, inputs left out
-                 expanded=True):  # expanded: its settings shown (a step added) or not (a step of a file loaded)
+                 expanded=True):
+        """
+        highlight: a selected header's colour. n_channels: how many channels the Channel dropdown offers (more if the
+        step's Channel is higher). expanded: its settings shown (a step added) or not (a step of a file loaded).
+        """
         self.type, self.name = step_type, name  # name: None for a data step
         self.refs = dict.fromkeys(step_type.inputs)  # input -> the _PipelineStep whose result it uses (_NO_RESULT_REF:
                                                      # None, none_allowed); None while not chosen
@@ -695,9 +710,10 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
             used.append(step.refs[key])
 
     def _insert(self, index, step_type, name, settings,  # a new _PipelineStep at index in the list and its half
-                expanded=True):  # expanded: its settings shown
+                expanded=True):
         """
-        index keeps the list's order: every image step before every data step (the callers see to it).
+        index keeps the list's order: every image step before every data step (the callers see to it). expanded: its
+        settings shown.
         """
         n_channels = max([CHANNEL_CHOICES] + [len(t.panel[CHANNEL].choices) for t in self._step_types
                                               if t.result_name and CHANNEL in t.panel.asdict()])
@@ -769,7 +785,7 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
                     choices = [other for other in above if key not in step.type.needs_parent or _may_have_parent(other)]
                     if key in step.type.none_allowed:
                         choices.append(_NO_RESULT_REF)  # None, last (as the main window's Objects)
-                    if step.refs[key] not in choices:  # its step was removed, or moved below
+                    if step.refs[key] not in choices:  # its step was removed, or (needs_parent) can't have a parent now
                         step.refs[key] = None
                     widget = step.settings[key]
                     set_choices(widget, [other.name for other in choices])
@@ -875,19 +891,21 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
 # of images underneath (no folder name, which could hide the count; the folder is in the label's tooltip); View images,
 # or with Harmony archive ticked the archive options in its place; then Run! and Threads. Run! is enabled once a
 # pipeline that can run and a folder with images are both chosen, and not while a run is going on (or an archive is
-# read). Threads is how many images are analysed at once, each on one thread, up to the computer's number of logical
-# CPUs; it starts at half of them, or, with more than 8, at all but 4 (immersa_harmony_tools.py's thread_counts, as
-# Harmony compile's Threads). More threads need more memory: each holds one image and its results while it works, about
-# 1 GB for 4 channels of 10 x 2160 x 2160 (measured: 0.87 GB for 2 channels). Nothing limits it: a run warns once if the
-# computer's free memory runs low (immersa_harmony_tools.py's memory_warning), rather than Immersa estimating what
-# images and steps will take.
+# read). Threads is how many images are analysed at once, each on one thread, from 1 to the computer's number of
+# logical CPUs; it starts where Harmony compile's Threads does (immersa_harmony_tools.py's thread_counts). More threads
+# need more memory: each holds one image and its results while it works, about 1 GB for 4 channels of 10 x 2160 x 2160
+# (measured: 0.87 GB for 2 channels). Nothing limits it: a run warns once if the computer's free memory runs low
+# (immersa_harmony_tools.py's memory_warning), rather than Immersa estimating what images and steps will take.
 # Harmony archive unticked, the folder's images are its .tif / .tiff files; a folder with none that looks like an
-# archive says to tick Harmony archive. Ticked, Select images chooses a Harmony 5.x archive (the archive folder, its hs
-# folder or a measurement folder), and its images are its fields, read from their planes. It is ticked by hand, not
-# guessed from the folder, as a folder of compiled files may sit next to (or in) an archive. Everything about the
-# archive is immersa_harmony_tools.py's ArchiveChoice: reading it in the background (the label says 'Reading
-# archive...', and napari keeps responding), keeping the archive chosen before when a folder can't be used, its layout,
-# and the layout and summary windows; this panel only holds the widgets, kept up to date by _show_harmony each time the
+# archive (looks_like_archive, which doesn't search) says to tick Harmony archive. Ticked, Select images chooses a
+# Harmony 5.x archive (the archive folder, its hs folder or a measurement folder) or a folder with archives below it
+# (every one found down to ARCHIVE_DEPTH folders below, read as one: immersa_harmony_tools.py's find_archives), and the
+# images are their fields, read from their planes. It is ticked by hand, not guessed from the folder, as a folder of
+# compiled files may sit next to (or in) an archive. Everything about the archive is immersa_harmony_tools.py's
+# ArchiveChoice: searching for the archives and reading them in the background (the label shows its reading_text, the
+# search's progress then the reading's, and napari keeps responding), keeping the measurement folders found (so Run!
+# reads them again without searching), keeping the archive chosen before when a folder can't be used, its layout, and
+# the layout and summary windows; this panel only holds the widgets, kept up to date by _show_harmony each time the
 # ArchiveChoice sends changed. The archive options (Edit layout and Load layout, with the layout file underneath) show
 # only while Harmony archive is ticked, in View images' place (only one of them is shown, so neither mode shows the
 # other's buttons greyed out or leaves a gap: the panel is a row shorter while unticked). View images (enabled once a
@@ -897,27 +915,29 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
 # thread (napari pauses for each: about 0.4 s for 373 MB), asking first if their data need more memory than is free. An
 # archive's planes are always flatfield corrected with its profiles; with no layout, Run! first asks (a popup) whether
 # to go on with every well, with Harmony's names. Ticking or unticking reads the chosen folder again in the new way. The
-# tables of a run on an archive are saved in the archive folder (next to hs), as for a folder of images; the archive's
-# settings and warnings are written at the start of the run log, and each image's planes not found (read blank) on its
-# line.
+# tables of a run on an archive are saved as for a folder of images, in the folder chosen or the archive folder above it
+# (group 7); the archive's settings and warnings are written at the start of the run log, and each image's planes not
+# found (read blank) on its line.
 # The panel takes the image step types from immersa.py and adds the data step types (group 5) to them.
 #
 # FLOW (in call order)
 #   Edit pipeline click          -> _edit()                     => the pipeline window shown (made on the first click)
 #   Load pipeline click          -> _load()
-#     1. read_pipeline(path), pipeline_problems                  (an error or problem: message, nothing changed)
+#     1. read_pipeline(path), pipeline_problems                    (an error or problem: message, nothing changed;
+#                                                                  notes: a warning)
 #     2. set_pipeline(path, steps)                              => the file written under the buttons, Run! updated
 #   pipeline window Save / Load  -> set_pipeline(path, steps)
 #   Select images click          -> _select_images()
-#     ticked:   harmony.ArchiveChoice.choose(folder)            => read in the background; changed when read
+#     ticked:   harmony.ArchiveChoice.choose(folder)            => searched and read in the background; changed now,
+#                                                                  while reading and once read
 #     unticked: _show_folder(folder)                            => list_images(folder): its number of images (or, if
-#                                                                  it looks like an archive, a hint) written under the
+#                                                                  harmony.looks_like_archive, a hint) written under the
 #                                                                  button, Run! updated
-#   Harmony compile ended        -> set_image_folder(hs folder)  => Harmony archive unticked (the compiled .tif files
+#   Harmony compile complete     -> set_image_folder(folder)    => Harmony archive unticked (the compiled .tif files
 #                                                                  are the images); _show_folder(folder)
 #   ArchiveChoice changed        -> _show_harmony()             => ticked: the archive's totals_text (or
 #                                                                  reading_text), the layout, the buttons, Run! updated
-#   Harmony archive ticked / unticked -> _harmony_toggled(ticked) => View images or the archive options shown (the
+#   Harmony archive (un)ticked   -> _harmony_toggled(ticked)    => View images or the archive options shown (the
 #                                                                  images window hidden when ticked); the chosen
 #                                                                  folder read again (choose, or _show_folder)
 #   View images click            -> _view_images()              => ImagesWindow(on_open).show_folder(image folder)
@@ -930,15 +950,18 @@ class PipelineWindow(QWidget):  # the pipeline window: functions (left) are adde
 #   Edit layout click            -> ArchiveChoice.edit_layout()
 #   Load layout click            -> ArchiveChoice.load_layout()
 #   Run! click                   -> _run()
-#     1. read_pipeline, pipeline_problems                        again: the file may have changed since
-#     2. ticked:   ArchiveChoice.confirm_layout('analysed')      (no layout: a popup; Cancel: no run)
-#                  harmony.HarmonySource(folder, layout, found)  => images, read (ArchiveError / LayoutError: message,
-#                                                                  no run); found: the ArchiveChoice's (no search)
-#        unticked: _show_folder(folder)                         => images, again (list_images; its label updated)
-#     3. make_output_folder(image or archive folder, pipeline, steps) => the run's output folder and file name suffix,
-#                                                                  the pipeline saved there (an error: message, no run)
-#     4. BatchRun(steps, images, threads, ..., folder, suffix, read, notes).start() => progress window; Run! disabled
-#          (read: HarmonySource.read, notes: its settings and warnings; unticked: none)
+#     1. read_pipeline, pipeline_problems                          again: the file may have changed since
+#     2. ticked:   ArchiveChoice.confirm_layout('analysed')        (no layout: a popup; Cancel: no run)
+#                  harmony.HarmonySource(source, layout, found) => images (ArchiveError / LayoutError, or every
+#                                                                  well excluded: message, no run); source and found:
+#                                                                  the ArchiveChoice's (no search)
+#        unticked: _show_folder(folder)                         => images, again (list_images; its label updated;
+#                                                                  none: message, no run)
+#     3. make_output_folder(image folder, pipeline, steps)      => the run's output folder and file name suffix, the
+#                                                                  pipeline saved there (OSError: message, no run);
+#                                                                  ticked: given HarmonySource.folder instead
+#     4. BatchRun(steps, images, ..., read, notes).start()      => progress window; Run! disabled (ticked: read is
+#                                                                  HarmonySource.read, notes its settings and warnings)
 #   run ended                    -> _run_finished()             => Run! enabled again
 
 def _image_count(images):  # '7 images', or '12 images from 4 files' when time series give one per timepoint
@@ -956,8 +979,9 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
         self._step_types = tuple(step_types) + DATA_STEP_TYPES
         self._panel_width = panel_width
         self._pipeline_path = None  # the chosen pipeline file (None until one is chosen)
-        self._chosen_folder = None  # the folder last chosen with Select images, whether or not it has images
-        self._image_folder = None  # the chosen folder, if it has images (ticked: the archive's, once read and usable)
+        self._chosen_folder = None  # the folder last chosen (Select images, or a Harmony compile's), images or not
+        self._image_folder = None  # the chosen folder, if it has images (ticked: the archive's folder, once read and
+                                   # with images)
         self._window = None  # the pipeline window, made on the first Edit pipeline click
         self._images_window = None  # View images' window, made on its first click
         self._on_open = on_open
@@ -1069,11 +1093,11 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
         _folders["images"] = folder
         self._chosen_folder = folder
         if harmony_on:
-            self._archive.choose(folder)  # read in the background: _show_harmony follows
+            self._archive.choose(folder)  # searched and read in the background: _show_harmony follows
         else:
             self._show_folder(folder)
 
-    def set_image_folder(self, folder):  # a folder of .tif images becomes the image folder (a Harmony compile's)
+    def set_image_folder(self, folder):  # a folder of .tif images becomes the image folder (a Harmony compile's output)
         _folders["images"] = folder
         self._chosen_folder = folder
         if self._harmony_box.isChecked():
@@ -1100,7 +1124,7 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
         self._update_run_button()
         return images
 
-    def _show_harmony(self):  # Harmony archive ticked: the archive's totals (or 'Reading ...') and the layout
+    def _show_harmony(self):  # Harmony archive ticked: the archive's totals (or its reading_text) and the layout
         archive = self._archive
         self._layout_label.setText(archive.layout_text())
         self._layout_label.setToolTip(archive.layout_path or "")
@@ -1133,7 +1157,7 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
         if not self._chosen_folder:
             self._show_harmony()
         elif ticked:
-            self._archive.choose(self._chosen_folder)  # quick if read before: the archive is kept while unchanged
+            self._archive.choose(self._chosen_folder)  # searched again; a measurement read before and unchanged: quick
         else:
             self._show_folder(self._chosen_folder)
 
@@ -1165,7 +1189,7 @@ class BatchPanel:  # the Batch analyse panel; .native is its Qt widget, as for t
             except (harmony.ArchiveError, harmony.LayoutError) as error:
                 show_error(f"Batch analyse: {error}")
                 return
-            images, out_base = source.images, source.folder  # the archive folder, not hs
+            images, out_base = source.images, source.folder  # the folder chosen, or the archive folder above it
             if not images:
                 show_error("Batch analyse: every well is excluded by the layout")
                 return
@@ -1322,7 +1346,7 @@ def _free_memory():  # bytes of memory programs can still take (psutil's availab
 ###                                                                                                                  ###
 ########################################################################################################################
 # Runs a pipeline on a list of images, several at once, and saves the tables. A thread pool of Threads workers takes
-# the images in order; a worker runs the whole pipeline on one image at a time (_analyse_image): reads the file, runs
+# the images in order; a worker runs the whole pipeline on one image at a time (_analyse_image): reads the image, runs
 # each image step in turn, giving it the results of the steps above, then measures the results for every table (group
 # 6). The steps' and measurements' numba functions release the GIL (nogil), so the workers really run at the same time;
 # they share no image data, only the run state (_RunState). A worker keeps an image's results only until they are
@@ -1333,12 +1357,13 @@ def _free_memory():  # bytes of memory programs can still take (psutil's availab
 # measurements to the writer thread, which writes the tables (_Output, group 7): one thread, so files are written in
 # order and the window never waits for a file. An image that fails (e.g. it hasn't the chosen channel) is logged, its
 # traceback printed to the console (once for each different error), and the run goes on without it. Stop, or closing
-# the window, starts no more images; those being analysed stop after their current step (a thread can't be stopped in
-# the middle of one), and a closed window closes once they have. When every image has ended, the tables are finished
-# (complete, or still _incomplete if the run was stopped) before Run! is enabled again. The window's counts, times, bar,
-# log, Stop and Close are immersa_harmony_tools.py's ProgressWindow, which Harmony compile's progress window shares.
+# the window, starts no more images; those being analysed stop after their current step or table (a thread can't be
+# stopped in the middle of one), and a closed window closes once they have. When every image has ended, the tables are
+# finished (complete, or still _incomplete if the run was stopped) before Run! is enabled again. The window's counts,
+# times, bar, log, Stop and Close are immersa_harmony_tools.py's ProgressWindow, which Harmony compile's progress window
+# shares.
 # Files are read as napari's viewer.open reads them: with the reader set for the file type in napari's settings, else
-# with napari's own reader (where viewer.open would ask which to use), else with the only one that can read it.
+# with napari's own reader (where viewer.open would ask which to use), else with the first one that can read it.
 # Each image is arranged as (channel, z, y, x) by its axes: the .tif's own, from its OME or ImageJ metadata, where the
 # data read has the shape tifffile gives (tif_layout); else by its number of dimensions: 2D (y, x), 3D (z, y, x), 4D
 # (channel, z, y, x), 5D (timepoint, channel, z, y, x). Missing axes get length 1, so a 2D image is analysed as one z
@@ -1359,30 +1384,40 @@ def _free_memory():  # bytes of memory programs can still take (psutil's availab
 #                             |- timepoints(file)             its number of timepoints
 #                                  |- tif_layout              the .tif's axes and shape (its metadata's, else by dims;
 #                                                             read once while the file is unchanged)
-#   (separate) pixel_size(.tif) => (z, y, x) in µm, None where unknown; called by immersa.py's fit_layer_units
+#   (separate) pixel_size(.tif)                            => (z, y, x) in µm, None where unknown
+#                                                             called by immersa.py's _pixel_size (fit_layer_units)
 #   Run!                 -> BatchRun(steps, images, threads, title, folder, suffix, on_finished, read, notes).start()
-#     0. result_layers(steps), plan_tables(steps)          => the results' channels and parents; the tables (group 5)
-#        _Output(folder, tables, images).start()           => objects tables' _incomplete files (writer thread)
-#        notes logged                                         (a Harmony archive's settings and warnings)
-#     1. no read given: reader_for(image), once per file type => napari reader plugin, or None (tifffile)
-#     2. for each image, queued on the thread pool:
-#        _analyse_image(image, steps, tables, ...)         => number of objects in each result, seconds, measurements,
-#                                                             the reader's notes
-#          |- read_image(image, reader), or read(image)       the image array: (channel, z, y, x)
-#               |- image_file                                 its file, and its timepoint for one of a time series
-#               |- tif_layout / axes_for, as_tczyx            its axes; arranged as (timepoint, channel, z, y, x)
-#          |- for each image step: its type's run(image array, results, settings) => its result, added to results
-#          |- _ImageMeasures(image, results, layers)          the measurements, each worked out once (group 6)
-#          |- for each table: its measure(measurements)    => the table's columns for this image
-#     3. every 250 ms: _tick()                             => finished images logged; counts, times and bar updated
+#     1. result_layers(steps), plan_tables(steps)          => the results' channels and parents; the tables (group 5)
+#        _Output(folder, suffix, tables, images)           => the writer of its tables and run log (group 7)
+#     2. the run's first line and the notes logged            (notes: a Harmony archive's settings and warnings)
+#        _save(_Output.start)                              => objects tables' _incomplete files (writer thread)
+#     3. for each image:
+#          no read given: reader_for(image)                => napari reader plugin, or None (tifffile); once per
+#                                                             file type
+#          queued on the thread pool:
+#          _analyse_image(image, steps, tables, ...)       => number of objects in each result, seconds, measurements,
+#                                                             the reader's notes; _Stopped once Stop is pressed
+#                                                             (checked before each step and each table)
+#            |- read_image(image, reader), or read(image)     the image array: (channel, z, y, x)
+#                 |- image_file                               its file, and its timepoint for one of a time series
+#                 |- a timepoint: tif_layout                  its axes; that timepoint only, read with tifffile
+#                    else: _read_file, axes_for               the file's array as napari opens it; its axes
+#                 |- as_tczyx                                 arranged as (timepoint, channel, z, y, x)
+#            |- each image step: run(image, results, ...)     its result, added to results
+#            |- _ImageMeasures(image, results, layers)        the measurements, each worked out once (group 6)
+#            |- each table's measure(measurements)            the table's columns for this image (not for part
+#                                                             tables: per_<result>_analysis measures their columns)
+#     4. every 250 ms: _tick()                             => finished images logged; counts, times and bar updated
 #          |- _save(_Output.add, image, measurements)         kept and written to the _incomplete files (writer)
-#          |- _check_memory: harmony.memory_warning("images") free memory low: logged and shown, once
+#          |- the writer's ended calls                        their messages logged
+#          |- _check_memory                                   free memory low (harmony.memory_warning): logged and
+#                                                             shown, once
 #          |- _time_left                                      from the mean time per image so far and the images
 #                                                             still being analysed
-#     4. once every image has ended: _end_images()         => _save(_Output.finish, complete) (writer thread)
-#     5. once the tables are written: _end()               => summary, Close button, on_finished (Run! enabled)
+#     5. once every image has ended: _end_images()         => _save(_Output.finish, complete) (writer thread)
+#     6. once the tables are written: _end()               => summary, Close button, on_finished (Run! enabled)
 #   Stop click, or window closed while running -> _stop()  => no more images started; running ones stop after their
-#                                                             current step
+#                                                             current step or table
 
 IMAGE_EXTENSIONS = (".tif", ".tiff")
 POSITIONAL_AXES = {2: "YX", 3: "ZYX", 4: "CZYX", 5: "TCZYX"}  # an image's axes when its file doesn't give them
@@ -1497,7 +1532,7 @@ def as_tczyx(data, axes):  # array with these axes -> (timepoint, channel, z, y,
             data = np.expand_dims(data, i)
     return data
 
-def reader_for(path):  # napari reader plugin for a file, as viewer.open picks it; None if napari's aren't found
+def reader_for(path):  # napari reader plugin for a file, as viewer.open picks it; None if there is none (tifffile)
     try:
         from napari.plugins import _npe2
         from napari.plugins.utils import get_preferred_reader
@@ -1517,10 +1552,9 @@ def read_image(path, reader):  # image (a file, or one timepoint of one) -> its 
     gives its full resolution. A reader that gives one layer per channel (several image layers, or one with a
     channel_axis) has them stacked as channels, in the order napari would list them. The axes are the file's (see
     axes_for); missing ones get length 1, so a 2D (y, x) image gives (1, 1, y, x).
-    One timepoint of a time series ('<file> [t<k>]') is read with tifffile alone: memory-mapped where the file allows
-    it, so the other timepoints aren't read; else the whole file is read and the timepoint taken.
-    Raises ValueError if the file holds no image, its images aren't all the same size, it isn't 2D to 5D, or (read
-    whole) it holds more than one timepoint.
+    One timepoint of a time series ('<file> [t<k>]') is read with tifffile alone (see this group's description).
+    Raises ValueError if the file holds no image, its images aren't all the same size, it isn't 2D to 5D, (read whole)
+    it holds more than one timepoint, or (one timepoint) its shape has changed since it was listed.
     """
     file, t = image_file(path)
     if t is not None:
@@ -1567,7 +1601,7 @@ def _read_file(path, reader):  # image file -> its array as napari opens it (axe
         raise ValueError("the file's images (one per channel) aren't all the same size")
     return np.stack(images)
 
-class _Stopped(Exception):  # raised in a worker between two steps once Stop has been pressed
+class _Stopped(Exception):  # raised in a worker before its next step or table once Stop has been pressed
     pass
 
 @dataclass
@@ -1618,11 +1652,12 @@ class BatchRun(harmony.ProgressWindow):  # the progress window: runs the pipelin
     STOPPING = "Stopping: the images being analysed stop after their current step"
 
     def __init__(self, steps, images, threads, title, folder, suffix, on_finished,  # suffix: ends each file's name
-                 read=None, notes=(), parent=None):  # on_finished(): called once the tables are saved
+                 read=None, notes=(), parent=None):
         """
-        read: read(path) -> image array, used for every image instead of napari's readers (a Harmony archive's
-        HarmonySource.read); None: the files are read as napari would. notes: lines logged after the run's first.
-        The writer thread writes the tables as well as the run log, so the files are written in order.
+        on_finished(): called once the tables are saved. read: read(path) -> the image array, or (array, notes), used
+        for every image instead of napari's readers (a Harmony archive's HarmonySource.read); None: the files are read
+        as napari would. notes: lines logged after the run's first. The writer thread writes the tables as well as the
+        run log, so the files are written in order.
         """
         super().__init__(title, len(images), threads, on_finished, "Stop after the images being analysed",
                          "batch-writer", parent)
@@ -1782,34 +1817,37 @@ class BatchRun(harmony.ProgressWindow):  # the progress window: runs the pipelin
 #                                         called by BatchRun
 #     |- result_layers                    each result's channel and parent
 #     |- _default_tables(results)         each result's properties; Foci_per_<objects> for each parent
-#     |- for each data step: its type's tables(step, results) => its _Tables
-#          _channel_intensity_tables, _morphology_tables, _foci_counts_tables, _colocalisation_tables
-#     |- _combined_tables(tables, results) per_<result>_analysis for each result; its per-object tables marked as
+#     |- tables(step, results)            each data step's _Tables, by its type's: _channel_intensity_tables,
+#                                         _morphology_tables, _foci_counts_tables or _colocalisation_tables
+#     |- _combined_tables                 per_<result>_analysis for each result; its per-object tables marked as
 #                                         combined into it (not saved; their Summary is)
 #     |- _file_name                       each table's name with characters files can't have replaced
-#   check(settings) of each data step type => problems with its settings
+#   a data step type's check(settings) => problems with its settings
 #                                         called by step_problems
 #     _check_channel_intensity, _check_morphology, _check_foci_counts (|- _threshold_levels), _check_colocalisation
-#   _measure_...(names, settings, measurements) => one table's columns for one image (group 6 does the measuring)
-#                                         called by _analyse_image, through each _Table's measure
+#   _measure_...(..., measurements)    => one table's columns for one image (group 6 does the measuring)
+#                                         called by _analyse_image, as each _Table's measure (names, settings bound)
 #     _measure_combined                   its source tables' columns, from their own measure functions
 #   sample_name(path)                  => sample name (with _t<k> for a timepoint), image number (None if none)
 #                                         called by _Output
 
 @dataclass
 class _Table:  # one output table: a .csv file (and, for some, its Summary file) in the run's output folder
-    key: str            # file name without .csv, unique in the run (plan_tables makes it so)
-    kind: str           # 'part', 'objects', 'thresholds' or 'histogram' (see this group's description)
-    columns: list       # part: its columns (None for one with no name); objects: data columns after Object;
-                        # thresholds: column names, one per N; histogram: column names (foci count, objects)
-    measure: object     # measure(_ImageMeasures) -> {column: one value per object}, for one image (worker threads)
-    summary: bool = False  # objects tables: also Summary_<key>.csv, each sample's means
-    levels: tuple = ()  # thresholds: each N, in the order of columns
-    rows: str = None    # per-object tables (part and objects): the result whose objects are its rows
-    combine: tuple = () # per-object tables: what each column gives per_<rows>_analysis, as (column in its values,
-                        # its name there, what it measures: tables measuring the same thing give one column)
-    combined_into: object = None  # per-object tables: the _Table per_<rows>_analysis holding all their columns
-                                  # (this one's own file isn't saved; its Summary, if any, is)
+    key: str                      # file name without .csv, unique in the run (plan_tables makes it so)
+    kind: str                     # 'part', 'objects', 'thresholds' or 'histogram' (see this group's description)
+    columns: list                 # part: its columns (None for one with no name); objects: data columns after
+                                  # Object; thresholds: column names, one per N; histogram: column names (foci
+                                  # count, objects)
+    measure: object               # measure(_ImageMeasures) -> {column: one value per object}, for one image (worker
+                                  # threads)
+    summary: bool = False         # objects tables: also Summary_<key>.csv, each sample's means
+    levels: tuple = ()            # thresholds: each N, in the order of columns
+    rows: str = None              # per-object tables (part and objects): the result whose objects are its rows
+    combine: tuple = ()           # per-object tables: what each column gives per_<rows>_analysis, as (column in its
+                                  # values, its name there, what it measures: tables measuring the same thing give
+                                  # one column)
+    combined_into: object = None  # per-object tables: the _Table per_<rows>_analysis holding all their columns (this
+                                  # one's own file isn't saved; its Summary, if any, is)
 
 PROPERTY_TYPES = ["Sum intensity", "Size", "Intensity per pixel"]  # <result>_properties' columns
 INTENSITY_STATS = ("Sum", "Median", "Mean")  # Calculate intensity's tick boxes
@@ -1819,7 +1857,7 @@ MORPHOLOGY_FEATURES = {  # Calculate morphology's tick boxes -> the features (co
     "Lengths": ("Max length", "Min width", "Major axis", "Minor axis", "Aspect ratio"),
 }
 
-def plan_tables(steps):  # the tables a pipeline saves -> list of _Table, in order, file names unique
+def plan_tables(steps):  # the tables a pipeline makes -> list of _Table, in order, file names unique
     layers = result_layers(steps)
     tables = _default_tables(layers)
     for step in steps:
@@ -1837,7 +1875,7 @@ def plan_tables(steps):  # the tables a pipeline saves -> list of _Table, in ord
         taken.update({key.lower(), ("Summary_" + key).lower()})
     return tables
 
-def _default_tables(layers):  # the tables every pipeline saves: each result's properties, foci per parent object
+def _default_tables(layers):  # the tables every pipeline makes: each result's properties, foci per parent object
     tables = []
     for name in layers:
         combine = (("Size", f"{name} size", ("size",)), ("Sum intensity", f"{name} sum intensity", ("sum",)),
@@ -1863,10 +1901,9 @@ def _same_names(columns):  # [(column, what it measures)] -> combine entries kee
 
 def _combined_tables(tables, layers):  # per_<result>_analysis for each result: its per-object tables side by side
     """
-    Its columns: the parent object (results with a parent), then each per-object table's columns in turn, leaving out
-    those that measure what an earlier one did (e.g. Foci_per_<result>'s size, also in <result>_properties). A name
-    used by an earlier column that measures something else gets [1], [2], ... added. Each source table's
-    combined_into is set to it. Every result has one (its properties are always measured).
+    Its columns are those of this group's description. A name used by an earlier column that measures something else
+    gets [1], [2], ... added. Each source table's combined_into is set to it. Every result has one (its properties are
+    always measured).
     """
     combined = []
     for name in layers:
@@ -1914,7 +1951,7 @@ CHANNEL_INTENSITY_OPTIONS = dict(  # Calculate intensity's widget options
 def _check_channel_intensity(settings):  # Calculate intensity: at least one of Sum, Median and Mean ticked
     return [] if any(settings[stat] for stat in INTENSITY_STATS) else ["tick at least one of Sum, Median and Mean"]
 
-def _channel_intensity_tables(step, layers):  # Calculate intensity: a part table for each of Sum, Median, Mean
+def _channel_intensity_tables(step, layers):  # Calculate intensity: a part table for each of Sum, Median, Mean ticked
     settings = step.settings
     name, channel, bgnorm = settings["Layer"], settings["Channel"], settings["bgnorm"]
     return [_Table(f"{stat.lower()}_channel{channel}_per_{name}{'_bgnorm' if bgnorm else ''}", "part", [None],
@@ -2075,7 +2112,7 @@ def _measure_combined(name, parent, parent_column, picks, measures):  # per_<res
         owner = measures.parents(name, parent)[ids].astype(np.float64)
         owner[owner == 0] = np.nan
         chunk[parent_column] = owner
-    for measure, columns in picks:  # the sources' measurements are already worked out (kept by _ImageMeasures)
+    for measure, columns in picks:  # each source's measure: what they share is worked out once (_ImageMeasures)
         values = measure(measures)
         for column, title in columns:
             chunk[title] = values[column]
@@ -2127,6 +2164,7 @@ def sample_name(path):  # image -> (sample name, image number; None if it has no
 #   backgrounds(result, channel)       => by label, the background of its parent object: its median without the
 #                                         result's voxels (medians, parents)
 #   intensity(result, channel, stat, bgnorm) => Sum / Median / Mean of each object, background subtracted if bgnorm
+#                                               (from sums, medians and backgrounds; not itself kept)
 #   foci_per_object(foci, objects)     => by object label: number of foci, their voxels, their sum (parents, sums)
 #   overlapping(a, b)                  => by a's label: whether it shares a voxel with any object of b
 #     |- _overlapping
@@ -2137,13 +2175,16 @@ def sample_name(path):  # image -> (sample name, image number; None if it has no
 #               |- _outline_features      the features of one outline: 1. area, axes  2. perimeter  3. convex hull
 #                                         and the pixels in it  4. Max length, Min width
 #                    |- _convex_hull      of the pixel centres, then of the hull's pixels' corners
-#                         |- _turn           which way three points turn
+#                         |- _turn        which way three points turn
 #                    |- _gcd              pixel centres on each hull edge, for Pick's theorem
 #                    |- _ferets           Max length and Min width (rotating callipers)
+# FLOW (separate helpers, not one chain; "=>" is what each returns)
+#   image_channel(image, c)            => one channel's (z, y, x) stack (ValueError if the image hasn't it)
+#                                         called by _ImageMeasures.channel and immersa.py's _batch_channel
 
 def image_channel(image, c):  # one channel of a (channel, z, y, x) or (z, y, x) array; ValueError if it hasn't it
     """
-    A 3D array is one channel (0). Used by the measurements here and by immersa.py's pipeline steps.
+    A 3D array is one channel (0).
     """
     n_channels = image.shape[0] if image.ndim == 4 else 1
     if not 0 <= c < n_channels:
@@ -2230,7 +2271,7 @@ class _ImageMeasures:  # one image's results, and measurements of them, each wor
 def _label_sums(labels, values, n_labels):  # (voxels, sum of values) by label, in one pass
     lab, val = labels.ravel(), values.ravel()
     sizes = np.zeros(n_labels + 1, np.int64)
-    sums = np.zeros(n_labels + 1, np.float64)  # float64: exact for integer images up to 2**53
+    sums = np.zeros(n_labels + 1, np.float64)  # float64: exact for integer images while a sum stays below 2**53
     for i in range(lab.size):
         k = lab[i]
         if k != 0:
@@ -2358,8 +2399,7 @@ PERIMETER_WEIGHTS[[13, 23]] = (1 + math.sqrt(2)) / 2
 @njit(cache=True, nogil=True)
 def _outlines(labels, ids, boxes):  # each object's outline features -> (len(ids), 12) float64, as OUTLINE_FEATURES
     """
-    boxes: each object's bounding box as (z, y, x start, z, y, x stop). An object's outline is built from its own box,
-    so objects that overlap seen from above don't mix.
+    boxes: each object's bounding box as (z, y, x start, z, y, x stop), in ids order.
     """
     out = np.empty((len(ids), N_OUTLINE_FEATURES))
     for i in range(len(ids)):
@@ -2521,8 +2561,9 @@ def _ferets(corners):  # (largest, smallest) calliper width of a convex polygon 
 ###   7. RESULT TABLES                                                                                               ###
 ###                                                                                                                  ###
 ########################################################################################################################
-# Each run saves into a folder in the image folder (for a Harmony archive, the archive folder) named after the pipeline
-# file (made by its first run; later runs add to it). Every file a run saves has a name ending in
+# Each run saves into a folder named after the pipeline file (made by its first run; later runs add to it), in the
+# image folder, or for a Harmony archive in the folder chosen (for an hs or measurement folder, the archive folder above
+# it: HarmonySource.folder, immersa_harmony_tools.py's archive_root). Every file a run saves has a name ending in
 # '_<pipeline>_<date>_<time>' (the time Run! was clicked, to the second, with [1], [2], ... added if already used), so
 # each file says which run made it:
 #   <pipeline>_<date>_<time>.json             the steps run, with their settings (written from them, not copied: any
@@ -2533,31 +2574,31 @@ def _ferets(corners):  # (largest, smallest) calliper width of a convex polygon 
 # end. The tables are written as the images are analysed, to files whose names end in _incomplete (after the run's
 # suffix: <table>_<pipeline>_<date>_<time>_incomplete.csv), so a crash or a quit loses at most the last images: the
 # per-object tables (per_<result>_analysis) have each image's rows added as it ends. The per-sample tables (Summary,
-# thresholds, histogram) are only written at the end. When every image has ended, every
-# table is written in full, its rows in image order (the images end in any order), the summaries added, and the
-# _incomplete files removed. A stopped run's tables are written the same way but keep _incomplete in their names, as
-# they hold only the images analysed before Stop. Failed images are left out (the run log says which). A file that can't
-# be written (e.g. open in Excel, which locks it) is reported once; the run goes on, and if it is a finished table, its
-# _incomplete file is kept.
+# thresholds, histogram) are only written at the end. When every image has ended, every table is written in full, its
+# rows in image order (the images end in any order), the summaries added, and the _incomplete files removed. A stopped
+# run's tables are written the same way but keep _incomplete in their names, as they hold only the images analysed
+# before Stop. Failed images are left out (the run log says which). A file that can't be written (e.g. open in Excel,
+# which locks it) is reported once; the run goes on, and if it is a finished table, its _incomplete file is kept.
 # Cells: whole numbers as they are, others to 4 decimals (4 significant figures below 0.01), empty for none; files are
 # UTF-8 with a byte order mark, so Excel reads µ, ², ... right. The objects tables start with File name, Sample and
 # Object (the object's label in the result); the summaries and thresholds tables with Sample, n images and n objects;
 # the histograms with the number of foci.
-# All of _Output's methods run in the writer thread, one at a time.
+# _Output is made in the main thread; all its other methods run in the writer thread, one at a time.
 #
-# FLOW (in call order; _Output's methods are called by BatchRun through _save)
-#   Run! click             -> make_output_folder(image folder, pipeline file, steps) => the folder, the names' suffix;
-#                                                       |- write_pipeline: the steps run saved there
+# FLOW (in call order; _Output's methods are called by BatchRun, in the writer thread)
+#   Run! click             -> make_output_folder(image folder, pipeline file, steps) => the folder, the names' suffix
+#                               |- write_pipeline                                       the steps run saved there
 #   run started            -> _Output.start()          => objects tables' _incomplete files, with their header rows
 #   each line logged       -> _Output.log(text)        => line added to the run log
 #   each image analysed    -> _Output.add(image, its columns)
 #     1. kept, for the finished tables
-#     2. _append_csv(objects table's _incomplete file, _object_rows) for each objects table
+#     2. for each objects table not combined: _append_csv(its _incomplete file, _object_rows)
+#          |- _attempt                                    an OSError: a message, once per file (start's too)
 #   every image ended      -> _Output.finish(complete)
-#     1. for each table, _files(table)  => its files' header and rows:
-#          objects: _object_rows, and _summary; thresholds: _thresholds; histogram: _histogram;
-#          combined into per_<result>_analysis: only its _summary (if any)
-#        _write_csv(each file), named _incomplete if the run was stopped
+#     1. for each table: _files(table)                 => its files' header and rows: objects: _object_rows and
+#                                                         _summary; thresholds: _thresholds; histogram: _histogram;
+#                                                         combined into per_<result>_analysis: its _summary only, if any
+#        _write_csv(each file)                            named _incomplete if the run was stopped (OSError: a message)
 #     2. only if complete: the _incomplete files of the tables written removed
 #   => .csv tables and messages for the progress window (tables saved, files that couldn't be written)
 
@@ -2566,9 +2607,9 @@ LOG_FILE = "run_log"  # the run log's name, before the run's suffix and .txt
 
 def make_output_folder(image_folder, pipeline_path, steps):  # a run's output folder and names -> (folder, suffix)
     """
-    The folder is <image folder>/<pipeline>, made if it isn't there (later runs of the same pipeline add to it). The
-    suffix, '_<pipeline>_<date>_<time>', ends the name of each of the run's files; the steps run are saved there as
-    <pipeline>_<date>_<time>.json. A suffix already used in the folder gets [1], [2], ... added.
+    image_folder: where the output folder goes (for a Harmony archive, HarmonySource.folder). <pipeline> is the
+    pipeline file's name without its extension, made safe for a file name (_file_name). Raises OSError if the folder
+    can't be made or the steps can't be written there.
     """
     stem = _file_name(os.path.splitext(os.path.basename(pipeline_path))[0])
     folder = os.path.join(image_folder, stem)
@@ -2581,7 +2622,7 @@ def make_output_folder(image_folder, pipeline_path, steps):  # a run's output fo
     write_pipeline(os.path.join(folder, f"{stem}_{stamp}.json"), steps)  # the steps as run, defaults filled in
     return folder, f"_{stem}_{stamp}"
 
-class _Output:  # a run's tables and run log, in its output folder (methods run in the writer thread)
+class _Output:  # a run's tables and run log, in its output folder (methods but __init__ run in the writer thread)
     def __init__(self, folder, suffix, tables, images):  # suffix: ends every file name; images: paths, in order
         self.folder, self.suffix, self._tables, self._images = folder, suffix, tables, images
         self._names = {path: (os.path.basename(path), sample_name(path)[0]) for path in images}  # (file, sample)
@@ -2617,7 +2658,7 @@ class _Output:  # a run's tables and run log, in its output folder (methods run 
                 messages += self._attempt(incomplete, partial(_append_csv, incomplete, rows))
         return messages
 
-    def finish(self, complete):  # every table written in full, with the summaries; complete: all images ended
+    def finish(self, complete):  # every table written in full, with the summaries; complete: the run wasn't stopped
         suffix = "" if complete else INCOMPLETE
         messages, written = [], 0
         for table in self._tables:

@@ -178,9 +178,10 @@ values they share, else ranges, and their total size).
 - **Plate name** (bottom left) renames the selected plates. Plates and wells can share names: wells with the same name
   on plates with the same name are one sample.
 - The window counts the plates, wells and images used.
-- **View image** (top right) lists the selected wells' images by well and number (`A1_1`, `A1_2`, ...; excluded
-  wells' too, in red; hover over one for its name); **Add** loads the chosen one into the main window as an image layer, flatfield corrected as it is analysed
-  (a time series with all its timepoints), ready for Find nuclei and the other panels.
+- **View image** (top right) lists the selected wells' images by well and number (`A1_1`, `A1_2`, ...; excluded wells'
+  too, in red; hover over one for its name); **Add** loads the chosen one into the main window as an image layer,
+  flatfield corrected as it is analysed (a time series with all its timepoints), ready for Find nuclei and the other
+  panels.
 - **Save** writes the layout as a `.csv` file and **Load** reads one; either makes it the layout in use and shows a
   summary of each plate and sample name with its number of images. Changes that aren't saved aren't used.
   **Close** hides the window (it comes back as you left it).

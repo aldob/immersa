@@ -1,7 +1,6 @@
 # The immersa command, and python -m immersa: immersa [images ...]. Reads the command line before napari is loaded, so
-# --help and --version answer at once (and without a display), then shows the splash (splash.py: Immersa's icon in the
-# middle of the screen, from a process of its own, until Immersa's window is ready) and starts the app: immersa.py's
-# main.
+# --help and --version answer at once (and without a display), then shows the splash (splash.py) until Immersa's window
+# is ready, and starts the app: immersa.py's main.
 # immersa-app is the same app for the installers' shortcuts, with no console window: on Windows a GUI program, on macOS
 # and Linux started from Immersa.app or the applications menu. Whatever it prints goes to a log file (unless it runs
 # in a terminal), and if it fails to start, a message box says so and where the log is.

@@ -40,7 +40,7 @@
 #    9. HARMONY COMPILE PANEL    the panel in the main window's dock, and the progress window (its base: both's)
 #
 # Conventions:
-#   - a "plate" is one measurement of the archive (its hs/<GUID> folder); a "well" is named 'r<row>c<col>', e.g.
+#   - a "plate" is one measurement of an archive (its hs/<GUID> folder); a "well" is named 'r<row>c<col>', e.g.
 #     'r01c01', as Harmony names it (rows A, B, ... and columns 1, 2, ... in the layout window and file); a "field" is
 #     one imaged position of a well; a "plane" is one z slice of one channel at one timepoint, one TIFF in the archive
 #   - a well's "name" is its NAME_PARTS parts joined with _ (else its Harmony name); its images are named
@@ -53,9 +53,10 @@
 #     looks_like_archive, thread_counts (the Threads both panels start at), memory_warning and ProgressWindow (both
 #     progress windows'), and what both files' windows share: FLAG_COLOUR, highlight_colour, header_style,
 #     header_button, clock_text and plural
-#   - widgets are only touched in the main (Qt) thread; the reading thread only searches for archives and reads their
-#     metadata (and repairs damaged index files once the user agrees), the worker threads (Batch analyse's and the
-#     compile's) only read planes and write files, and the compile's log thread only writes its log
+#   - widgets are only touched in the main (Qt) thread; an ArchiveChoice's reading thread only searches for archives and
+#     reads their metadata (and repairs damaged index files once the user agrees), View image's reading thread only
+#     reads a field's planes, this file's code on the worker threads (Batch analyse's and the compile's) only reads
+#     planes and writes files, and the compile's writer thread only writes its log
 #   - this file imports neither immersa.py nor immersa_pipeline_tools.py: the compile panel tells immersa.py where it
 #     wrote, and immersa.py hands that folder to Batch analyse
 
@@ -117,7 +118,7 @@ from superqt import QElidingLabel  # a label that shortens its text with '...' t
 # says (relative to images/); the files aren't listed or checked here (on a network drive, listing 100,000+ files can
 # take minutes), but when a field is read (group 4). A measurement's Plate is kept (the cache) while its kw.txt and
 # index.xml are unchanged (same size and modification time), so reading the archive again, e.g. at Compile! or Run!,
-# takes no time.
+# is quick (only the small kw.txt and flatfield files are read again).
 # The index is compared with the kw.txt's counts and anything that doesn't match is returned as a warning (an
 # interrupted copy, or a measurement stopped early); nothing is changed. A measurement that can't be read is skipped
 # with a warning, so a folder with no usable measurement returns its reasons. An index.xml that is whole but has other
@@ -128,8 +129,6 @@ from superqt import QElidingLabel  # a label that shortens its text with '...' t
 # IMAGES.sqlite database and UUID named TIFFs) are not read. A plate's size is its index's PlateRows x PlateColumns;
 # an index without them (or with wells outside them) gets the smallest standard plate (6 to 1536 wells) holding its
 # wells.
-# Lengths are in µm (Harmony stores metres), times in seconds. A well is named 'r<row>c<col>', e.g. 'r01c01', as
-# Harmony names its files.
 #
 # FLOW (in call order; "=>" is what each step passes on)
 #   read_archive(folder, flatfield, progress, searching)
@@ -153,8 +152,9 @@ from superqt import QElidingLabel  # a label that shortens its text with '...' t
 #             folder (_archive_of), experiment, magnification (_magnification), image files' size => Plate
 #          f. _cross_check(keywords, plate)               warnings
 #        only if flatfield: _flatfield_profiles(measurement folder, plate) => a copy of the Plate with its profiles
-#          |- _flatfield_texts                            profile text by ChannelID: flatfieldcorrection folder, else
-#               |- _extract_flatfield_profiles            the index's (kept from step d)
+#          |- _flatfield_texts                            profile text by ChannelID: the flatfieldcorrection folder's,
+#                                                         else the index's (kept from step d)
+#               |- _extract_flatfield_profiles            the profiles of one xml in the flatfieldcorrection folder
 #          |- _parse_flatfield_profile, _parse_profile_text   Harmony's {Key: value, ...} text, read recursively
 #   => [Plate] in archive and GUID order, warnings
 # FLOW (separate helpers, not one chain; "=>" is what each returns)
@@ -185,27 +185,27 @@ DAMAGED = ".damaged"  # added to the name of a repaired index.xml's original, ke
 
 @dataclass
 class Plate:  # one measurement (plate) of an archive, as its kw.txt and images/index.xml describe it
-    guid: str              # the measurement folder's name
-    name: str              # PLATENAME (the GUID if the kw.txt has none)
-    images_dir: str        # its images folder
-    images: dict           # (well, FieldID, PlaneID, ChannelID, TimepointID) -> plane file path from its URL (None:
-                           # empty URL); not checked to be on disk
-    time_offsets: dict     # the same keys -> seconds since the measurement started (where the index gives one)
-    channel_ids: list      # the ChannelIDs in the index, ascending
-    channel_names: list    # their names, in channel_ids order (a repeated name gets ' (ch<ID>)' added)
-    wells: list            # 'r01c01', ... in the index, sorted
-    field_ids: dict        # well -> its FieldIDs, ascending (per well: some wells may have fewer fields)
-    plane_ids: list        # PlaneIDs, ascending
-    time_ids: list         # TimepointIDs, ascending
-    voxel_size: list       # [x, y, z] in µm; None where unknown
-    flatfield: dict        # ChannelID -> flatfield profile (dicts and lists); empty unless read with flatfield on
-    rows: int              # the plate's rows (A, B, ...) and columns (1, 2, ...): its size, not only its wells'
+    guid: str                     # the measurement folder's name
+    name: str                     # PLATENAME (the GUID if the kw.txt has none)
+    images_dir: str               # its images folder
+    images: dict                  # (well, FieldID, PlaneID, ChannelID, TimepointID) -> plane file path from its URL
+                                  # (None: empty URL); not checked to be on disk
+    time_offsets: dict            # the same keys -> seconds since the measurement started (where the index gives one)
+    channel_ids: list             # the ChannelIDs in the index, ascending
+    channel_names: list           # their names, in channel_ids order (a repeated name gets ' (ch<ID>)' added)
+    wells: list                   # 'r01c01', ... in the index, sorted
+    field_ids: dict               # well -> its FieldIDs, ascending (per well: some wells may have fewer fields)
+    plane_ids: list               # PlaneIDs, ascending
+    time_ids: list                # TimepointIDs, ascending
+    voxel_size: list              # [x, y, z] in µm; None where unknown
+    flatfield: dict               # ChannelID -> flatfield profile (dicts, lists); empty unless read with flatfield on
+    rows: int                     # the plate's rows (A, B, ...) and columns (1, 2, ...): its size, not only its wells'
     columns: int
-    measured: str = ""     # MeasurementStartTime as the index gives it ('' if it has none)
-    archive: str = ""      # the archive folder it is in (_archive_of its measurement folder)
-    experiment: str = ""   # the kw.txt's EXPERIMENT (the archive folder's name if it has none)
-    magnification: str = ""  # the kw.txt's MAGNIFICATION, e.g. '63' ('' if it has none)
-    data_size: int = None  # the kw.txt's __IMAGEFILESIZE: bytes of its image files (None if it has none)
+    measured: str = ""            # MeasurementStartTime as the index gives it ('' if it has none)
+    archive: str = ""             # the archive folder it is in (_archive_of its measurement folder)
+    experiment: str = ""          # the kw.txt's EXPERIMENT (the archive folder's name if it has none)
+    magnification: str = ""       # the kw.txt's MAGNIFICATION, e.g. '63' ('' if it has none)
+    data_size: int = None         # the kw.txt's __IMAGEFILESIZE: bytes of its image files (None if it has none)
     flatfield_texts: dict = None  # ChannelID -> FlatfieldProfile text in the index (used without a
                                   # flatfieldcorrection folder)
 
@@ -264,9 +264,10 @@ def find_archives(folder, progress=None):  # folder chosen -> [archive folders f
     An archive folder (holding hs), its hs folder or one measurement folder chosen: that archive (or measurement) only.
     Else its subfolders, theirs and so on are searched a level at a time, down to ARCHIVE_DEPTH folders below it. A
     folder holding hs is an archive; so is a measurement folder outside an hs folder (an archive of one measurement).
-    Neither is searched further, nor are hidden folders (names starting with '.') and NOT_SEARCHED folders; a folder
-    below the one chosen that can't be listed is skipped. progress: progress(folders searched, archives found), called
-    as each folder is listed (from the thread searching). Raises OSError if the folder chosen can't be listed.
+    Neither is searched further; hidden folders (names starting with '.') and NOT_SEARCHED folders are skipped (not even
+    checked), as is a folder below the one chosen that can't be listed. progress: progress(folders searched, archives
+    found), called as each folder is listed (from the thread searching). Raises OSError if the folder chosen can't be
+    listed.
     """
     folder = os.path.normpath(folder)
     if os.path.isdir(os.path.join(folder, "hs")):
@@ -501,27 +502,26 @@ class DamagedIndex(str):  # a warning about an index.xml with data after its end
     The text is the warning (a str, so it goes wherever a warning does); path is the index.xml, end the bytes up to
     and including its end (the root element's end tag), extra the bytes after it; name and guid are the plate's.
     """
-    def __new__(cls, text, path, end, extra, name, guid):
+    def __new__(cls, text, path, end, extra, name, guid):  # the warning's text, with the rest as its attributes
         warning = super().__new__(cls, text)
         warning.path, warning.end, warning.extra, warning.name, warning.guid = path, end, extra, name, guid
         return warning
 
 def _document_end(index_path):  # an xml that can't be read -> bytes up to its root's end, if only what follows is bad
     """
-    An index.xml written over a longer one without being cut to its new length (by a sync client, a network drive or an
-    interrupted copy) holds the whole document, then the old file's last bytes (or zeros). The file is read as a stream
-    until its root element ends: if the xml is well formed up to there and something other than white space follows,
-    returns the number of bytes up to and including the root's end tag. None if the xml is bad within the document or
-    is cut short (neither can be repaired), or if the file can't be read.
+    The file is read as a stream until its root element ends: if the xml is well formed up to there and something
+    other than white space follows (e.g. the last bytes of the longer file it was written over, or zeros), returns the
+    number of bytes up to and including the root's end tag. None if the xml is bad within the document or is cut short
+    (neither can be repaired), or if the file can't be read.
     """
     parser = expat.ParserCreate()
     depth, end_tag = 0, None  # elements open; where the root's end tag starts
 
-    def start(name, attributes):
+    def start(name, attributes):  # an element opens: one level deeper
         nonlocal depth
         depth += 1
 
-    def end(name):
+    def end(name):  # an element closes: one level up; at the root's end, where its end tag starts is kept
         nonlocal depth, end_tag
         depth -= 1
         if depth == 0 and end_tag is None:
@@ -554,8 +554,8 @@ def repair_index(damaged):  # DamagedIndex -> path the original is kept at; the 
     """
     The first damaged.end bytes are written to a temporary file beside it, which must read as an index with images
     (_read_index); then the original is renamed <name>.damaged (.damaged.2, ... if taken), and the temporary file takes
-    its name. Raises ValueError if the file has changed since it was checked or the cut file can't be read, OSError if
-    a file can't be written or renamed; either way the index.xml is left as it was.
+    its name. Raises ValueError if the file's size has changed since it was checked or the cut file can't be read,
+    OSError if a file can't be written or renamed; either way the index.xml is left as it was.
     """
     path, part = damaged.path, damaged.path + TEMPORARY
     if os.path.getsize(path) != damaged.end + damaged.extra:
@@ -609,7 +609,7 @@ def _plate_size(field_ids, rows, columns):  # (rows, columns) of a plate: the in
         return rows, columns
     return next(((r, c) for r, c in STANDARD_PLATES if r >= last_row and c >= last_column), (last_row, last_column))
 
-def _to_um(element):  # a length element -> µm, from its Unit (metres if it has none, as Harmony writes)
+def _to_um(element):  # a length element -> µm, from its Unit (metres, as Harmony writes, if it has none or isn't known)
     factors = {"m": 1e6, "mm": 1e3, "um": 1.0, "µm": 1.0, "nm": 1e-3}
     return float(element.text) * factors.get(element.attrib.get("Unit", "m"), 1e6)
 
@@ -623,7 +623,7 @@ def _whole(value):  # a count (from the kw.txt or the index) as a whole number; 
     except (TypeError, ValueError):
         return None
 
-def _archive_of(measurement):  # a measurement folder -> its archive folder: the one holding its hs (else its folder)
+def _archive_of(measurement):  # a measurement folder -> its archive: the folder holding its hs, else the one it is in
     hs = os.path.dirname(os.path.normpath(measurement))
     return os.path.dirname(hs) if os.path.basename(hs).lower() == "hs" else hs
 
@@ -754,8 +754,9 @@ def _parse_profile_text(text, pos=0):  # Harmony's profile text from pos -> (val
 
 def archive_root(folder):  # folder chosen -> the folder compiled files and Batch analyse's tables go in by default
     """
-    The archive folder where the folder chosen is an archive's hs folder or one of its measurement folders; else the
-    folder chosen itself (an archive folder, or a folder with archives below it). Nothing below it is searched.
+    The archive folder where the folder chosen is an hs folder or a measurement folder (_archive_of: for a measurement
+    folder outside an hs folder, the folder it is in); else the folder chosen itself (an archive folder, or a folder
+    with archives below it). Nothing below it is searched.
     """
     folder = os.path.normpath(folder)
     if os.path.isdir(os.path.join(folder, "hs")):
@@ -803,8 +804,7 @@ def _no_measurements(folder, warnings=()):  # message: no usable measurement in 
 # window (group 5) and kept as a .csv file, which can also be edited by hand (e.g. in Excel, saved as CSV). Each plate
 # can be renamed (several plates may share a name); each well's name has NAME_PARTS parts, joined with _ (empty parts
 # left out), so that one part can be set for a column and another for a row. A well whose parts are all empty takes
-# its Harmony name, e.g. 'r01c01'. Channels are not part of a layout: they are always the archive's, by name, in
-# ChannelID order.
+# its Harmony name, e.g. 'r01c01'. Channels are not part of a layout: they are always the archive's (see the header).
 # The file holds a block per plate, with a blank row between blocks:
 #   Plate,<plate name>,Measurement,<GUID>      the plate's name (edit it to rename the plate); its GUID matches the
 #                                              block to its measurement when the file is read
@@ -816,24 +816,28 @@ def _no_measurements(folder, warnings=()):  # message: no usable measurement in 
 # with an empty cell is excluded (a row cut short, as Excel may save it, has empty cells at its end). A block whose
 # GUID isn't in the archive is skipped, an imaged well whose row or column is missing from its block keeps its Harmony
 # name, and a plate with no block keeps every well: each is a warning. A file with no plate of the archive is refused
-# (LayoutError). Characters that can't be in a file name (\ / : * ? " < > |) become _ (clean_name), in the window and
-# when a file is read.
+# (LayoutError). Characters that can't be in a file name (\ / : * ? " < > |) become _ (clean_name): in the window as a
+# name is set, in a well's name as a file is read, and in a plate's name from a file as its images are named.
 #
 # FLOW (separate helpers, not one chain; "=>" is what each returns)
 #   default_layout(plates)              => Layout: Harmony's plate names, every well, Harmony's well names
+#                                          called by groups 2, 3 and 6
 #   well_name(layout, GUID, well)       => the well's name: its parts joined with _, else its Harmony name
+#                                          called by groups 2, 3 and 5
 #   clean_name(text)                    => text with characters files can't have replaced
+#                                          called by groups 2, 3 and 5
 #   write_layout(path, layout, plates)  => the layout .csv
+#                                          called by the layout window's Save (group 5)
 #     |- row_label                         1 -> 'A', 27 -> 'AA'
 #   read_layout(path, plates)           => Layout, warnings (LayoutError: unreadable, or no plate of the archive)
+#                                          called by Load (_load_layout_file, group 5) and _layout_or_default
 #     |- _row_number                       'A' -> 1, 'AA' -> 27 (None if not a row label)
 #     |- split_name                        a name -> its NAME_PARTS parts
-#                                          called by Load (_load_layout_file, group 5)
 #   _layout_or_default(path, plates)    => read_layout's Layout and warnings, or default_layout's with no file (None)
 #                                          called at each Compile! / Run! (the file read again: it may have changed)
 
 NAME_PARTS = 4  # parts of a well's name, joined with _
-LAYOUT_FILTER = "Layout (*.csv)"
+LAYOUT_FILTER = "Layout (*.csv)"  # the layout file dialogs' file type
 UNSAFE = re.compile(r'[\\/:*?"<>|\x00-\x1f]')  # characters a file name can't hold (on Windows)
 
 class LayoutError(Exception):  # a layout file that can't be used with the archive; the message is for the user
@@ -965,13 +969,12 @@ def _layout_or_default(path, plates):  # -> (Layout, warnings): the layout file'
 ###   3. FIELDS                                                                                                      ###
 ###                                                                                                                  ###
 ########################################################################################################################
-# A field (one imaged position of a well) is one image for Immersa: its planes, as [timepoint][channel][plane] file
-# paths, make a (channel, z, y, x) stack for each timepoint, with the channels in ChannelID order. A plane the index
-# doesn't list is None, and read as a blank plane. Each field of a well not excluded is named as its file is when
-# compiled:
+# A field is one image for Immersa: its planes, as [timepoint][channel][plane] file paths, make a (channel, z, y, x)
+# stack for each timepoint, with the channels in ChannelID order. A plane the index doesn't list is None, and read as a
+# blank plane. Each field of a well not excluded is named as its file is when compiled:
 #   <well name>_<plate name>_<n>.tiff
-# where n is 1, 2, ... over the fields of all the wells with that well name and plate name, in plate (GUID) order,
-# then well order (r01c01, r01c02, ...). The Batch analyse sample is the name without _<n> (see
+# where n is 1, 2, ... over the fields of all the wells with that well name and plate name, in plate order (archive,
+# then GUID), then well order (r01c01, r01c02, ...). The Batch analyse sample is the name without _<n> (see
 # immersa_pipeline_tools.py), so each well (or each group of wells named the same) is a sample, and each of its fields
 # an image of it. With split_timepoints, a field of a plate with more than one timepoint becomes one entry per
 # timepoint, named <well name>_<plate name>_t<k>_<n>.tiff (k = 1, 2, ... in timepoint order), so each timepoint is a
@@ -990,18 +993,20 @@ def _layout_or_default(path, plates):  # -> (Layout, warnings): the layout file'
 #                                                  (well, field, plane, channel, timepoint)
 #   => [Field], in plate, well, field and timepoint order
 # FLOW (separate helpers, not one chain; "=>" is what each returns)
-#   viewable_fields(plates, layout, plate, wells) => [(label, image name, tooltip, excluded, well, field)] of the
-#                                                  wells' fields
-#                                                  called by the layout window's View image (group 5)
-#     |- _numbered_fields                         the names of the fields of wells not excluded
-#   field_image(plate, well, field, name)          => one Field with every timepoint and its profiles, for viewing
-#                                                  called by the layout window's Add (group 5)
+#   viewable_fields(plates, layout, plate, wells)    => [(label, image name, tooltip, excluded, well, field)] of the
+#                                                       wells' fields
+#                                                       called by the layout window's View image (group 5)
+#     |- _numbered_fields                               the names of the fields of wells not excluded
+#   field_image(plate, well, field, name)            => one Field with every timepoint and its profiles, for viewing
+#                                                       called by the layout window's Add (group 5)
 #     |- _field
-#   images_in(plate, well, split_timepoints)        => the number of images a well gives
+#   images_in(plate, well, split_timepoints)         => the number of images a well gives
+#                                                       called by layout_summary and layout_totals
 #   layout_summary(plates, layout, split_timepoints) => [(plate name, well name, wells, images)], in catalogue order
-#                                                      called by the summary window (group 5)
+#                                                       called by the summary window (group 5)
 #   layout_totals(plates, layout, split_timepoints)  => plates, wells and images used; wells excluded
-#                                                      called by the layout window and the summary window (group 5)
+#                                                       called by the layout and summary windows (group 5) and
+#                                                       ArchiveChoice.totals (group 6)
 
 @dataclass
 class Field:  # one field of one well, as one image: what is needed to read or write it
@@ -1273,8 +1278,8 @@ def flatfield_correction(image, maps):  # 2D plane -> flatfield corrected plane 
 #     or row box selects the column or row (dragging across boxes selects several), and the corner box every well. Only
 #     wells imaged (on any selected plate) can be selected: the others are drawn as outlines. Selected wells are filled
 #     in napari's theme colour for the current layer; excluded wells in red, or ringed in red when excluded on some of
-#     the selected plates only. Hovering over a well shows its name ('various names' if the plates' differ) and on how
-#     many plates it was imaged.
+#     the selected plates only. Hovering over a well shows its name ('various names' if the plates' differ), its fields
+#     and whether it is excluded, and with several plates selected, on how many it was imaged.
 #     Above the grid, under the title, two lines give the selected plates' details (plate_details), the second their
 #     channels, which can be long; each is cut short with '...' where the window is too narrow.
 #     Under the grid, Well name has NAME_PARTS boxes: each shows the part the selected wells share on the selected
@@ -1282,8 +1287,8 @@ def flatfield_correction(image, maps):  # 2D plane -> flatfield corrected plane 
 #     selected well on every selected plate that imaged it (_keys), and leaves the other parts as they are. So one part
 #     can be set for a column, then another for a row. Exclude leaves those wells out (Include, when all of them are
 #     already out, puts them back); with no well selected, it is Exclude all (or Include all) and does the same for
-#     every imaged well of the selected plates. The counts say how many plates, wells and images are used (images: files
-#     for Harmony compile; for Batch analyse, each timepoint counts).
+#     every imaged well of the selected plates. The counts say how many of the archive's plates, wells and images are
+#     used (images: files for Harmony compile; for Batch analyse, each timepoint counts).
 #   View image (top right, beside the title; only if the panel gave on_view) lists the selected wells' images, by well
 #     and number with each one's name as its tooltip (viewable_fields, group 3), excluded wells' too, in red, so they
 #     can be checked before being left out; one plate's only (greyed out with several selected: the labels name wells,
@@ -1299,40 +1304,40 @@ def flatfield_correction(image, maps):  # 2D plane -> flatfield corrected plane 
 #
 # FLOW (in call order)
 #   panel's Edit layout click   -> LayoutWindow(plates, layout, split_timepoints, on_layout, folder, on_view)
-#                                    |- header_button                   a header per plate         (first click only)
-#                                    |- PlateGrid                       the selected plates' wells
-#   plate header click          -> _select_plate(plate)              => the selected plates (Ctrl / Shift: several);
+#                                    |- header_button                    a header per plate         (first click only)
+#                                    |- PlateGrid                        the selected plates' wells
+#   plate header click          -> _select_plate(plate)               => the selected plates (Ctrl / Shift: several);
 #                                                                        selection_changed -> _refresh
-#                                    |- _index_of                       plates by position
-#                                    |- PlateGrid.set_plates            the grid shows them (wells kept: Ctrl / Shift)
+#                                    |- _index_of                        plates by position
+#                                    |- PlateGrid.set_plates             the grid shows them (wells kept: Ctrl / Shift)
 #   Plate name left / Enter     -> _rename_plate()                    => each selected plate's name (clean_name);
 #                                                                        _refresh
-#   grid clicked / dragged      -> PlateGrid mouse events            => its selection; selection_changed -> _refresh
+#   grid clicked / dragged      -> PlateGrid mouse events             => its selection; selection_changed -> _refresh
 #                                                                        (a drag: only when the selection changes)
-#                                    |- _hit                            what is under the mouse: well, row, column, all
-#                                    |- _select_to                      the selection from where the drag began
+#                                    |- _hit                             what is under the mouse: well, row, column, all
+#                                    |- _select_to                       the selection from where the drag began
 #   Well name box left / Enter  -> _set_part(i)                       => part i of the selected wells, on each
 #                                                                        selected plate that imaged them; _refresh
-#                                    |- _keys                           (GUID, well) of those wells
+#                                    |- _keys                            (GUID, well) of those wells
 #   Exclude / Include click     -> _exclude()                         => the selected wells (none: every well) of the
 #                                                                        selected plates left out or put back
-#                                    |- _keys(every=True)               (GUID, well) of those wells
+#                                    |- _keys(every=True)                (GUID, well) of those wells
 #   Close click                 -> close()                            => the window hidden, as it is
 #   any change                  -> _refresh()                         => headers, details, grid, name boxes, Exclude,
 #                                                                        counts
-#                                    |- plate_details                   the details lines under the title
-#                                    |- layout_totals                   plates, wells and images used
-#                                    |- _refresh_view                   View image's list and Add
-#                                         |- viewable_fields               the selected wells' images: labels, names
+#                                    |- plate_details                    the details lines under the title
+#                                    |- layout_totals                    plates, wells and images used
+#                                    |- _refresh_view                    View image's list and Add
+#                                         |- viewable_fields             the selected wells' images: labels, names
 #   Add click                   -> _view()
-#     1. field_image(plate, well, field, name)                       => Field with every timepoint, flatfield profiles
-#     2. in a thread of its own: _read_view(field)                   => (name, array, notes and voxel size, or the
+#     1. field_image(plate, well, field, name)                        => Field with every timepoint, flatfield profiles
+#     2. in a thread of its own: _read_view(field)                    => (name, array, notes and voxel size, or the
 #                                                                        error), queued
-#          |- read_field(field, maps, finder)                           its planes, flatfield corrected (group 4)
+#          |- read_field(field, maps, finder)                            its planes, flatfield corrected (group 4)
 #     3. every 250 ms: _poll_view()                                   => on_view(name, array, notes, pixel size); an
 #                                                                        error: message
 #   Save click                  -> _save()
-#     1. write_layout(path, layout, plates)                          => layout .csv
+#     1. write_layout(path, layout, plates)                           => layout .csv
 #     2. on_layout(path, copy of the layout)                          => the panel's layout; the panel shows
 #                                                                        SummaryWindow(title, plates, layout, ...)
 #   Load click                  -> _load()
@@ -1441,7 +1446,7 @@ def _bold(text):  # a bold label: a column's title
     return label
 
 class PlateGrid(QWidget):  # plates' wells as one grid of circles, with row, column and corner boxes, to select wells
-    selection_changed = Signal()  # sent whenever the selection changes
+    selection_changed = Signal()  # sent whenever the selection may have changed, and by set_plates
 
     def __init__(self, highlight, parent=None):  # highlight: the colour of selected wells
         super().__init__(parent)
@@ -1459,8 +1464,8 @@ class PlateGrid(QWidget):  # plates' wells as one grid of circles, with row, col
 
     def set_plates(self, plates, layout, keep=False):  # shows plates as one grid; keep: the selection (else none)
         """
-        A well of the grid stands for that well on each plate that imaged it. keep: wells selected stay selected if any
-        of the plates imaged them (adding a plate to the selection keeps the wells chosen).
+        keep: wells selected stay selected if any of the plates imaged them (adding a plate to the selection keeps the
+        wells chosen).
         """
         self.plates, self.layout = list(plates), layout
         self.rows, self.columns = max(p.rows for p in plates), max(p.columns for p in plates)
@@ -1505,7 +1510,7 @@ class PlateGrid(QWidget):  # plates' wells as one grid of circles, with row, col
             return
         adding = bool(event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier))
         hit = self._hit(_point(event))
-        if hit is None:  # between wells or past the plate: a plain click clears the selection
+        if hit is None:  # past the last row or column: a plain click clears the selection
             if not adding:
                 self.selection = set()
                 self.update()
@@ -1526,9 +1531,9 @@ class PlateGrid(QWidget):  # plates' wells as one grid of circles, with row, col
 
     def _select_to(self, end, moved=False):  # selection: the drag's start to end, added to the one it began with
         """
-        The wells from the drag's start to end are added to the selection the drag began with; a Ctrl / Shift-click (no
-        drag) on wells that are all selected already takes them out of it. moved: the mouse moved while dragging, and a
-        selection that hasn't changed (the mouse still over the same wells) isn't drawn or sent again.
+        A Ctrl / Shift-click (no drag) on wells that are all selected already takes them out of the selection instead.
+        moved: the mouse moved while dragging, and a selection that hasn't changed (the mouse still over the same wells)
+        isn't drawn or sent again.
         """
         kind, start, before = self._drag
         rows, columns = range(1, self.rows + 1), range(1, self.columns + 1)
@@ -1631,14 +1636,14 @@ def _point(event):  # a mouse event's position (QPointF), in Qt 6 and Qt 5
     return event.position() if hasattr(event, "position") else QPointF(event.pos())
 
 class LayoutWindow(QWidget):  # the layout window: plates (left), the selected plates' wells and names (right)
-    def __init__(self, plates, layout, split_timepoints, on_layout, folder,  # on_layout(path, layout)
-                 on_view=None, parent=None):  # folder: where Load and Save open until a layout file is used
+    def __init__(self, plates, layout, split_timepoints, on_layout, folder,  # on_layout(path, layout): at Save / Load
+                 on_view=None, parent=None):
         """
         layout: the Layout to start from (the window edits its own copy). split_timepoints: count each timepoint as an
-        image (Batch analyse), not each field (Harmony compile). on_view(image name, array, notes, pixel size): adds a
-        field to napari's viewer, the array (channel, z, y, x), or (timepoint, channel, z, y, x) for more than one
-        timepoint, notes the planes not found, and the pixel size (z, y, x) in µm, None where the archive doesn't say
-        (on_view None: no View image row).
+        image (Batch analyse), not each field (Harmony compile). folder: where Load and Save open until a layout file is
+        used. on_view(image name, array, notes, pixel size): adds a field to napari's viewer, the array (channel, z, y,
+        x), or (timepoint, channel, z, y, x) for more than one timepoint, notes the planes not found, and the pixel size
+        (z, y, x) in µm, None where the archive doesn't say (on_view None: no View image row).
         """
         super().__init__(parent, Qt.WindowType.Window)  # its own window; parented so it takes napari's theme
         self.setWindowTitle("Layout")
@@ -1978,9 +1983,9 @@ class SummaryWindow(QWidget):  # each plate name and well name of a layout, with
 # layout uses). Choosing again while a folder is read starts a new read, and the old one's result is dropped when it
 # comes. A folder with a usable measurement becomes the archive (with several archives below it, all of them: their
 # plates as one list, and totals_text starts '2 archives: '): its plates and warnings are kept (the warnings shown as a
-# napari message), and if its plates are others, the layout is cleared and its windows closed (a layout is for its
-# plates). A folder that can't be used leaves the archive chosen before (if any) as it was, with an error message that
-# gives the reasons for any measurement found but not usable.
+# napari message), and if its archive_root or plates are others, the layout is cleared and its windows closed (a
+# layout is for its plates). A folder that can't be used leaves the archive chosen before (if any) as it was, with an
+# error message that gives the reasons for any measurement found but not usable.
 # A read whose warnings include a DamagedIndex (an index.xml with data after its end, group 1) asks, in a popup, whether
 # to repair those files: Repair reads the folder again, repairing them first in the reading thread (the panel says
 # 'Repairing index files...'), and a file that can't be repaired is said in a warning, not asked about again; Cancel
@@ -2022,7 +2027,7 @@ class SummaryWindow(QWidget):  # each plate name and well name of a layout, with
 
 REPAIRS_LISTED = 10  # damaged index files listed by name in the repair popup (the rest counted)
 
-def _ask(parent, title, text, action):  # a warning popup with action's button (e.g. 'Repair') and Cancel -> action
+def _ask(parent, title, text, action):  # a warning popup, action's button (e.g. 'Repair') or Cancel -> action clicked
     box = QMessageBox(QMessageBox.Icon.Warning, title, text, QMessageBox.StandardButton.Cancel, parent)
     button = box.addButton(action, QMessageBox.ButtonRole.AcceptRole)
     box.setDefaultButton(QMessageBox.StandardButton.Cancel)
@@ -2119,7 +2124,7 @@ class ArchiveChoice(QObject):  # a panel's archive: read in the background, its 
         return f"Reading archive...{plates} {seconds}"
 
     def _finish(self, number, folder, result):  # a read has ended (main thread, from _poll): the archive, or an error
-        if number != self._reads:  # another folder has been chosen since
+        if number != self._reads:  # a later read has been started since (by choosing again)
             return
         self.reading = None
         if not isinstance(result, str) and not self._repairing:
@@ -2293,8 +2298,8 @@ class HarmonySource:  # an archive's fields as Batch analyse's images: their pat
     def read(self, path):  # one image's path -> (its field's (channel, z, y, x) stack, notes) (worker thread)
         """
         notes: ['N planes not found, read blank, e.g. <first>'] if any are missing, else []. Raises FileNotFoundError
-        if none of the field's planes can be found. A field split by timepoint has one timepoint, so its stack is the
-        only one.
+        if none of the field's planes can be found. Each field here has one timepoint (catalogue splits time series),
+        so its stack is that timepoint's.
         """
         stack, missing = read_field(self._fields[path], self._maps, self._finder)
         notes = [f"{plural(len(missing), 'plane')} not found, read blank, e.g. {missing[0]}"] if missing else []
@@ -2398,10 +2403,10 @@ def _ome_metadata(field):  # Field -> tifffile's OME metadata for its (timepoint
 # is called: immersa.py makes that folder Batch analyse's image folder.
 #
 # FLOW (in call order)
-#   Select archive click   -> _select_archive()            => ArchiveChoice.choose(folder): read in the background
-#   ArchiveChoice changed  -> _show_archive()              => totals (or 'Reading ...'), layout, output folder, buttons
-#                                                             as they are (none chosen: the archive's folder)
-#   Output folder click    -> _select_output()             => the folder Compile! writes into, for any archive
+#   Select archive click   -> _select_archive()               => ArchiveChoice.choose(folder): read in the background
+#   ArchiveChoice changed  -> _show_archive()                 => totals (or reading_text), layout, output folder (none
+#                                                                chosen: the archive's folder) and buttons, as they are
+#   Output folder click    -> _select_output()                => the folder Compile! writes into, for any archive
 #   Edit layout click      -> ArchiveChoice.edit_layout()
 #   Load layout click      -> ArchiveChoice.load_layout()
 #   Compile! click         -> _compile()
@@ -2637,7 +2642,11 @@ class ProgressWindow(QWidget):  # a progress window that runs items on worker th
     NAME = ITEMS = STOPPING = ""
 
     def __init__(self, title, n_items, threads, on_finished, stop_tip, writer_name,  # stop_tip: Stop's tooltip
-                 parent=None):  # on_finished(...): called once the run has ended; writer_name: the writer thread's
+                 parent=None):
+        """
+        title: the window title, after NAME. on_finished(...): called once the run has ended. writer_name: the writer
+        thread's name.
+        """
         super().__init__(parent, Qt.WindowType.Window)  # its own window; parented so it takes napari's theme
         self.setWindowTitle(f"{self.NAME}: {title}")
         self._n_items, self._on_finished = n_items, on_finished
@@ -2794,7 +2803,11 @@ class CompileRun(ProgressWindow):  # the progress window, which also writes the 
     NAME, ITEMS, STOPPING = "Harmony compile", "files", "Stopping: the files being written are finished"
 
     def __init__(self, fields, folder, threads, title, lines, on_finished,  # lines: logged first
-                 parent=None):  # on_finished(complete): called once every file has ended
+                 parent=None):
+        """
+        title: the window title, after NAME (the archive's name). on_finished(complete): called once every file has
+        ended; complete: every file written.
+        """
         super().__init__(title, len(fields), threads, on_finished, "Stop after the files being saved", "harmony-log",
                          parent)
         self.folder = folder

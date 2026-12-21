@@ -1,5 +1,7 @@
-# Tests of immersa_harmony_tools.py on a synthetic Harmony 5.x archive (harmony_archive.py): reading the archive's
-# metadata, the layout and its file, naming the fields, reading their planes and flatfield correction.
+# Tests of immersa_harmony_tools.py on a synthetic Harmony 5.x archive (harmony_archive.py), in the order of its groups:
+# reading an archive's metadata (and repairing a damaged index), finding archives below a folder, the layout and its
+# file, naming the fields, reading their planes and flatfield correction, the layout window's details line, Batch
+# analyse's HarmonySource, writing fields, and the compile panel's helpers (Overwrite count, Threads, memory warning).
 import csv
 import os
 

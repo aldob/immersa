@@ -8,7 +8,7 @@ from immersa import immersa_pipeline_tools as P
 
 def counting_opens(monkeypatch):  # counts the TiffFile opens of tif_layout from now on -> the list of paths opened
     opened, real = [], tifffile.TiffFile
-    def tiff_file(path, *args, **kwargs):
+    def tiff_file(path, *args, **kwargs):  # stands in for tifffile.TiffFile: the path recorded, then opened
         opened.append(str(path))
         return real(path, *args, **kwargs)
     monkeypatch.setattr(P.tifffile, "TiffFile", tiff_file)
