@@ -303,8 +303,8 @@ list is a reminder.
 | step type / step | an analysis panel or data function as a pipeline step / one use of it, with its settings | `immersa_pipeline_tools.py` |
 | result / parent | the label mask a step makes / the result whose objects it was found in | `immersa_pipeline_tools.py` |
 | sample | an image's file name without its extension and image number | `immersa_pipeline_tools.py` |
-| archive | a Harmony 5.x export: the folder holding `hs` | `immersa_harmony_tools.py`, group 1 |
-| plate / measurement | one measurement of an archive: its `hs/<GUID>` folder | `immersa_harmony_tools.py` |
+| archive | a Harmony 5.x export: the folder holding `hs` (from Harmony 5.3, each plate folder is one) | `immersa_harmony_tools.py`, group 1 |
+| plate / measurement | one measurement of an archive: its `hs/<GUID>` folder, or its Harmony 5.3 plate folder | `immersa_harmony_tools.py` |
 | well / field / plane | `r01c01` / one imaged position of a well / one z slice of one channel at one timepoint | `immersa_harmony_tools.py` |
 | a well's name | its layout's parts joined with `_`, else its Harmony name | `immersa_harmony_tools.py` |
 | main (Qt) / reading / worker threads | where widgets are touched / where an archive is searched and read / where images and fields are analysed or written | each file's Conventions |

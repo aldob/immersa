@@ -1,7 +1,8 @@
 # Tests of immersa_harmony_tools.py on a synthetic Harmony 5.x archive (harmony_archive.py), in the order of its groups:
-# reading an archive's metadata (and repairing a damaged index), finding archives below a folder, the layout and its
-# file, naming the fields, reading their planes and flatfield correction, the layout window's details line, Batch
-# analyse's HarmonySource, writing fields, and the compile panel's helpers (Overwrite count, Threads, memory warning).
+# reading an archive's metadata (and repairing a damaged index), finding archives below a folder, the same plates in
+# Harmony 5.3's layout (group 1), the layout and its file, naming the fields, reading their planes and flatfield
+# correction, the layout window's details line, Batch analyse's HarmonySource, writing fields, and the compile panel's
+# helpers (Overwrite count, Threads, memory warning).
 import csv
 import os
 
@@ -278,6 +279,80 @@ def test_hs_other_entries(harmony_archive, tmp_path):  # hs's measurement folder
     (hs / ".TemporaryItems" / "x.kw.txt").write_text("{}")
     measurements, warnings = H._measurements(str(tmp_path))
     assert [os.path.basename(m) for m in measurements] == sorted(p[0] for p in A.PLATES) and not warnings
+
+
+# ------------------------------------------------------------------------------------------------ harmony 5.3
+@pytest.fixture(scope="module")
+def plates_53(harmony_archive_53):  # the 5.3 archive's plates, read without flatfield, and the warnings
+    return H.read_archive(harmony_archive_53[0])
+
+
+def test_read_archive_53(harmony_archive_53, plates, plates_53):  # as the 5.x archive's plates; no kw.txt: the index's
+    archive = harmony_archive_53[0]
+    plates_53, warnings = plates_53
+    by_guid = {p.guid: p for p in plates[0]}
+    assert [p.guid for p in plates_53] == [GUID_A, GUID_B, GUID_T]  # the index's MeasurementIDs, in folder order
+    for plate in plates_53:
+        old = by_guid[plate.guid]
+        for field in ("name", "wells", "field_ids", "channel_ids", "channel_names", "plane_ids", "time_ids",
+                      "voxel_size", "time_offsets", "rows", "columns", "measured"):
+            assert getattr(plate, field) == getattr(old, field), field
+        assert os.path.basename(plate.images_dir) == "Images"
+        relative = {key: os.path.relpath(path, plate.images_dir) for key, path in plate.images.items()}
+        assert relative == {key: os.path.relpath(path, old.images_dir) for key, path in old.images.items()}
+        assert plate.archive == archive and plate.experiment == os.path.basename(archive)  # the folder holding it
+        assert plate.magnification == "63" and plate.data_size is None  # the index's ObjectiveMagnification; no size
+    assert warnings == ["Plate Plate A: 2 wells have fewer than 2 fields (r02c01, r02c02)"]  # the index's own checks
+
+
+def test_find_archives_53(harmony_archive, harmony_archive_53, tmp_path):  # plate folders; both layouts in one folder
+    archive = harmony_archive_53[0]
+    folders = [A.measurement_folder(archive, plate, "5.3") for plate in A.PLATES]
+    assert [H._measurement_format(f) for f in folders] == ["5.3"] * 3
+    assert H._measurement_format(os.path.join(harmony_archive[0], "hs", GUID_A)) == "5.x"
+    os.makedirs(tmp_path / "plain" / "Images")  # an Images folder with no index: not a measurement
+    assert H._measurement_format(archive) is H._measurement_format(str(tmp_path / "plain")) is None
+    assert H.read_archive(str(tmp_path / "plain")) == ([], [])
+    assert H.find_archives(archive) == folders  # each plate folder an archive of one measurement, in path order
+    assert H.find_archives(folders[1]) == [folders[1]] and H.archive_root(folders[1]) == archive
+    assert H.archive_root(archive) == archive and H.looks_like_archive(folders[1])
+    one, _ = H.read_archive(folders[1])  # one plate folder: that plate only
+    assert [p.guid for p in one] == [GUID_B]
+    mixed = tmp_path / "mixed"
+    old = second_archive(harmony_archive, mixed / "old", "0")  # a 5.x archive (other GUIDs)
+    os.symlink(archive, mixed / "new")  # the 5.3 plate folders, a folder further down
+    plates, warnings = H.read_archive(str(mixed))
+    assert [p.guid for p in plates] == [GUID_A, GUID_B, GUID_T] + old  # path order: new, then old
+    assert all("fewer than" in w for w in warnings)
+    # a copy of a plate folder, renamed: read once (its GUID is its index's), with a warning
+    copies = tmp_path / "copies"
+    os.makedirs(copies)
+    os.symlink(folders[0], copies / "a")
+    os.symlink(folders[0], copies / "b renamed")
+    plates, warnings = H.read_archive(str(copies))
+    assert [p.guid for p in plates] == [GUID_A]
+    assert warnings[-1] == (f"Measurement {GUID_A} is in both {copies / 'a'} and {copies / 'b renamed'}, so the "
+                            f"second copy is skipped")
+
+
+def test_flatfield_profiles_53(harmony_archive_53):  # read from the FFC_Profile folder (the index here has none)
+    plates, warnings = H.read_archive(harmony_archive_53[0], flatfield=True)
+    for plate in plates:
+        assert sorted(plate.flatfield) == [1, 2] and not plate.flatfield_texts
+        assert plate.flatfield[2]["ChannelName"] == "Alexa 488"
+    assert not any("flatfield" in w for w in warnings)
+
+
+def test_harmony_source_53(harmony_archive_53):  # the fields as images, named and read as the 5.x archive's
+    archive, stacks = harmony_archive_53
+    source = H.HarmonySource(archive, flatfield=False)
+    assert source.folder == archive
+    assert [os.path.basename(p) for p in source.images] == FIELD_NAMES + ["r03c01_Time_t1_1.tiff",
+                                                                          "r03c01_Time_t2_1.tiff"]
+    image, notes = source.read(source.images[0])
+    assert np.array_equal(image, stacks[(GUID_A, "r01c01", 1, 1)]) and notes == []
+    _, notes = source.read(source.images[7])  # Plate B, field 2: one plane deleted
+    assert len(notes) == 1 and notes[0].startswith("1 plane not found, read blank, e.g. ")
 
 
 # ------------------------------------------------------------------------------------------------ layout

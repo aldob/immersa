@@ -1,7 +1,8 @@
 # Shared test set-up: synthetic test images, written once per test session to a temporary folder.
-#   make_image(seed)   one synthetic (channel, z, y, x) uint16 image: channel 0 nuclei, channel 1 foci inside them
-#   image_folders      the session's image folders: 'imgs' (img_00.tif ...) and 'samples' (ctrl_1.tif, drug A_1.tif ...)
-#   harmony_archive    a synthetic Harmony 5.x archive (harmony_archive.py) and the field stacks written into it
+#   make_image(seed)     one synthetic (channel, z, y, x) uint16 image: channel 0 nuclei, channel 1 foci inside them
+#   image_folders        the session's image folders: 'imgs' (img_00.tif ...), 'samples' (ctrl_1.tif, drug A_1.tif ...)
+#   harmony_archive      a synthetic Harmony 5.x archive (harmony_archive.py) and the field stacks written into it
+#   harmony_archive_53   the same plates laid out as Harmony 5.3 exports them, and their stacks
 import atexit
 import os
 import shutil
@@ -111,3 +112,9 @@ def image_folders(tmp_path_factory):  # {'imgs': folder of img_00.tif ..., 'samp
 def harmony_archive(tmp_path_factory):  # (archive folder, {(GUID, well, field, timepoint): (2, z, y, x) stack})
     from harmony_archive import make_harmony_archive
     return make_harmony_archive(str(tmp_path_factory.mktemp("harmony")))
+
+
+@pytest.fixture(scope="session")
+def harmony_archive_53(tmp_path_factory):  # (archive folder, stacks) as harmony_archive's, in Harmony 5.3's layout
+    from harmony_archive import make_harmony_archive
+    return make_harmony_archive(str(tmp_path_factory.mktemp("harmony_53")), "5.3")

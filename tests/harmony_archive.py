@@ -3,9 +3,16 @@
 #   <archive>/hs/<GUID>/images/Index.xml
 #   <archive>/hs/<GUID>/images/[<well folder>/]r01c01f01p01-ch1sk1fk1fl1.tiff, ...
 #   <archive>/hs/<GUID>/flatfieldcorrection/flatfield.xml
+# or as Harmony 5.3 does (immersa_harmony_tools.py, group 1): the same plates, no kw.txt, their GUIDs in the index:
+#   <archive>/<plate name>__<start time>-Measurement 1/Images/Index.xml, and its planes as above
+#   <archive>/<plate name>__<start time>-Measurement 1/FFC_Profile/FFC_Profile_Measurement 1.xml
+#   <archive>/<plate name>__<start time>-Measurement 1/Assaylayout/Unnamed.xml
 # Each field's planes are a make_image (conftest.py) stack: ChannelID 1 its nuclei channel, ChannelID 2 its foci.
-#   make_harmony_archive(root)   writes the archive and returns what it holds (PLATES, and the stacks written)
-#   copy_metadata(archive, dest) copies its kw.txt and Index.xml files (no planes), e.g. to damage them
+#   make_harmony_archive(root, layout)          writes the archive ('5.x' or '5.3') and returns what it holds
+#                                               (PLATES, and the stacks written)
+#   measurement_folder(archive, plate, layout)  a PLATES entry's measurement folder in such an archive
+#   copy_metadata(archive, dest)                copies a 5.x archive's kw.txt and Index.xml (no planes), e.g. to
+#                                               damage them
 import json
 import os
 import shutil
@@ -18,6 +25,8 @@ PIXEL_M = 2.99e-7  # pixel size in metres, as Harmony writes it
 Z_STEP_M = 1e-6  # plane spacing in metres
 CHANNELS = {1: "HOECHST 33342", 2: "Alexa 488"}  # ChannelID -> name
 NAMESPACE = "http://www.perkinelmer.com/PEHH/HarmonyV5"
+NAMESPACE_53 = "43B2A954-E3C3-47E1-B392-6635266B0DD3/HarmonyV7"  # Harmony 5.3's
+START_53 = "2026-12-03T09_00_00"  # the start time in a 5.3 plate folder's name where PLATES gives none
 EXPERIMENT = "ab_spj_test_exp"  # the kw.txt's EXPERIMENT of the plates with a start time
 FILE_SIZE = 600_000  # bytes per plane file, as the kw.txt's __IMAGEFILESIZE counts them (not the files' own size)
 # one measurement each: GUID, PLATENAME, {well: number of fields}, timepoints, whether planes are in well folders, and
@@ -39,19 +48,29 @@ def field_stack(plate_index, well_index, field, timepoint):  # (2, z, y, x) uint
     return make_image(1000 * plate_index + 100 * well_index + 10 * field + timepoint, SHAPE, N_NUCLEI)
 
 
-def make_harmony_archive(root):  # writes root/archive -> (archive folder, {(GUID, well, field, t): stack})
+def measurement_folder(archive, plate, layout="5.x"):  # a PLATES entry's measurement folder in an archive of layout
+    guid, name, *_, measured = plate
+    if layout == "5.x":
+        return os.path.join(archive, "hs", guid)
+    start = measured.replace(":", "_") if measured else START_53
+    return os.path.join(archive, f"{name}__{start}-Measurement 1")
+
+
+def make_harmony_archive(root, layout="5.x"):  # writes root/archive -> (archive, {(GUID, well, field, t): stack})
     import tifffile
+    new = layout == "5.3"
     archive = os.path.join(root, "archive")
     stacks = {}
     for p, (guid, name, wells, n_times, in_folders, size, measured) in enumerate(PLATES):
-        measurement = os.path.join(archive, "hs", guid)
-        images_dir = os.path.join(measurement, "images")
+        measurement = measurement_folder(archive, PLATES[p], layout)
+        images_dir = os.path.join(measurement, "Images" if new else "images")
         os.makedirs(images_dir)
         entries, maps = [], []
         for c, channel in CHANNELS.items():
             maps.append(f'<Entry ChannelID="{c}"><ChannelName>{channel}</ChannelName>'
                         f'<ImageResolutionX Unit="m">{PIXEL_M}</ImageResolutionX>'
-                        f'<ImageResolutionY Unit="m">{PIXEL_M}</ImageResolutionY></Entry>')
+                        f'<ImageResolutionY Unit="m">{PIXEL_M}</ImageResolutionY>'
+                        + ('<ObjectiveMagnification Unit="">63</ObjectiveMagnification>' if new else "") + '</Entry>')
         n_files = 0
         for w, (well, n_fields) in enumerate(wells.items()):
             row, col = int(well[1:3]), int(well[4:6])
@@ -75,10 +94,12 @@ def make_harmony_archive(root):  # writes root/archive -> (archive folder, {(GUI
                                 f"<PlaneID>{z}</PlaneID><TimepointID>{t}</TimepointID><ChannelID>{c}</ChannelID>"
                                 f"<PositionZ Unit=\"m\">{(z - 1) * Z_STEP_M - 3e-6:.9f}</PositionZ>"
                                 f"<MeasurementTimeOffset Unit=\"s\">{offset:.2f}</MeasurementTimeOffset></Image>")
-        plate_xml = ((f"<PlateRows>{size[0]}</PlateRows><PlateColumns>{size[1]}</PlateColumns>" if size else "")
+        plate_xml = ((f"<MeasurementID>{guid}</MeasurementID>" if new else "")
+                     + (f"<PlateRows>{size[0]}</PlateRows><PlateColumns>{size[1]}</PlateColumns>" if size else "")
                      + (f"<MeasurementStartTime>{measured}</MeasurementStartTime>" if measured else ""))
         wells_xml = "".join(f"<Well><id>{w}</id><Image id=\"x\"/></Well>" for w in wells)  # <Image> with no URL
-        index = (f'<?xml version="1.0" encoding="utf-8"?><EvaluationInputData xmlns="{NAMESPACE}" Version="2">'
+        namespace = NAMESPACE_53 if new else NAMESPACE
+        index = (f'<?xml version="1.0" encoding="utf-8"?><EvaluationInputData xmlns="{namespace}" Version="2">'
                  f'<Plates><Plate><PlateID>{name}</PlateID><Name>{name}</Name>{plate_xml}</Plate></Plates>'
                  f'<Wells>{wells_xml}</Wells>'
                  f'<Maps><Map>{"".join(maps)}</Map></Maps><Images>{"".join(entries)}</Images></EvaluationInputData>')
@@ -90,19 +111,28 @@ def make_harmony_archive(root):  # writes root/archive -> (archive folder, {(GUI
         if measured:  # as Harmony writes them; the third plate has none (an older version, or a copy)
             keywords.update({"EXPERIMENT": EXPERIMENT, "MAGNIFICATION": "63", "__IMAGEFILESIZE": n_files * FILE_SIZE})
         kw_name = "-".join(guid.split("-")[:-1]) + ".kw.txt"
-        with open(os.path.join(measurement, kw_name), "w", encoding="utf-8") as file:
-            file.write("Version 1.0\n" + json.dumps(keywords) + "\nTimestamp: 2026-12-01\nChecksum: 0\n")
-        os.makedirs(os.path.join(measurement, "flatfieldcorrection"))
+        if not new:  # 5.3 has no kw.txt
+            with open(os.path.join(measurement, kw_name), "w", encoding="utf-8") as file:
+                file.write("Version 1.0\n" + json.dumps(keywords) + "\nTimestamp: 2026-12-01\nChecksum: 0\n")
+        flatfield_dir = os.path.join(measurement, "FFC_Profile" if new else "flatfieldcorrection")
+        os.makedirs(flatfield_dir)
         profiles = "".join(f'<Entry ChannelID="{c}"><FlatfieldProfile>'
                            f'{FLATFIELD.replace("CHANNEL_ID", str(c)).replace("CHANNEL_NAME", n)}'
                            f'</FlatfieldProfile></Entry>' for c, n in reversed(CHANNELS.items()))  # not in ID order
-        with open(os.path.join(measurement, "flatfieldcorrection", "flatfield.xml"), "w", encoding="utf-8") as file:
-            file.write(f'<?xml version="1.0"?><FlatfieldCorrection xmlns="{NAMESPACE}"><Map>{profiles}</Map>'
-                       f'</FlatfieldCorrection>')
+        if new:  # (its index has no profiles here, so they can only come from FFC_Profile)
+            with open(os.path.join(flatfield_dir, "FFC_Profile_Measurement 1.xml"), "w", encoding="utf-8") as file:
+                file.write(f'<?xml version="1.0"?><Results xmlns="{NAMESPACE_53}"><Map>{profiles}</Map></Results>')
+            os.makedirs(os.path.join(measurement, "Assaylayout"))
+            with open(os.path.join(measurement, "Assaylayout", "Unnamed.xml"), "w", encoding="utf-8") as file:
+                file.write(f'<?xml version="1.0"?><AssayLayout xmlns="{NAMESPACE_53}"/>')
+        else:
+            with open(os.path.join(flatfield_dir, "flatfield.xml"), "w", encoding="utf-8") as file:
+                file.write(f'<?xml version="1.0"?><FlatfieldCorrection xmlns="{NAMESPACE}"><Map>{profiles}</Map>'
+                           f'</FlatfieldCorrection>')
     plate, well, f, z, c = MISSING_PLANE
-    guid = next(g for g, n, *_ in PLATES if n == plate)
+    measurement = measurement_folder(archive, next(entry for entry in PLATES if entry[1] == plate), layout)
     row, col = int(well[1:3]), int(well[4:6])
-    os.remove(os.path.join(archive, "hs", guid, "images", f"{row:02d}{col:02d}",
+    os.remove(os.path.join(measurement, "Images" if new else "images", f"{row:02d}{col:02d}",
                            f"r{row:02d}c{col:02d}f{f:02d}p{z:02d}-ch{c}sk1fk1fl1.tiff"))
     return archive, stacks
 
