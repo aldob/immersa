@@ -127,10 +127,13 @@ Tick **Harmony archive** to analyse a Harmony 5.x archive (the folder holding `h
 Harmony) without compiling it first: **Select images** then chooses the archive folder, its `hs` folder or one
 measurement folder (one plate), or a folder with archives below it: every archive up to 5 folders down is found (e.g.
 `exp/rep1/run1/hs` and `exp/rep2/hs` from `exp`) and all of their plates are used together, so several experiments can
-be analysed at once. Archive folders themselves aren't searched further, nor are hidden folders. Each field of each well
-is an image, read from the archive's planes. Leave it unticked for a folder of `.tif` files, even one next to an archive
-(a folder that looks like an archive says to tick it). Ticking it puts the layout buttons in place of **View images**.
-Harmony 4.x archives are not supported.
+be analysed at once. Archive folders themselves aren't searched further, nor are hidden folders. Harmony 5.3 exports
+have no `hs` folder: each plate is a folder of its own (`<plate name>__<start time>-Measurement 1`, holding `Images`,
+`FFC_Profile` and `Assaylayout`), so choose one plate's folder for that plate, or the folder holding them for all of
+them; both kinds of export are told apart by their files, and can be used together. Each field of each well is an image,
+read from the archive's planes. Leave it unticked for a folder of `.tif` files, even one next to an archive (a folder
+that looks like an archive says to tick it). Ticking it puts the layout buttons in place of **View images**. Harmony 4.x
+archives are not supported.
 
 The archive is read in the background (the panel says `Searching for archives...` while the folders below the one chosen
 are searched, then `Reading archive...`, and napari keeps responding), then the panel shows the plates, wells and images
@@ -144,7 +147,7 @@ being cut to its new length, e.g. by a sync client or an interrupted copy) can't
 (invalid token)`. A popup lists such plates: **Repair** cuts the leftover data off, checks the file can be read,
 keeps the original beside it as `index.xml.damaged` and reads the archive again; **Cancel** goes on without those
 plates. Other damage, such as a file cut short, isn't repaired: the plate is skipped with a warning. A measurement
-found in two archives (a copy) is read once, with a warning.
+found in two archives (a copy) is used once, with a warning.
 
 - Images are named `<well name>_<plate name>_<n>.tiff`, as the Harmony compile panel names its files, so each well is
   a sample and each field an image of it, and the tables match those of a run on compiled files.
@@ -161,9 +164,10 @@ found in two archives (a copy) is read once, with a warning.
 
 **Edit layout** opens the layout window. **Plates** (left) lists the archive's plates; the right shows the selected
 plate's wells as a grid (rows A, B, ..., columns 1, 2, ...), with imaged wells filled in. Under the plate's name, one
-line gives its experiment (Harmony's `EXPERIMENT`, else the archive folder's name), magnification, fields per well,
-`z=` planes, imaging date and the size of its image files, and the line under it its channels (for several plates: the
-values they share, else ranges, and their total size).
+line gives its experiment (Harmony's `EXPERIMENT`, else the archive folder's name: for Harmony 5.3, the folder holding
+its plate folder), magnification, fields per well, `z=` planes, imaging date and the size of its image files (not known
+for Harmony 5.3), and the line under it its channels (for several plates: the values they share, else ranges, and their
+total size).
 
 - Select wells by clicking (Ctrl/Shift-click adds or removes), dragging across them, or clicking a row or column box
   (the corner box selects every well).

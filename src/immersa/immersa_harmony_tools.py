@@ -1,14 +1,14 @@
 # immersa_harmony_tools.py
-# Harmony archives for Immersa: reads Harmony 5.x archives (hs/<measurement GUID>/images/..., from PerkinElmer /
-# Revvity's Harmony software: one TIFF per plane) for two panels. Batch analyse (immersa_pipeline_tools.py, Harmony
-# archive ticked) analyses each field of each well as one (channel, z, y, x) image read straight from its planes;
-# Harmony compile (its panel is here, imported by immersa.py) writes each field as one OME-TIFF, (timepoint, channel, z,
-# y, x), into an output folder (the archive's folder unless another is chosen), for Batch analyse to analyse as .tif
-# files. Both name the fields as files <well name>_<plate name>_<n>.tiff, so Batch analyse takes each well as a sample
-# and each field as an image of it, and both use the same layout window, layout file and summary window, each panel with
-# its own archive and layout (ArchiveChoice). A layout renames plates and wells and leaves wells out. Channels are the
-# archive's, by name, in ChannelID order; planes are always flatfield corrected with the archive's profiles. Harmony 4.x
-# archives are not read.
+# Harmony archives for Immersa: reads Harmony 5.x archives (hs/<measurement GUID>/images/..., or from Harmony 5.3 a
+# folder per plate, <plate folder>/Images/..., from PerkinElmer / Revvity's Harmony software: one TIFF per plane) for
+# two panels. Batch analyse (immersa_pipeline_tools.py, Harmony archive ticked) analyses each field of each well as one
+# (channel, z, y, x) image read straight from its planes; Harmony compile (its panel is here, imported by immersa.py)
+# writes each field as one OME-TIFF, (timepoint, channel, z, y, x), into an output folder (the archive's folder unless
+# another is chosen), for Batch analyse to analyse as .tif files. Both name the fields as files
+# <well name>_<plate name>_<n>.tiff, so Batch analyse takes each well as a sample and each field as an image of it, and
+# both use the same layout window, layout file and summary window, each panel with its own archive and layout
+# (ArchiveChoice). A layout renames plates and wells and leaves wells out. Channels are the archive's, by name, in
+# ChannelID order; planes are always flatfield corrected with the archive's profiles. Harmony 4.x archives are not read.
 #   Harmony compile panel: archive, layout, output folder, Compile!, Threads    -> in the main window's dock
 #   Layout window:         plates (left), the selected plates' wells (right)    -> layout .csv file; View image:
 #                                                                                  a field as an image in napari
@@ -40,9 +40,10 @@
 #    9. HARMONY COMPILE PANEL    the panel in the main window's dock, and the progress window (its base: both's)
 #
 # Conventions:
-#   - a "plate" is one measurement of an archive (its hs/<GUID> folder); a "well" is named 'r<row>c<col>', e.g.
-#     'r01c01', as Harmony names it (rows A, B, ... and columns 1, 2, ... in the layout window and file); a "field" is
-#     one imaged position of a well; a "plane" is one z slice of one channel at one timepoint, one TIFF in the archive
+#   - a "plate" is one measurement of an archive (its hs/<GUID> folder, or from Harmony 5.3 its plate folder: group 1);
+#     a "well" is named 'r<row>c<col>', e.g. 'r01c01', as Harmony names it (rows A, B, ... and columns 1, 2, ... in the
+#     layout window and file); a "field" is one imaged position of a well; a "plane" is one z slice of one channel at
+#     one timepoint, one TIFF in the archive
 #   - a well's "name" is its NAME_PARTS parts joined with _ (else its Harmony name); its images are named
 #     <well name>_<plate name>_<n>.tiff
 #   - IDs (ChannelID, FieldID, ...) are Harmony's, from the archive's index; channel 0, 1, ... is a channel's place in
@@ -96,40 +97,51 @@ from superqt import QElidingLabel  # a label that shortens its text with '...' t
 ###   1. ARCHIVE METADATA                                                                                            ###
 ###                                                                                                                  ###
 ########################################################################################################################
-# Reads what a Harmony 5.x archive holds, without reading any image or listing its image files. An archive folder
-# holds hs/, which holds a folder per measurement (a plate), named by its GUID. Each measurement folder holds:
-#   <GUID without its last section>.kw.txt   the measurement's keywords: a JSON object between a Version line and
-#                                            Timestamp / Checksum lines (OBJECTTYPE MEASUREMENT, PLATENAME, EXPERIMENT,
-#                                            MAGNIFICATION, counts, __IMAGEFILESIZE)
-#   images/index.xml                         every plane saved: its file URL, Row, Col, FieldID, PlaneID, ChannelID,
-#                                            TimepointID, PositionZ and MeasurementTimeOffset; each channel's name
-#                                            and pixel size (in each <Image>, or once per channel in <Maps><Map>
-#                                            <Entry ChannelID="x"> in newer versions, with its FlatfieldProfile); and
-#                                            the plate's PlateRows, PlateColumns and MeasurementStartTime (<Plate>)
+# Reads what a Harmony 5.x archive holds, without reading any image or listing its image files. Harmony writes one of
+# two layouts, told apart by a measurement folder's files (_measurement_format), not by a version number:
+#   "5.x"  an archive folder holds hs/, which holds a folder per measurement (a plate), named by its GUID
+#   "5.3"  (from Harmony 5.3) a folder per measurement, named <plate name>__<start time>-Measurement <n>, with no hs
+#          folder and no kw.txt: the plate's name (<Plate>'s Name, else PlateID), GUID (its MeasurementID) and
+#          magnification are the index's, and its image files' size is unknown
+# Each measurement folder holds:
+#   <GUID without its last section>.kw.txt   5.x only: the measurement's keywords, a JSON object between a Version line
+#                                            and Timestamp / Checksum lines (OBJECTTYPE MEASUREMENT, PLATENAME,
+#                                            EXPERIMENT, MAGNIFICATION, counts, __IMAGEFILESIZE)
+#   images/index.xml                         (5.3: Images/Index.xml) every plane saved: its file URL, Row, Col, FieldID,
+#                                            PlaneID, ChannelID, TimepointID, PositionZ and MeasurementTimeOffset; each
+#                                            channel's name, pixel size and ObjectiveMagnification (in each <Image>, or
+#                                            once per channel in <Maps><Map><Entry ChannelID="x"> in newer versions,
+#                                            with its FlatfieldProfile); and the plate's Name, PlateID, MeasurementID,
+#                                            PlateRows, PlateColumns and MeasurementStartTime (<Plate>)
 #   images/[<well folder>/]*.tiff            one TIFF per plane
-#   flatfieldcorrection/*.xml                each channel's flatfield profile (also in index.xml in some versions)
+#   flatfieldcorrection/*.xml                (5.3: FFC_Profile/*.xml) each channel's flatfield profile (also in
+#                                            index.xml in some versions, 5.3's included)
+#   Assaylayout/*.xml                        5.3 only: Harmony's own plate layout (compounds, concentrations): not read
 # The folder chosen may be an archive folder, its hs folder or one measurement folder (that archive, or that plate,
 # only), or a folder with archives below it, e.g. exp for exp/rep1/run1/hs and exp/rep2/hs: every archive found down to
 # ARCHIVE_DEPTH folders below it (find_archives) is read, as one list of plates, so several experiments can be compiled
-# or analysed at once. The search doesn't go into an archive folder (its hs folder may hold 100,000+ files); on a
-# network drive it can still take a while, so the panels run it in their reading thread, with its progress
-# (ArchiveChoice, group 6). Reading index.xml means no file name is guessed, and each ChannelID is matched to its name
-# directly. The index is read as a stream, keeping only the values above and dropping each <Image> once read: a full
-# 384-well plate (138,240 planes) takes a few seconds and little memory. Each plane's file is taken to be where its URL
-# says (relative to images/); the files aren't listed or checked here (on a network drive, listing 100,000+ files can
-# take minutes), but when a field is read (group 4). A measurement's Plate is kept (the cache) while its kw.txt and
-# index.xml are unchanged (same size and modification time), so reading the archive again, e.g. at Compile! or Run!,
-# is quick (only the small kw.txt and flatfield files are read again).
+# or analysed at once. A 5.3 measurement folder counts as an archive of one measurement, as any measurement folder
+# outside an hs folder does: the folder holding a 5.3 export's plate folders is chosen as a folder with archives below
+# it, and its plates' archive is that folder (_archive_of). The search doesn't go into an archive folder (its hs folder
+# may hold 100,000+ files); on a network drive it can still take a while, so the panels run it in their reading thread,
+# with its progress (ArchiveChoice, group 6). Reading index.xml means no file name is guessed, and each ChannelID is
+# matched to its name directly. The index is read as a stream, keeping only the values above and dropping each <Image>
+# once read: a full 384-well plate (138,240 planes) takes a few seconds and little memory. Each plane's file is taken to
+# be where its URL says (relative to images/); the files aren't listed or checked here (on a network drive, listing
+# 100,000+ files can take minutes), but when a field is read (group 4). A measurement's Plate is kept (the cache) while
+# its kw.txt (5.x) and index.xml are unchanged (same size and modification time), so reading the archive again, e.g. at
+# Compile! or Run!, is quick (only the small kw.txt and flatfield files are read again).
 # The index is compared with the kw.txt's counts and anything that doesn't match is returned as a warning (an
-# interrupted copy, or a measurement stopped early); nothing is changed. A measurement that can't be read is skipped
-# with a warning, so a folder with no usable measurement returns its reasons. An index.xml that is whole but has other
-# data after its end (written over a longer file without being cut to its new length, by a sync client, a network
-# drive or an interrupted copy) is found as such (_document_end), and its warning is a DamagedIndex, which a panel
-# offers to repair (ArchiveChoice, group 6): repair_index cuts the file at its end, checks it can be read, and keeps
-# the original beside it as <name>.damaged. Nothing else is repaired. Harmony 4.x archives (no hs folder, an
-# IMAGES.sqlite database and UUID named TIFFs) are not read. A plate's size is its index's PlateRows x PlateColumns;
-# an index without them (or with wells outside them) gets the smallest standard plate (6 to 1536 wells) holding its
-# wells.
+# interrupted copy, or a measurement stopped early); nothing is changed. A 5.3 plate has no kw.txt, so only the index's
+# own checks are made (wells with fewer fields than the others, planes it doesn't list): a plate stopped early with
+# every well equally short isn't found. A measurement that can't be read is skipped with a warning, so a folder with no
+# usable measurement returns its reasons. An index.xml that is whole but has other data after its end (written over a
+# longer file without being cut to its new length, by a sync client, a network drive or an interrupted copy) is found as
+# such (_document_end), and its warning is a DamagedIndex, which a panel offers to repair (ArchiveChoice, group 6):
+# repair_index cuts the file at its end, checks it can be read, and keeps the original beside it as <name>.damaged.
+# Nothing else is repaired. Harmony 4.x archives (no hs folder, an IMAGES.sqlite database and UUID named TIFFs) are not
+# read. A plate's size is its index's PlateRows x PlateColumns; an index without them (or with wells outside them) gets
+# the smallest standard plate (6 to 1536 wells) holding its wells.
 #
 # FLOW (in call order; "=>" is what each step passes on)
 #   read_archive(folder, flatfield, progress)
@@ -138,24 +150,29 @@ from superqt import QElidingLabel  # a label that shortens its text with '...' t
 #                                                         keeps them: Compile! and Run! start at step 2)
 #          |- find_archives(folder)                       the archive folders found, in path order (an ArchiveChoice
 #                                                         passes its progress: folders searched, archives found)
-#               |- _is_measurement                        whether a folder is a measurement (one outside an hs folder
-#                                                         counts as an archive)
+#               |- _measurement_format                    '5.x' or '5.3' if a folder is a measurement, else None (one
+#                                                         outside an hs folder counts as an archive)
+#                    |- _images_dir                       its images folder (IMAGES_NAMES), without listing it
 #     2. _read_measurements(measurement folders, warnings, flatfield, progress), for each measurement folder, in
-#        archive and then name order (a GUID read before: skipped, a warning):
+#        archive and then name order:
 #        _read_measurement(measurement folder)         => Plate (None if it can't be used), warnings
-#          a. _read_kw(measurement folder)                the kw.txt's keywords (not a measurement: skipped)
-#          b. _find_index(images folder)                  images/index.xml, without listing the folder (none: skipped)
+#          a. _read_kw(measurement folder)                the kw.txt's keywords (a kw.txt that isn't a measurement's:
+#                                                         skipped; no kw.txt: 5.3 if _measurement_format says so, else
+#                                                         skipped)
+#          b. _images_dir, _find_index(images folder)     its index.xml, without listing the folder (none: skipped)
 #          c. the cache, if the kw.txt and index.xml are unchanged => Plate, warnings: done
 #          d. _read_index(index)                          planes, channels, z positions, time offsets, plate details,
 #                                                         flatfield texts (|- _to_um, _to_seconds: units)
 #             bad xml: _document_end(index)               whole but with data after its end: a DamagedIndex warning
-#          e. channel names, wells, fields, planes, timepoints, voxel size; plate size (_plate_size); archive
+#          e. 5.3: the plate's name and GUID from the index's plate details
+#          f. channel names, wells, fields, planes, timepoints, voxel size; plate size (_plate_size); archive
 #             folder (_archive_of), experiment, magnification (_magnification), image files' size => Plate
-#          f. _cross_check(keywords, plate)               warnings
+#          g. _cross_check(keywords, plate)               warnings
+#        its GUID read before (a copy of the measurement): skipped, a warning
 #        only if flatfield: _flatfield_profiles(measurement folder, plate) => a copy of the Plate with its profiles
-#          |- _flatfield_texts                            profile text by ChannelID: the flatfieldcorrection folder's,
-#                                                         else the index's (kept from step d)
-#               |- _extract_flatfield_profiles            the profiles of one xml in the flatfieldcorrection folder
+#          |- _flatfield_texts                            profile text by ChannelID: its flatfield folder's
+#                                                         (FLATFIELD_NAMES), else the index's (kept from step d)
+#               |- _extract_flatfield_profiles            the profiles of one xml in the flatfield folder
 #          |- _parse_flatfield_profile, _parse_profile_text   Harmony's {Key: value, ...} text, read recursively
 #   => [Plate] in archive and GUID order, warnings
 # FLOW (separate helpers, not one chain; "=>" is what each returns)
@@ -177,11 +194,16 @@ from superqt import QElidingLabel  # a label that shortens its text with '...' t
 #                                                         called by ArchiveChoice._finish, HarmonySource and
 #                                                         CompilePanel._compile
 
-HARMONY_4_NOTE = ("No Harmony 5.x measurements (folders holding a .kw.txt file and images/index.xml) were found in "
-                  "'{folder}'. Choose an archive folder, its hs folder, a measurement folder, or a folder with "
-                  "archives up to {depth} folders below it. Harmony 4.x archives are not supported.")
+HARMONY_4_NOTE = ("No Harmony 5.x measurements (folders holding a .kw.txt file and images/index.xml, or from Harmony "
+                  "5.3 Images/Index.xml) were found in '{folder}'. Choose an archive folder, its hs folder, a "
+                  "measurement folder, or a folder with archives up to {depth} folders below it. Harmony 4.x archives "
+                  "are not supported.")
 ARCHIVE_DEPTH = 5  # how many folders below the folder chosen archives are looked for
-NOT_SEARCHED = ("images", "flatfieldcorrection")  # a measurement's folders (lower case): never searched for archives
+NOT_SEARCHED = ("images", "flatfieldcorrection", "ffc_profile", "assaylayout")  # a measurement's folders (lower
+                                                                                # case): never searched for archives
+IMAGES_NAMES = ("images", "Images")  # a measurement's images folder: 5.x's, 5.3's (tried in turn, as Linux tells
+                                     # them apart)
+FLATFIELD_NAMES = ("flatfieldcorrection", "FFC_Profile")  # its flatfield profiles' folder: 5.x's, 5.3's
 INDEX_NAMES = ("index.xml", "Index.xml", "index.idx.xml", "Index.idx.xml")  # tried before listing the folder
 URL_SEPARATOR = re.compile(r"[\\/]")  # between the folders of a plane's URL in the index: / or \
 CHUNK = 1 << 20  # bytes read at a time when a damaged index.xml is checked or repaired
@@ -189,9 +211,9 @@ DAMAGED = ".damaged"  # added to the name of a repaired index.xml's original, ke
 TEMPORARY = ".part"  # ends a file's name while it is written
 
 @dataclass
-class Plate:  # one measurement (plate) of an archive, as its kw.txt and images/index.xml describe it
-    guid: str                     # the measurement folder's name
-    name: str                     # PLATENAME (the GUID if the kw.txt has none)
+class Plate:  # one measurement (plate) of an archive, as its kw.txt (5.x) and images/index.xml describe it
+    guid: str                     # the measurement folder's name (5.3: the index's MeasurementID)
+    name: str                     # PLATENAME (the GUID if the kw.txt has none); 5.3: the index's Name, else PlateID
     images_dir: str               # its images folder
     images: dict                  # (well, FieldID, PlaneID, ChannelID, TimepointID) -> plane file path from its URL
                                   # (None: empty URL); not checked to be on disk
@@ -208,11 +230,13 @@ class Plate:  # one measurement (plate) of an archive, as its kw.txt and images/
     columns: int
     measured: str = ""            # MeasurementStartTime as the index gives it ('' if it has none)
     archive: str = ""             # the archive folder it is in (_archive_of its measurement folder)
-    experiment: str = ""          # the kw.txt's EXPERIMENT (the archive folder's name if it has none)
-    magnification: str = ""       # the kw.txt's MAGNIFICATION, e.g. '63' ('' if it has none)
-    data_size: int = None         # the kw.txt's __IMAGEFILESIZE: bytes of its image files (None if it has none)
-    flatfield_texts: dict = None  # ChannelID -> FlatfieldProfile text in the index (used without a
-                                  # flatfieldcorrection folder)
+    experiment: str = ""          # the kw.txt's EXPERIMENT (the archive folder's name if it has none, as for 5.3)
+    magnification: str = ""       # the kw.txt's MAGNIFICATION, else the index's ObjectiveMagnification (as for 5.3),
+                                  # e.g. '63' ('' if neither)
+    data_size: int = None         # the kw.txt's __IMAGEFILESIZE: bytes of its image files (None if it has none, as
+                                  # for 5.3)
+    flatfield_texts: dict = None  # ChannelID -> FlatfieldProfile text in the index (used without profiles in a
+                                  # FLATFIELD_NAMES folder)
 
 STANDARD_PLATES = [(2, 3), (3, 4), (4, 6), (6, 8), (8, 12), (16, 24), (32, 48)]  # rows x columns, 6 to 1536 wells
 _cache = {}  # measurement folder -> (signature of its kw.txt and index.xml, Plate, warnings)
@@ -249,7 +273,7 @@ def _measurements(folder, progress=None):  # folder chosen -> (the measurement f
     measurements, warnings = [], []
     archives = find_archives(folder, progress=progress)
     for archive in archives:
-        if _is_measurement(archive):
+        if _measurement_format(archive):
             measurements.append(archive)
             continue
         hs = os.path.join(archive, "hs")
@@ -270,7 +294,8 @@ def find_archives(folder, progress=None):  # folder chosen -> [archive folders f
     """
     An archive folder (holding hs), its hs folder or one measurement folder chosen: that archive (or measurement) only.
     Else its subfolders, theirs and so on are searched a level at a time, down to ARCHIVE_DEPTH folders below it. A
-    folder holding hs is an archive; so is a measurement folder outside an hs folder (an archive of one measurement).
+    folder holding hs is an archive; so is a measurement folder outside an hs folder (an archive of one measurement, as
+    each 5.3 plate folder is).
     Neither is searched further; hidden folders (names starting with '.') and NOT_SEARCHED folders are skipped (not even
     checked), as is a folder below the one chosen that can't be listed. progress: progress(folders searched, archives
     found), called as each folder is listed (from the thread searching). Raises OSError if the folder chosen can't be
@@ -281,7 +306,7 @@ def find_archives(folder, progress=None):  # folder chosen -> [archive folders f
         return [folder]
     if os.path.basename(folder).lower() == "hs":
         return [os.path.dirname(folder)]
-    if _is_measurement(folder):
+    if _measurement_format(folder):
         return [folder]
     found, level, searched = [], [folder], 0
     for _ in range(ARCHIVE_DEPTH):
@@ -297,8 +322,8 @@ def find_archives(folder, progress=None):  # folder chosen -> [archive folders f
                 subfolders = []
             for subfolder in subfolders:
                 try:
-                    archive = os.path.isdir(os.path.join(subfolder, "hs")) or _is_measurement(subfolder)
-                except OSError:  # (_is_measurement lists it): skipped, as a folder that can't be listed is
+                    archive = os.path.isdir(os.path.join(subfolder, "hs")) or _measurement_format(subfolder)
+                except OSError:  # (_measurement_format lists it): skipped, as a folder that can't be listed is
                     continue
                 (found if archive else below).append(subfolder)
             searched += 1
@@ -307,11 +332,18 @@ def find_archives(folder, progress=None):  # folder chosen -> [archive folders f
         level = below
     return sorted(found)
 
-def _is_measurement(folder):  # whether a folder is a measurement: an images folder and a .kw.txt
-    # the images folder first: the folder is only listed (to find a .kw.txt) if it has one
-    if not os.path.isdir(os.path.join(folder, "images")):
-        return False
-    return any(name.endswith(".kw.txt") for name in os.listdir(folder))
+def _measurement_format(folder):  # a measurement folder -> '5.x' (a .kw.txt) or '5.3' (an index, no .kw.txt); else None
+    # the images folder first: the folder is only listed (to find a .kw.txt) if it has one, and the images folder never
+    # (it may hold 100,000+ files): only an index of a usual name makes a 5.3 measurement
+    images_dir = _images_dir(folder)
+    if images_dir is None:
+        return None
+    if any(name.endswith(".kw.txt") for name in os.listdir(folder)):
+        return "5.x"
+    return "5.3" if any(os.path.isfile(os.path.join(images_dir, name)) for name in INDEX_NAMES) else None
+
+def _images_dir(folder):  # a measurement folder -> its images folder (IMAGES_NAMES); None if it has none
+    return next((path for path in (os.path.join(folder, name) for name in IMAGES_NAMES) if os.path.isdir(path)), None)
 
 def _read_measurements(found, flatfield=False, progress=None):  # (measurement folders, warnings) -> ([Plate], warnings)
     """
@@ -324,14 +356,12 @@ def _read_measurements(found, flatfield=False, progress=None):  # (measurement f
     for i, measurement in enumerate(measurements):
         if progress:
             progress(i, len(measurements))
-        guid = os.path.basename(measurement)
-        if guid in seen:
-            warnings.append(f"Measurement {guid} is in both {seen[guid]} and {measurement}, so the second copy is "
-                            f"skipped")
-            continue
-        seen[guid] = measurement
+        guid = os.path.basename(measurement)  # its GUID until read (a 5.3 measurement's is in its index)
         try:
             plate, notes = _read_measurement(measurement)
+            if plate is not None and plate.guid in seen:  # checked once read, as a 5.3 plate's GUID is its index's
+                plate, notes = None, [f"Measurement {plate.guid} is in both {seen[plate.guid]} and {measurement}, so "
+                                      f"the second copy is skipped"]
             if plate is not None and flatfield:
                 plate, more = _flatfield_profiles(measurement, plate)
                 notes = notes + more
@@ -341,6 +371,7 @@ def _read_measurements(found, flatfield=False, progress=None):  # (measurement f
         warnings += notes
         if plate is not None:
             plates.append(plate)
+            seen[plate.guid] = measurement
     if progress:
         progress(len(measurements), len(measurements))
     return plates, warnings
@@ -348,14 +379,16 @@ def _read_measurements(found, flatfield=False, progress=None):  # (measurement f
 def _read_measurement(measurement):  # measurement folder -> (Plate or None, warnings), from the cache if unchanged
     guid = os.path.basename(measurement)
     keywords, kw_path, warning = _read_kw(measurement, guid)
-    if keywords is None:  # not a measurement folder, or its kw.txt can't be read
-        return None, [warning] if warning else []
+    if keywords is None and (kw_path is not None or _measurement_format(measurement) != "5.3"):
+        return None, [warning] if warning else []  # not a measurement folder, or its kw.txt can't be read
+    keywords = keywords or {}  # 5.3: no kw.txt (group 1)
     name = str(keywords.get('PLATENAME', guid))
-    images_dir = os.path.join(measurement, "images")
+    images_dir = _images_dir(measurement) or os.path.join(measurement, "images")
     index_path = _find_index(images_dir)
     if index_path is None:
         return None, [f"Plate {name} ({guid}): no images/index.xml, so it is skipped"]
-    signature = tuple((stat.st_size, stat.st_mtime_ns) for stat in map(os.stat, (kw_path, index_path)))
+    files = (kw_path, index_path) if kw_path else (index_path,)
+    signature = tuple((stat.st_size, stat.st_mtime_ns) for stat in map(os.stat, files))
     with _cache_lock:
         cached = _cache.get(measurement)
     if cached is not None and cached[0] == signature:
@@ -372,6 +405,9 @@ def _read_measurement(measurement):  # measurement folder -> (Plate or None, war
                                        index_path, end, extra, name, guid)]
         return None, [f"Plate {name} ({guid}): {index_path} couldn't be read ({type(error).__name__}: {error}), so "
                       f"it is skipped"]
+    if not kw_path:  # 5.3: the plate's name and GUID are its index's
+        guid = details.get('MeasurementID') or guid
+        name = details.get('Name') or details.get('PlateID') or name
     if not images:
         return None, [f"Plate {name} ({guid}): {index_path} lists no images, so it is skipped"]
 
@@ -403,7 +439,7 @@ def _read_measurement(measurement):  # measurement folder -> (Plate or None, war
                   voxel_size=voxel_size, flatfield={}, rows=rows, columns=columns,
                   measured=details.get('MeasurementStartTime', ""), archive=archive,
                   experiment=str(keywords.get('EXPERIMENT') or "").strip() or os.path.basename(archive),
-                  magnification=_magnification(keywords.get('MAGNIFICATION')),
+                  magnification=_magnification(keywords.get('MAGNIFICATION', first.get('ObjectiveMagnification'))),
                   data_size=_whole(keywords.get('__IMAGEFILESIZE')), flatfield_texts=texts)
     warnings = []
     if voxel_size[0] is None:
@@ -462,8 +498,9 @@ def _read_index(index_path):  # images/index.xml -> (planes, channels, z positio
         planes         the plane's file path: images folder + its URL (None if its URL is empty)
         z positions    its PositionZ in µm
         time offsets   its MeasurementTimeOffset: seconds since the measurement started
-    and channels: ChannelID -> {'ChannelName': name, 'ImageResolutionX': µm, 'ImageResolutionY': µm}, each the first
-    value found; details: the text of each element of <Plate> (PlateRows, PlateColumns, MeasurementStartTime, ...);
+    and channels: ChannelID -> {'ChannelName': name, 'ImageResolutionX': µm, 'ImageResolutionY': µm,
+    'ObjectiveMagnification': text}, each the first value found (where the index has it); details: the text of each
+    element of <Plate> (Name, PlateID, MeasurementID, PlateRows, PlateColumns, MeasurementStartTime, ...);
     texts: ChannelID -> the FlatfieldProfile text of its <Entry> (if any). The file is read as a stream of end events:
     each <Image> (and <Well>) is emptied once read, so memory stays small. TimepointID is 0 if the index has none.
     Raises KeyError, ValueError or TypeError for an <Image> without the IDs, ET.ParseError for bad xml.
@@ -502,9 +539,9 @@ def _read_index(index_path):  # images/index.xml -> (planes, channels, z positio
         else:
             continue
         info = channels.setdefault(channel, {})
-        for name in ('ChannelName', 'ImageResolutionX', 'ImageResolutionY'):
+        for name in ('ChannelName', 'ImageResolutionX', 'ImageResolutionY', 'ObjectiveMagnification'):
             if name in children and name not in info and children[name].text:
-                info[name] = children[name].text.strip() if name == 'ChannelName' else _to_um(children[name])
+                info[name] = _to_um(children[name]) if name.startswith('Image') else children[name].text.strip()
         if tag == 'Image':
             element.clear()  # read: its children are no longer needed
     return images, channels, z_positions, time_offsets, details, texts
@@ -592,7 +629,7 @@ def _archive_of(measurement):  # a measurement folder -> its archive: the folder
     hs = os.path.dirname(os.path.normpath(measurement))
     return os.path.dirname(hs) if os.path.basename(hs).lower() == "hs" else hs
 
-def _magnification(value):  # the kw.txt's MAGNIFICATION -> '63' (a whole number without '.0'); '' if none
+def _magnification(value):  # MAGNIFICATION or ObjectiveMagnification -> '63' (a whole number without '.0'); '' if none
     try:
         number = float(value)
     except (TypeError, ValueError):
@@ -603,8 +640,8 @@ def _cross_check(keywords, plate):  # warnings where the index and the kw.txt do
     """
     Compares the index's wells, fields per well, planes, timepoints, channels and files with the kw.txt's counts
     (MEASWELLS, FIELDS, PLANES, TIMEPOINTS, CHANNEL, __NROFIMAGEFILES); then finds wells with fewer fields than the
-    others, and planes the index doesn't list (blank planes). keywords: the kw.txt as read. Whether the files are on
-    disk is only checked when they are read.
+    others, and planes the index doesn't list (blank planes). keywords: the kw.txt as read ({} for 5.3: only the
+    index's own checks). Whether the files are on disk is only checked when they are read.
     """
     name, images, warnings = plate.name, plate.images, []
     n_channels = len(keywords['CHANNEL']) if isinstance(keywords.get('CHANNEL'), list) else 1
@@ -648,13 +685,14 @@ def _flatfield_profiles(measurement, plate):  # -> (a copy of the Plate with its
         warnings.append(f"Plate {name}: no flatfield profiles found, so its images are not corrected")
     return replace(plate, flatfield=profiles), warnings
 
-def _flatfield_texts(measurement, plate):  # {ChannelID: profile text}: flatfieldcorrection folder, else the index's
+def _flatfield_texts(measurement, plate):  # {ChannelID: profile text}: FLATFIELD_NAMES folder's, else the index's
     texts = {}
-    ff_dir = os.path.join(measurement, "flatfieldcorrection")
-    if os.path.isdir(ff_dir):
-        for name in sorted(os.listdir(ff_dir)):
-            if name.lower().endswith(".xml"):
-                texts.update(_extract_flatfield_profiles(os.path.join(ff_dir, name)))
+    for folder in FLATFIELD_NAMES:
+        ff_dir = os.path.join(measurement, folder)
+        if os.path.isdir(ff_dir):
+            for name in sorted(os.listdir(ff_dir)):
+                if name.lower().endswith(".xml"):
+                    texts.update(_extract_flatfield_profiles(os.path.join(ff_dir, name)))
     return texts or dict(plate.flatfield_texts or {})
 
 def _extract_flatfield_profiles(xml_path):  # {ChannelID: text} of an xml's <Entry ChannelID><FlatfieldProfile>
@@ -728,7 +766,7 @@ def archive_root(folder):  # folder chosen -> the folder compiled files and Batc
         return folder
     if os.path.basename(folder).lower() == "hs":
         return os.path.dirname(folder)
-    if _is_measurement(folder):
+    if _measurement_format(folder):
         return _archive_of(folder)
     return folder
 
@@ -744,7 +782,7 @@ def looks_like_archive(folder):  # whether a folder is, or leads to, an archive:
         return True
     try:
         for _ in range(ARCHIVE_DEPTH + 1):  # the folder itself, then up to ARCHIVE_DEPTH below it
-            if os.path.isdir(os.path.join(folder, "hs")) or _is_measurement(folder):
+            if os.path.isdir(os.path.join(folder, "hs")) or _measurement_format(folder):
                 return True
             with os.scandir(folder) as entries:
                 subfolders = [entry.path for entry in entries if entry.is_dir() and not entry.name.startswith(".")]
